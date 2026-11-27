@@ -189,13 +189,15 @@ def localhost_tls(directory, timeout):
     return context, str(cert)
 
 
-def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout):
+def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *, tls_dir=None):
     trace = Trace(twin.twin_id)
     try:
         with ExitStack() as resources:
             context, ca_file = None, ""
             if twin.tls:
-                directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="keel-tck-tls-"))
+                directory = resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix="keel-tck-tls-", dir=tls_dir)
+                )
                 context, ca_file = localhost_tls(directory, timeout)
 
             listener = resources.enter_context(socket.socket())

@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import signal
 
 from .tcp_fault import serve
 
@@ -46,6 +47,10 @@ def registry():
     return {twin.twin_id: twin for module in modules for twin in module.TWINS}
 
 
+def _terminate(_signal, _frame):
+    raise InterruptedError("received SIGTERM")
+
+
 def main(argv=None):
     twins = registry()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -57,6 +62,7 @@ def main(argv=None):
     serve_parser.add_argument("--port", type=port_number, default=0)
     serve_parser.add_argument("--ready-file", required=True)
     serve_parser.add_argument("--trace-file", required=True)
+    serve_parser.add_argument("--tls-dir", help="existing parent directory for temporary TLS files")
     serve_parser.add_argument("--fragment-pattern", type=fragment_pattern, default=(1, 2, 3))
     serve_parser.add_argument("--timeout-sec", type=timeout_seconds, default=15)
     args = parser.parse_args(argv)
@@ -70,10 +76,16 @@ def main(argv=None):
     twin = twins[args.twin]
     if twin.script is None:
         serve_parser.error(f"{twin.twin_id} is registered as spec_ready and has no peer script")
-    return 0 if serve(
-        twin, args.port, args.ready_file, args.trace_file,
-        args.fragment_pattern, args.timeout_sec,
-    ) else 1
+    previous_handler = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        return 0 if serve(
+            twin, args.port, args.ready_file, args.trace_file,
+            args.fragment_pattern, args.timeout_sec, tls_dir=args.tls_dir,
+        ) else 1
+    except InterruptedError:
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Build runners, manage fixtures, and record run artifacts for CI."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -368,7 +369,11 @@ class Suite:
             "--fragment-pattern", ",".join(map(str, fixture.get("fragment_pattern", [1, 2, 3]))),
             "--timeout-sec", str(seconds),
         ]
-        with _background(command, directory, "twin") as process:
+        with ExitStack() as resources:
+            if info["tls"]:
+                tls_dir = resources.enter_context(TemporaryDirectory(prefix="tls-", dir=directory))
+                command += ["--tls-dir", tls_dir]
+            process = resources.enter_context(_background(command, directory, "twin"))
             endpoint = _ready(process, ready)
             if (endpoint.get("twin_id") != info["twin_id"] or endpoint.get("tls") is not info["tls"]
                     or not isinstance(endpoint.get("ca_file"), str)

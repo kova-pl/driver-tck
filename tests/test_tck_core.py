@@ -257,6 +257,33 @@ class DiffTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_tls_twin_cleans_bridge_owned_directory_on_runner_failure(self):
+        def build_stub(suite, runner, _protocol):
+            suite.binaries[runner] = Path("unused-runner")
+            return True
+
+        def fail_request(_binary, _runner, request, runner_dir):
+            cert = Path(request["target"]["ca_file"])
+            self.assertTrue(cert.is_relative_to(runner_dir))
+            self.assertTrue(cert.is_file())
+            raise InfraError("runner crashed")
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(Suite, "check_capabilities", autospec=True, side_effect=build_stub),
+            patch.object(Suite, "_request", side_effect=fail_request),
+        ):
+            code, report = invoke("run", "--scenario", "http.tls_premature_eof.01",
+                                  "--runner", "keel", "--artifacts-dir", directory)
+            self.assertEqual(code, 2, report)
+            runner_dir = Path(directory, "http.tls_premature_eof.01", "keel")
+            ready = json.loads((runner_dir / "ready.json").read_text())
+            self.assertFalse(Path(ready["ca_file"]).exists())
+            self.assertFalse(list(runner_dir.glob("tls-*")))
+            trace = json.loads((runner_dir / "twin.trace.json").read_text())
+            self.assertFalse(trace["ok"])
+            self.assertIn("received SIGTERM", trace["assertions"][-1]["detail"])
+
     def test_toxic_post_timeout_attempts_delete_and_accepts_missing_toxic(self):
         definition = {"type": "timeout", "stream": "downstream", "attributes": {"timeout": 0}}
         missing = HTTPError("http://127.0.0.1:8474", 404, "Not Found", {}, None)
