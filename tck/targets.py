@@ -47,6 +47,9 @@ class Target:
                 lambda match: match[1] + self.driver_packages.get(match[2], f"std.{match[2]}"), source,
             )
             if bound != source:
+                if path.name in ("pg_state.keel", "redis_state.keel"):
+                    # The x drivers store session state in std.mem.UnsafeCell.
+                    bound = bound.replace("client.state.value.wire", "client.state.get().wire")
                 path.write_text(bound, encoding="utf-8")
         return source_dir / self.keel_runner.name
 
