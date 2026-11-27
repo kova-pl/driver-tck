@@ -11,12 +11,13 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from xml.etree import ElementTree as ET
 
 from tck.cli import main
 from tck.diff import Failure, PACKET_LIMIT, compact_json, compare, failure_packet
 from tck.models import ROOT, load_scenarios
-from tck.runner_bridge import InfraError, Suite, _trace, write_json
+from tck.runner_bridge import InfraError, Suite, _fault, _trace, write_json
 from tck.targets import resolve_target
 from tck.validator import SchemaError, validate
 
@@ -253,6 +254,20 @@ class DiffTests(unittest.TestCase):
                 go["steps"][0]["value"]["content_type"] = content_type
                 failure = compare(request, {"go": go}, expectation)
                 self.assertEqual(failure.detail["path"], "value.media_type")
+
+
+class FixtureTests(unittest.TestCase):
+    def test_toxic_post_timeout_attempts_delete_and_accepts_missing_toxic(self):
+        definition = {"type": "timeout", "stream": "downstream", "attributes": {"timeout": 0}}
+        missing = HTTPError("http://127.0.0.1:8474", 404, "Not Found", {}, None)
+        with patch("tck.runner_bridge.urlopen", side_effect=[TimeoutError("POST timed out"), missing]) as send:
+            with self.assertRaisesRegex(InfraError, "POST timed out"):
+                with _fault("pg", definition):
+                    self.fail("failed toxic creation yielded an endpoint")
+        post, delete = [call.args[0] for call in send.call_args_list]
+        name = json.loads(post.data)["name"]
+        self.assertEqual((post.method, delete.method), ("POST", "DELETE"))
+        self.assertEqual(delete.full_url, f"{post.full_url}/{name}")
 
 
 class ExitCodeTests(unittest.TestCase):

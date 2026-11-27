@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -185,6 +185,10 @@ def _toxiproxy(method, path, data=None):
         with urlopen(request, timeout=5) as response:
             return response.read()
     except (URLError, OSError, ValueError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
+            if method == "DELETE" and exc.code == 404:
+                return
         raise InfraError(f"Toxiproxy {method} {path}: {exc}") from exc
 
 
@@ -203,8 +207,8 @@ def _fault(service, definition):
         fcntl.flock(handle, fcntl.LOCK_EX)
         name = f"tck-{uuid4().hex}"
         path = f"/proxies/{service}/toxics"
-        _toxiproxy("POST", path, {"name": name, "toxicity": 1.0, **definition})
         try:
+            _toxiproxy("POST", path, {"name": name, "toxicity": 1.0, **definition})
             yield {"host": "127.0.0.1", "port": PROXY_PORTS[service]}
         finally:
             _toxiproxy("DELETE", f"{path}/{name}")
