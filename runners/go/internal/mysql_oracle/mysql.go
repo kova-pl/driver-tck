@@ -10,20 +10,30 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 )
 
 type Session struct {
-	target contract.Target
-	db     *sql.DB
-	conn   *sql.Conn
-	socket *contract.Socket
-	inTx   bool
+	target          contract.Target
+	db              *sql.DB
+	conn            *sql.Conn
+	socket          *contract.Socket
+	inTx            bool
+	multiStatements bool
 }
 
-func New(target contract.Target) *Session { return &Session{target: target} }
+var tlsConfigID atomic.Uint64
+
+func New(target contract.Target, steps ...contract.Step) *Session {
+	s := &Session{target: target}
+	for _, step := range steps {
+		s.multiStatements = s.multiStatements || step.Op == "mysql.multi_query"
+	}
+	return s
+}
 
 func (s *Session) Connect(ctx context.Context) error {
 	if s.Alive() {
@@ -34,12 +44,21 @@ func (s *Session) Connect(ctx context.Context) error {
 	cfg.Net, cfg.Addr = "tcp", s.target.Address()
 	cfg.User, cfg.Passwd, cfg.DBName = s.target.User, s.target.Password, s.target.Database
 	cfg.InterpolateParams, cfg.ParseTime, cfg.CheckConnLiveness = false, false, false
+	cfg.AllowNativePasswords = true
+	cfg.MultiStatements = s.multiStatements
 	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = s.target.Timeout(), s.target.Timeout(), s.target.Timeout()
 	cfg.Logger = &mysql.NopLogger{}
-	var err error
-	cfg.TLS, err = s.target.TLSConfig()
+	tlsConfig, err := s.target.TLSConfig()
 	if err != nil {
 		return err
+	}
+	if tlsConfig != nil {
+		name := fmt.Sprintf("keel-tck-go-%d", tlsConfigID.Add(1))
+		if err := mysql.RegisterTLSConfig(name, tlsConfig); err != nil {
+			return contract.Failure(contract.TLSError, err.Error())
+		}
+		defer mysql.DeregisterTLSConfig(name)
+		cfg.TLSConfig = name
 	}
 	socket := new(contract.Socket)
 	cfg.DialFunc = socket.Dial
@@ -92,6 +111,14 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	statement := step.SQL
 	switch step.Op {
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":
+	case "mysql.multi_query":
+		value, err := s.multiQuery(ctx, statement)
+		s.trackFailure(err)
+		return value, nil, err
+	case "mysql.prepare_loop":
+		value, err := s.prepareLoop(ctx, step)
+		s.trackFailure(err)
+		return value, nil, err
 	case "mysql.begin":
 		statement = "START TRANSACTION"
 	case "mysql.commit":
@@ -146,6 +173,15 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		s.trackFailure(err)
 		return nil, nil, err
 	}
+	s.trackTransaction(statement)
+	if step.Op == "mysql.begin" || step.Op == "mysql.commit" || step.Op == "mysql.rollback" {
+		return nil, nil, nil
+	}
+	value, err := affectedRows(result)
+	return value, nil, err
+}
+
+func (s *Session) trackTransaction(statement string) {
 	tag := command(statement)
 	switch tag {
 	case "START", "BEGIN":
@@ -155,14 +191,78 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			s.inTx = false
 		}
 	}
-	if step.Op == "mysql.begin" || step.Op == "mysql.commit" || step.Op == "mysql.rollback" {
-		return nil, nil, nil
-	}
+}
+
+func affectedRows(result sql.Result) (contract.Value, error) {
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return contract.Rows("", affected, nil, nil), nil, nil
+	return contract.Rows("", affected, nil, nil), nil
+}
+
+func (s *Session) multiQuery(ctx context.Context, statement string) (contract.Value, error) {
+	rows, err := s.conn.QueryContext(ctx, statement)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sets := make([]contract.Value, 0)
+	for {
+		value, err := encodeResultSet(rows)
+		if err != nil {
+			return nil, err
+		}
+		sets = append(sets, value)
+		if !rows.NextResultSet() {
+			return contract.ResultSets(sets), rows.Err()
+		}
+	}
+}
+
+func (s *Session) prepareLoop(ctx context.Context, step contract.Step) (contract.Value, error) {
+	iterations := step.Iterations
+	if iterations < 1 {
+		return nil, contract.Failure(contract.ProtocolViolation, "MySQL prepare_loop requires positive iterations")
+	}
+	params, err := decodeParams(step.Params)
+	if err != nil {
+		return nil, err
+	}
+	query := false
+	switch command(step.SQL) {
+	case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "TABLE", "VALUES", "WITH", "CALL":
+		query = true
+	}
+	var value contract.Value
+	for range iterations {
+		value, err = s.prepareOnce(ctx, step.SQL, params, query)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return value, nil
+}
+
+func (s *Session) prepareOnce(ctx context.Context, statement string, params []any, query bool) (_ contract.Value, err error) {
+	stmt, err := s.conn.PrepareContext(ctx, statement)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, stmt.Close()) }()
+	if query {
+		rows, err := stmt.QueryContext(ctx, params...)
+		if err != nil {
+			return nil, err
+		}
+		return encodeRows(rows)
+	}
+	result, err := stmt.ExecContext(ctx, params...)
+	if err != nil {
+		return nil, err
+	}
+	s.trackTransaction(statement)
+	return affectedRows(result)
 }
 
 func (s *Session) trackFailure(err error) {
@@ -176,6 +276,18 @@ func (s *Session) trackFailure(err error) {
 }
 
 func command(statement string) string {
+	statement = strings.TrimSpace(statement)
+	for strings.HasPrefix(statement, "/*") || strings.HasPrefix(statement, "-- ") || strings.HasPrefix(statement, "#") {
+		delimiter := "\n"
+		if strings.HasPrefix(statement, "/*") {
+			delimiter = "*/"
+		}
+		_, rest, found := strings.Cut(statement, delimiter)
+		if !found {
+			return ""
+		}
+		statement = strings.TrimSpace(rest)
+	}
 	fields := strings.Fields(statement)
 	if len(fields) == 0 {
 		return ""
@@ -184,7 +296,11 @@ func command(statement string) string {
 }
 
 func encodeRows(rows *sql.Rows) (contract.Value, error) {
-	defer rows.Close()
+	value, err := encodeResultSet(rows)
+	return value, errors.Join(err, rows.Close())
+}
+
+func encodeResultSet(rows *sql.Rows) (contract.Value, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -210,9 +326,6 @@ func encodeRows(rows *sql.Rows) (contract.Value, error) {
 		data = append(data, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return contract.Rows("", 0, columns, data), nil
@@ -248,10 +361,15 @@ func decodeParams(inputs []contract.Input) ([]any, error) {
 			params = append(params, input.Val)
 		case "int":
 			value, err := strconv.ParseInt(input.Val, 10, 64)
-			if err != nil {
+			if err == nil {
+				params = append(params, value)
+				continue
+			}
+			unsigned, unsignedErr := strconv.ParseUint(input.Val, 10, 64)
+			if unsignedErr != nil {
 				return nil, contract.Failure(contract.ProtocolViolation, err.Error())
 			}
-			params = append(params, value)
+			params = append(params, unsigned)
 		case "bytes_b64":
 			value, err := base64.StdEncoding.DecodeString(input.Val)
 			if err != nil {
