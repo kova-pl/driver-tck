@@ -1,7 +1,219 @@
 // Read native session state for TCK observations.
 package std.pg
 
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
 
 pub fn tck_pg_alive(client: PgClient) -> bool {
     return client.state.value.wire != None
+}
+
+pub struct TckPgNotice {
+    pub channel: String,
+    pub payload: String,
+}
+
+// The native reader owns the buffered wire bytes. Track limits across all
+// queries in the batch and surface notifications alongside the step result.
+struct TckPgReader {
+    client: PgClient,
+    wire: PgWire,
+    notices: Vec[TckPgNotice],
+    remaining: i64,
+    frames: i64,
+}
+
+impl TckPgReader {
+    fn message(mut self) -> Result[PgMessage, PgError] {
+        while self.frames < 262144 {
+            let message = try self.client.reader.message(self.wire)
+            self.remaining -= message.body.len() + 5
+            self.frames += 1
+            if self.remaining < 0 {
+                message.body.destroy()
+                return Err(pg_limit())
+            }
+            if message.tag != 65 && message.tag != 78 && message.tag != 83 { return Ok(message) }
+            let body = message.body
+            defer body.destroy()
+            if message.tag == 83 { try self.client.update_parameter(body) }
+            if message.tag == 65 {
+                let channel = try pg_read_cstring(body, 4)
+                let payload = try pg_read_cstring(body, channel.next)
+                if payload.next != body.len() { return Err(pg_protocol("malformed NotificationResponse")) }
+                self.notices.push(TckPgNotice { channel: channel.text, payload: payload.text })
+            }
+        }
+        return Err(pg_limit())
+    }
+
+    fn ready(mut self) -> Result[void, PgError] {
+        let message = try self.message()
+        defer message.body.destroy()
+        if message.tag != 90 { return Err(pg_protocol("expected ReadyForQuery after Sync")) }
+        return self.client.update_ready(message.body)
+    }
+
+    fn rows(mut self, mut rows: PgRows, extended: bool) -> Result[PgRows, PgError] {
+        let mut phase = 0
+        let mut described = false
+        let mut completed = false
+        while true {
+            let message = try self.message()
+            let body = message.body
+            defer body.destroy()
+            match message.tag {
+                90 => {
+                    try self.client.update_ready(body)
+                    if extended || described || !completed { return Err(pg_protocol("query missing command completion")) }
+                    return Ok(rows)
+                },
+                69 => { return Err(try pg_fields(body)) },
+                49 => {
+                    if !extended || phase != 0 || !body.is_empty() { return Err(pg_protocol("unexpected ParseComplete")) }
+                    phase = 1
+                },
+                50 => {
+                    if !extended || phase != 1 || !body.is_empty() { return Err(pg_protocol("unexpected BindComplete")) }
+                    phase = 2
+                },
+                110 => {
+                    if !extended || phase != 2 || !body.is_empty() { return Err(pg_protocol("unexpected NoData")) }
+                    phase = 3
+                },
+                84 => {
+                    if described || (extended && phase != 2) { return Err(pg_protocol("unexpected RowDescription")) }
+                    rows.names.clear()
+                    rows.cells.clear()
+                    rows.count = 0
+                    try pg_describe(body, rows.names)
+                    phase = 3
+                    described = true
+                    completed = false
+                },
+                68 => {
+                    if !described { return Err(pg_protocol("DataRow without RowDescription")) }
+                    try pg_data_row(body, rows.col_count(), rows.cells)
+                    rows.count += 1
+                },
+                67 => {
+                    if extended && phase != 3 { return Err(pg_protocol("unexpected CommandComplete")) }
+                    if !described {
+                        rows.names.clear()
+                        rows.cells.clear()
+                        rows.count = 0
+                    }
+                    rows.tag = try pg_one_cstring(body)
+                    if extended { return Ok(rows) }
+                    described = false
+                    completed = true
+                },
+                73 => {
+                    if described || !body.is_empty() || (extended && phase != 3) {
+                        return Err(pg_protocol("unexpected EmptyQueryResponse"))
+                    }
+                    rows.names.clear()
+                    rows.cells.clear()
+                    rows.count = 0
+                    rows.tag = ""
+                    if extended { return Ok(rows) }
+                    completed = true
+                },
+                _ => { return Err(pg_protocol("unexpected backend query message")) },
+            }
+        }
+        return Err(pg_limit())
+    }
+
+    fn result(mut self, extended: bool) -> Result[PgRows, PgError] {
+        let rows = PgRows { names: Vec[String].create(), cells: Vec[Option[String]].create(), count: 0, tag: "" }
+        let result = self.rows(rows, extended) catch |error| {
+            rows.destroy()
+            return Err(error)
+        }
+        return Ok(result)
+    }
+}
+
+pub fn tck_pg_query(client: PgClient, sql: String, params: Vec[Option[String]], extended: bool,
+    notices: Vec[TckPgNotice]) -> Result[PgRows, PgError] {
+    let request = try pg_bytes(128)
+    defer request.destroy()
+    if extended { try pg_extended(request, sql, params) } else { try pg_simple(request, sql) }
+    let wire = client.state.value.wire orelse { return Err(pg_closed()) }
+    let mut reader = TckPgReader { client: client, wire: wire, notices: notices, remaining: 67108864, frames: 0 }
+    let rows = tck_pg_query_result(reader, request, extended) catch |error| {
+        if error.kind != PgErrorKind.Server { client.disconnect() }
+        return Err(error)
+    }
+    return Ok(rows)
+}
+
+fn tck_pg_query_result(mut reader: TckPgReader, request: ByteBuffer, extended: bool) -> Result[PgRows, PgError] {
+    try reader.wire.write_all(request)
+    let rows = reader.result(extended) catch |error| {
+        if error.kind == PgErrorKind.Server { try reader.ready() }
+        return Err(error)
+    }
+    if extended {
+        reader.ready() catch |error| {
+            rows.destroy()
+            return Err(error)
+        }
+    }
+    return Ok(rows)
+}
+
+pub struct TckPgQuery {
+    pub sql: String,
+    pub params: Vec[Option[String]],
+}
+
+pub enum TckPgResult {
+    Rows(PgRows),
+    Rejected(PgError),
+}
+
+pub fn tck_pg_pipeline(client: PgClient, queries: Vec[TckPgQuery], notices: Vec[TckPgNotice],
+    results: Vec[TckPgResult]) -> Result[void, PgError] {
+    if queries.len() == 0 { return Ok(void) }
+    let request = try pg_bytes(128)
+    defer request.destroy()
+    let frame = try pg_bytes(128)
+    defer frame.destroy()
+    let mut i = 0
+    while i < queries.len() {
+        let query = queries.get(i) orelse { return Err(pg_protocol("missing pipeline query")) }
+        frame.clear()
+        try pg_extended(frame, query.sql, query.params)
+        // pg_extended appends a five-byte Sync. A pipeline sends it once.
+        let data = frame.slice(0, frame.len() - 5) catch |_| { return Err(pg_memory()) }
+        defer data.destroy()
+        if request.len() + data.len() > 67108864 { return Err(pg_limit()) }
+        request.append_bytes(data) catch |_| { return Err(pg_memory()) }
+        i += 1
+    }
+    try pg_empty_message(request, 83)
+    let wire = client.state.value.wire orelse { return Err(pg_closed()) }
+    let mut reader = TckPgReader { client: client, wire: wire, notices: notices, remaining: 67108864, frames: 0 }
+    tck_pg_pipeline_results(reader, request, queries.len(), results) catch |error| {
+        client.disconnect()
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+fn tck_pg_pipeline_results(mut reader: TckPgReader, request: ByteBuffer, count: i64,
+    results: Vec[TckPgResult]) -> Result[void, PgError] {
+    try reader.wire.write_all(request)
+    while results.len() < count {
+        let rows = reader.result(true) catch |error| {
+            if error.kind != PgErrorKind.Server { return Err(error) }
+            results.push(TckPgResult.Rejected(error))
+            break
+        }
+        results.push(TckPgResult.Rows(rows))
+    }
+    return reader.ready()
 }
