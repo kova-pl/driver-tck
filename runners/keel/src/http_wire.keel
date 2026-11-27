@@ -8,7 +8,7 @@ import std.fmt.{StringWriter, FormatWriter, fmt_hex_lower}
 import std.json.{JsonCursor}
 import std.net.{TcpStream}
 import std.text.{byte_len}
-import std.tls.{TlsClientConfig, TlsStream}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream}
 
 pub struct TckHttpClient {
     pub http: HttpClientConn,
@@ -132,4 +132,45 @@ pub fn tck_http_request(client: HttpClientConn, input: HttpInput, capture_header
     }
     if !input.keep || fields.close_connection { client.socket.disconnect() }
     return Ok(response)
+}
+
+pub struct TckHttpListener {
+    pub server: HttpServer,
+    pub tls: Option[TlsServerConfig],
+}
+
+pub struct TckHttpPeer {
+    pub http: HttpKeepAliveConn,
+    transport: TckWsTransport,
+}
+
+pub fn tck_http_bind(port: i64, cert: String, key: String) -> Result[TckHttpListener, HttpErr] {
+    if cert != "" {
+        let https = try HttpsServer.bind("127.0.0.1", port, TlsServerConfig.create(cert, key))
+        return Ok(TckHttpListener { server: https.server, tls: Some(https.config) })
+    }
+    return Ok(TckHttpListener { server: try HttpServer.bind("127.0.0.1", port), tls: None })
+}
+
+pub fn tck_http_accept(listener: TckHttpListener, shutdown: ServerShutdown) -> Result[i64, HttpErr] {
+    return shutdown.accept_peer(listener.server.listener.fd)
+}
+
+pub fn tck_http_drop_peer(peer: i64) -> void {
+    unsafe { keel_http_peer_close(peer) }
+}
+
+pub fn tck_http_open_peer(peer: i64, listener: TckHttpListener, timeout_ns: u64) -> Result[TckHttpPeer, HttpErr] {
+    let tcp = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
+    if let Some(config) = listener.tls {
+        let tls = TlsStream.accept(tcp, http_handshake_config(config, timeout_ns)) catch |error| {
+            tck_http_drop_peer(peer)
+            return Err(http_tls_error(error))
+        }
+        return Ok(TckHttpPeer {
+            http: try HttpSocket.open_peer(peer, tls.runtime_handle()),
+            transport: TckWsTransport.Tls(tls),
+        })
+    }
+    return Ok(TckHttpPeer { http: try HttpSocket.open_peer(peer, 0), transport: TckWsTransport.Tcp(tcp) })
 }

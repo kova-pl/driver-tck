@@ -5,8 +5,8 @@ package std.http
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.crypto.{random_bytes}
-import std.encoding.{ByteString, base64_encode_bytes}
-import std.net.{TcpStream}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.net.{NetErr, TcpStream}
 import std.tls.{TlsStream}
 import std.text.{byte_len, find_byte_offset}
 
@@ -259,4 +259,41 @@ pub fn tck_http_ws(client: TckHttpClient, path: String, headers: String, message
         }
     }
     return Err(HttpErr.Incomplete)
+}
+
+pub fn tck_http_ws_echo(peer_conn: TckHttpPeer, request: HttpRequest) -> Result[void, HttpErr] {
+    let key = header_value(request.headers, "Sec-WebSocket-Key") orelse ""
+    let nonce = base64_decode(key) catch |_| { return peer_conn.http.respond(HttpResponse.bad_request("invalid WebSocket key"), false) }
+    if !tck_ws_is_upgrade(request.headers) || nonce.len() != 16 ||
+        header_value(request.headers, "Sec-WebSocket-Version") != Some("13") {
+        return peer_conn.http.respond(HttpResponse.bad_request("invalid WebSocket upgrade"), false)
+    }
+    let accept = try ws_accept_key(key)
+    let buffer = Bytes.create() catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer buffer.destroy()
+    let mut peer = TckWsPeer { transport: peer_conn.transport, buffer: buffer, offset: 0, masked: false }
+    let payload = Bytes.create() catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer payload.destroy()
+    let mut message = TckWsMessage { payload: payload, opcode: WsOpcode.Text, fragmented: false }
+    let ping = Bytes.from_str("tck-ping") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer ping.destroy()
+    // next_request has claimed this exchange for drain. A compliant client
+    // waits for 101 before sending frames, so no WS bytes are in its buffer.
+    try peer_conn.http.socket.send("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" ++
+        "Sec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n")
+    try peer.write(WsFrame.ping(ping))
+    while true {
+        let frame = try peer.next()
+        defer frame.destroy()
+        if frame.opcode == WsOpcode.Close {
+            return peer.write(frame)
+        } else if frame.opcode == WsOpcode.Ping {
+            try peer.write(WsFrame.pong(frame.payload))
+        } else if frame.opcode != WsOpcode.Pong {
+            if try message.append(frame) {
+                try peer.write(WsFrame { fin: true, opcode: message.opcode, masked: false, mask_key: 0, payload: payload })
+            }
+        }
+    }
+    return Ok(void)
 }
