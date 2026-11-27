@@ -395,15 +395,18 @@ class SuiteV2Tests(unittest.TestCase):
             result = v2_audit(observation(runner, payload))
             if case in {"skip", "strict"}:
                 result["audit"]["runtime_audit"] = False
-            elif oom_after == 0:
+            elif oom_after == 0 and case not in {"no_hits", "ignored_hit"}:
                 result["steps"][1].update(outcome="err", error_category="oom")
+                result["audit"]["oom_injected"] = 1
+            if case == "ignored_hit":
                 result["audit"]["oom_injected"] = 1
             if case == "leak":
                 result["audit"]["live_bytes_delta"] = 16
             return payload, result, None
 
         cases = {"success": (None, 4), "skip": (None, 1), "strict": ("audit_unavailable", 1),
-                 "leak": ("audit_leak", 1), "crash": ("infrastructure", 1)}
+                 "leak": ("audit_leak", 1), "crash": ("infrastructure", 1),
+                 "no_hits": ("audit_unavailable", 4), "ignored_hit": ("observation_mismatch", 1)}
         for case, (kind, attempts) in cases.items():
             with self.subTest(case=case), TemporaryDirectory(dir=self.path) as directory:
                 calls.clear()

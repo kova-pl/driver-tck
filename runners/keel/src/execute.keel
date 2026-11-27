@@ -171,7 +171,15 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
             defer { set_deadline(previous) }
             let exchange = run_step(session, protocol, step_target, op, step, resources)
             session = exchange.session
-            exchange.observation
+            let mut observation = exchange.observation
+            // A fault trial stops using the session after the driver reports OOM.
+            if oom >= 0 && observation.category == "oom" {
+                disarm_oom()
+                close_session(session, resources)
+                session = Session.Closed
+                observation.alive = false
+            }
+            observation
         } else {
             failed("not_implemented", protocol ++ " driver is not implemented")
         }

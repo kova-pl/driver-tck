@@ -81,6 +81,7 @@ pub fn http_failure(error: HttpErr) -> Observation {
         HttpErr.TrailingData => failed("protocol_violation", "trailing HTTP data"),
         HttpErr.UnsupportedTransferEncoding => failed("protocol_violation", "unsupported HTTP transfer encoding"),
         HttpErr.MessageTooLarge => failed("frame_too_large", "HTTP message exceeds its limit"),
+        HttpErr.OutOfMemory => failed("oom", "HTTP allocation failed"),
         HttpErr.InvalidPort => failed("transport_error", "invalid HTTP port"),
         HttpErr.Network(net) => failed(net_category(net), "HTTP network I/O failed"),
         HttpErr.TimedOut => failed("timeout", "HTTP request timed out"),

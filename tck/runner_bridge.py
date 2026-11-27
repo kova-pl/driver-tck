@@ -872,6 +872,7 @@ class Suite:
         else:
             offsets = range(points)
             option = "oom_after"
+        injected = 0
         for offset in offsets:
             trial = directory / f"{sweep}-{offset}"
             trial.mkdir()
@@ -882,6 +883,8 @@ class Suite:
                 failure, skipped = self._check_sweep(
                     scenario, runner, request, result, assertion, baseline,
                 )
+                if sweep == "oom_alloc":
+                    injected += result["audit"].get("oom_injected", 0)
             except (InfraError, OSError) as exc:
                 failure = Failure("infrastructure", "harness", {"message": str(exc)})
                 skipped = None
@@ -889,6 +892,10 @@ class Suite:
                 return replace(failure, detail={"runner": runner, option: offset, **failure.detail}), None
             if skipped:
                 return None, skipped
+        if sweep == "oom_alloc" and not injected:
+            return Failure("audit_unavailable", "runner", {
+                "path": "audit.oom_injected", "expected": "at least one injected failure", "actual": 0,
+            }), None
         return None, None
 
     def _check_sweep(self, scenario, runner, request, result, assertion, baseline):
@@ -926,8 +933,8 @@ class Suite:
             return failure, None
         if injected is None:
             return Failure("audit_unavailable", "runner", {"path": "audit.oom_injected", "actual": None}), None
-        if "oom" in categories:
-            if injected > 0 and errors[0] == "oom" and not (set(errors) - {"oom", "closed"}):
+        if injected or "oom" in categories:
+            if injected == 1 and errors and errors[0] == "oom" and not (set(errors) - {"oom", "closed"}):
                 return None, None
             return Failure("observation_mismatch", scenario.protocol, {
                 "path": "steps.error_category", "expected": "oom followed by clean closure", "actual": errors,
