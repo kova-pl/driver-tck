@@ -3,7 +3,7 @@ id: mysql.real_commit_disconnect_observer.01
 description: Lose the MySQL COMMIT reply to a downstream reset and verify the durable row independently.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

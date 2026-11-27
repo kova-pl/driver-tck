@@ -3,7 +3,7 @@ id: kafka.real_ordered_headers.01
 description: Verify broker-cluster interoperability for keyed records and headers in partition order.
 protocol: kafka
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: kafka

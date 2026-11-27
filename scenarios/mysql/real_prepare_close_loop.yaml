@@ -3,7 +3,7 @@ id: mysql.real_prepare_close_loop.01
 description: Prepare, execute, and close fifty server-side MySQL statements on one connection.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

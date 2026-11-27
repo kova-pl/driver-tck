@@ -3,7 +3,7 @@ id: mysql.real_duplicate_key.01
 description: Trigger real MySQL 1062 and verify same-session recovery.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

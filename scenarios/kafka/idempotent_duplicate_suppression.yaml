@@ -4,7 +4,7 @@ description: The peer loses one produce acknowledgement and replays the same pro
   delivery.
 protocol: kafka
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: kafka.idempotent_duplicate_suppression

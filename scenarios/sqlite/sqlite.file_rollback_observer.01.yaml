@@ -3,7 +3,7 @@ id: sqlite.file_rollback_observer.01
 description: An independent connection sees neither the explicitly rolled-back row nor the pending row at close.
 protocol: sqlite
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: file

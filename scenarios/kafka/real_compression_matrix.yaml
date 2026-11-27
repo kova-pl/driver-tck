@@ -3,7 +3,7 @@ id: kafka.real_compression_matrix.01
 description: Produce and fetch Redpanda batches encoded with gzip, Snappy, LZ4, and Zstandard.
 protocol: kafka
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: kafka

@@ -3,7 +3,7 @@ id: mysql.commit_disconnect_ambiguity.01
 description: The peer accepts COMMIT and closes before its result, leaving the commit outcome unknown.
 protocol: mysql
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: mysql.commit_disconnect_ambiguity

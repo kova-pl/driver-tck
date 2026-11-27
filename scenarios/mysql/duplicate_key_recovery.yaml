@@ -3,7 +3,7 @@ id: mysql.duplicate_key_recovery.01
 description: Consume wire error 1062 and show the same MySQL socket still answers.
 protocol: mysql
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: mysql.duplicate_key_recovery

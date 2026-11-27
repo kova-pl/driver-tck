@@ -3,7 +3,7 @@ id: sqlite.tx_commit_rollback.01
 description: Read pending writes locally, commit one write and roll back another.
 protocol: sqlite
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: memory

@@ -3,7 +3,7 @@ id: mysql.real_multi_result_set.01
 description: Collect the ordered result sets of a compound MySQL query and reuse the same session.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

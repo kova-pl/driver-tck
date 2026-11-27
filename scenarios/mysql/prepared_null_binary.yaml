@@ -3,7 +3,7 @@ id: mysql.prepared_null_binary.01
 description: Reuse a prepared statement while rotating NULL and empty string, preserving a binary blob and uint64.
 protocol: mysql
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: mysql.prepared_null_binary_rotation

@@ -3,7 +3,7 @@ id: sqlite.prepare_close_loop.01
 description: Prepare, bind, query and close 50 statements on one audited connection.
 protocol: sqlite
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: memory

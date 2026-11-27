@@ -3,7 +3,7 @@ id: sqlite.soak_file_wal_leak.01
 description: Repeat WAL transactions and statement preparation in one process for 25 audited rounds.
 protocol: sqlite
 tier: soak
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: file

@@ -3,7 +3,7 @@ id: sqlite.memory_crud_and_sentinel.01
 description: Exercise CRUD and verify a same-connection sentinel in a private memory database.
 protocol: sqlite
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: memory

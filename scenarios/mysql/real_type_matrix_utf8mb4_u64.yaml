@@ -3,7 +3,7 @@ id: mysql.real_type_matrix_utf8mb4_u64.01
 description: Round-trip MySQL utf8mb4, unsigned 64-bit maximum, decimal, datetime, JSON, and BLOB.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

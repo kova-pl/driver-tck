@@ -3,7 +3,7 @@ id: kafka.real_rebalance_offset_commit.01
 description: Verify broker-cluster interoperability when a new group member resumes from the previous member's committed offset.
 protocol: kafka
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: kafka

@@ -68,9 +68,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(all_scenarios), len({item["scenario_id"] for item in all_scenarios}))
         self.assertEqual({item["protocol"] for item in all_scenarios},
                          {"http", "pg", "redis", "mysql", "kafka", "sqlite"})
-        for item in all_scenarios:
-            if item["protocol"] in {"mysql", "kafka", "sqlite"}:
-                self.assertEqual(item["driver_maturity"], "spec_ready")
+        self.assertEqual({item["driver_maturity"] for item in all_scenarios}, {"active"})
         filtered = cli("discover", "--tier", "crosstalk", "--protocol", "http", "--format=json")
         self.assertEqual(filtered.returncode, 0, filtered.stderr)
         scenarios = json.loads(filtered.stdout)
@@ -393,12 +391,16 @@ class ExitCodeTests(unittest.TestCase):
             self.assertEqual(report["scenarios"][0]["failure_kind"], "infrastructure")
 
     def test_not_implemented_skips_only_when_requested(self):
+        sample = next(item for item in load_scenarios() if item.id == "mysql.handshake_and_query.01")
+        pending = Scenario(sample.path, {**sample.data, "driver_maturity": "spec_ready"})
         for allow in (False, True):
-            with self.subTest(allow=allow), TemporaryDirectory() as directory, patch.object(
-                Suite, "check_capabilities", return_value=False
+            with (
+                self.subTest(allow=allow), TemporaryDirectory() as directory,
+                patch("tck.cli.load_scenarios", return_value=[pending]),
+                patch.object(Suite, "check_capabilities", return_value=False),
             ):
                 flags = ["--allow-not-implemented"] if allow else []
-                code, report = invoke("run", "--scenario", "mysql.handshake_and_query.01",
+                code, report = invoke("run", "--scenario", pending.id,
                                       "--artifacts-dir", directory, *flags)
                 self.assertEqual(code, 0 if allow else 1)
                 self.assertEqual(report["scenarios"][0]["status"], "skipped" if allow else "failed")

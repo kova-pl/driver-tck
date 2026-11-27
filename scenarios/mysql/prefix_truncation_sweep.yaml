@@ -3,7 +3,7 @@ id: mysql.prefix_truncation_sweep.01
 description: Cut twelve prefixes across MySQL authentication and result packets and check connection cleanup.
 protocol: mysql
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: mysql.handshake_and_query

@@ -3,7 +3,7 @@ id: mysql.real_caching_sha2_tls.01
 description: Authenticate MySQL 8.4 with caching_sha2_password over verified TLS and run a query.
 protocol: mysql
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: mysql

@@ -3,7 +3,7 @@ id: sqlite.unique_constraint_recovery.01
 description: Preserve the extended UNIQUE code and keep using the original connection.
 protocol: sqlite
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: sqlite
   mode: memory

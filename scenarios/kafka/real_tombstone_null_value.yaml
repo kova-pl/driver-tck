@@ -3,7 +3,7 @@ id: kafka.real_tombstone_null_value.01
 description: Distinguish null Kafka tombstones from zero-length values and preserve partition order.
 protocol: kafka
 tier: l2
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: compose
   service: kafka

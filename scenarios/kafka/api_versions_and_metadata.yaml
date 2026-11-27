@@ -3,7 +3,7 @@ id: kafka.api_versions_and_metadata.01
 description: Negotiate Kafka ApiVersions and fetch broker metadata.
 protocol: kafka
 tier: l1
-driver_maturity: spec_ready
+driver_maturity: active
 fixture:
   kind: twin
   twin_id: kafka.api_versions_and_metadata
