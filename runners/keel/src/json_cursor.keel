@@ -1,0 +1,8 @@
+// Slice a validated value from the cursor's source for the protocol adapters.
+package std.json
+
+pub fn tck_json_raw(cursor: JsonCursor, source: String) -> Result[String, JsonDecodeErr] {
+    let start = try cursor.value_start()
+    try cursor.skip_value()
+    return Ok(json_span_text(source, JsonSpan { start: start, end: cursor.state[0].pos }))
+}

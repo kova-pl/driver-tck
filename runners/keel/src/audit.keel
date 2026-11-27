@@ -1,0 +1,67 @@
+package keel_tck_runner
+
+import std.json.{JsonBuilder}
+import std.collections.{Vec}
+import std.os.{pid, run_process}
+import std.fmt.{fmt_i64}
+import std.text.{parse_i64, trim}
+
+extern "c" fn fcntl(fd: i32, command: i32) -> i32
+
+pub fn open_fds() -> i64 {
+    // POSIX F_GETFD is 1 on Darwin and Linux and takes no variadic argument.
+    let mut count = 0
+    let mut fd: i32 = 0
+    while fd < 1024 {
+        if unsafe { fcntl(fd, 1) } >= 0 { count += 1 }
+        fd += 1
+    }
+    return count
+}
+
+fn resident_kb() -> i64 {
+    // ps reports current RSS in KiB on Darwin and Linux.
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-o")
+    args.push("rss=")
+    args.push("-p")
+    args.push(fmt_i64(pid()))
+    let output = run_process("/bin/ps", args, 1024, 1000000000) catch |_| { return 0 }
+    defer output.destroy()
+    let value = output.stdout.to_str() catch |_| { return 0 }
+    return parse_i64(trim(value)) orelse 0
+}
+
+// Counts owned driver handles and buffers acquired by the runner. Keel's
+// arena-managed strings and internal driver caches are outside this count.
+pub struct ResourceAudit {
+    count: Vec[i64],
+}
+
+impl ResourceAudit {
+    pub fn create() -> ResourceAudit {
+        let count = Vec[i64].with_capacity(1)
+        count.push(0)
+        return ResourceAudit { count: count }
+    }
+
+    pub fn destroy(self) -> void { self.count.destroy() }
+    pub fn live(self) -> i64 { return self.count.get(0) orelse 0 }
+    pub fn acquire(self) -> void { self.count.set(0, self.live() + 1) }
+    pub fn release(self) -> void { self.count.set(0, self.live() - 1) }
+}
+
+pub fn audit_value(before: i64, after: i64, live_delta: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("supported", true)
+    json.field_i64("fd_before", before)
+    json.field_i64("fd_after", after)
+    json.field_i64("fd_delta", after - before)
+    json.field_i64("live_alloc_delta", live_delta)
+    json.field_i64("rss_kb_after", resident_kb())
+    json.end_object()
+    return json.finish()
+}

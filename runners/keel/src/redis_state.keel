@@ -1,0 +1,7 @@
+// Read native session state for TCK observations.
+package std.redis
+
+
+pub fn tck_redis_alive(client: RedisClient) -> bool {
+    return client.state.value.wire != None
+}

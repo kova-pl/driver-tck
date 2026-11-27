@@ -1,0 +1,33 @@
+package keel_tck_runner
+
+import execute
+import http_server
+import std.os.{args}
+
+fn capabilities() -> void {
+    println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
+        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\"]}," ++
+        "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\"]}," ++
+        "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\"]}," ++
+        "\"mysql\":{\"status\":\"not_implemented\",\"features\":[]}," ++
+        "\"kafka\":{\"status\":\"not_implemented\",\"features\":[]}}}")
+}
+
+fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
+    let mode = argv.get(1) orelse ""
+    if mode == "--capabilities" && argv.len() == 2 {
+        capabilities()
+        return 0
+    }
+    if mode == "--execute" && argv.len() == 5 && argv.get(3) == Some("--output") {
+        let input = argv.get(2) orelse ""
+        let output = argv.get(4) orelse ""
+        if input != "" && output != "" { return execute_cli(input, output) }
+    }
+    if mode == "--http-server" { return http_server_cli(argv) }
+    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT | " ++
+        "--http-server --port PORT --ready-file FILE [--max-requests N] [--timeout-ms MS]")
+    return 2
+}

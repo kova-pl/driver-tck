@@ -1,0 +1,224 @@
+package keel_tck_runner
+
+import audit
+import http_runner
+import observation
+import pg_runner
+import redis_runner
+import request
+import std.bytes.{Bytes}
+import std.http.{HttpClientConn}
+import std.internal.rt.{keel_bytes_data}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.pg.{PgClient}
+import std.redis.{RedisClient}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_current_frame() -> i64
+extern "c" fn keel_cancel_init(token: *mut u8, parent: i64, deadline_ns: i64) -> void
+// Stage-1's runtime exposes the task token but no deadline setter. On
+// the 64-bit targets, its deadline_ns is the second aligned word. Access
+// only that field so cancellation flags and subscriptions are preserved.
+extern "c" fn keel_cancel_current() -> i64
+
+fn set_deadline(deadline: i64) -> i64 {
+    let token = unsafe { keel_cancel_current() }
+    if token == 0 { return 0 }
+    let previous = unsafe { ptr_load[i64](token, 1) }
+    unsafe { ptr_store[i64](token, 1, deadline) }
+    return previous
+}
+
+enum Session {
+    Closed,
+    Http(HttpClientConn),
+    Postgres(PgClient),
+    Redis(RedisClient),
+}
+
+struct Exchange {
+    session: Session,
+    observation: Observation,
+}
+
+fn close_session(session: Session, resources: ResourceAudit) -> Observation {
+    if let Session.Closed = session { return observed(void_value()) }
+    defer resources.release()
+    match session {
+        Session.Http(client) => { client.close() },
+        Session.Postgres(client) => {
+            client.close() catch |error| { return pg_failure(error) }
+        },
+        Session.Redis(client) => { client.close() },
+        Session.Closed => {},
+    }
+    return observed(void_value())
+}
+
+fn connect_session(protocol: String, target: Target, resources: ResourceAudit) -> Exchange {
+    let mut obs = observed(void_value())
+    let session = if protocol == "http" {
+        let client = open_http(target) catch |error| {
+            return Exchange { session: Session.Closed, observation: http_failure(error) }
+        }
+        Session.Http(client)
+    } else if protocol == "pg" {
+        let client = open_pg(target) catch |error| {
+            return Exchange { session: Session.Closed, observation: pg_failure(error) }
+        }
+        obs = pg_observed(client, void_value())
+        Session.Postgres(client)
+    } else {
+        let client = open_redis(target, resources) catch |error| {
+            return Exchange { session: Session.Closed, observation: redis_failure(error, false) }
+        }
+        Session.Redis(client)
+    }
+    resources.acquire()
+    obs.alive = true
+    return Exchange { session: session, observation: obs }
+}
+
+fn run_step(session: Session, protocol: String, target: Target, op: String, step: String, resources: ResourceAudit) -> Exchange {
+    if op == "close" {
+        return Exchange { session: Session.Closed, observation: close_session(session, resources) }
+    }
+    if op == "connect" {
+        if let Session.Closed = session { return connect_session(protocol, target, resources) }
+        let mut obs = match session {
+            Session.Postgres(client) => pg_observed(client, void_value()),
+            _ => observed(void_value()),
+        }
+        obs.category = "protocol_violation"
+        obs.message = "connection is already open"
+        obs.alive = true
+        return Exchange { session: session, observation: obs }
+    }
+    let obs = match session {
+        Session.Closed => failed("closed", "connection is closed"),
+        Session.Http(client) => http_step(client, op, step),
+        Session.Postgres(client) => pg_step(client, op, step, resources),
+        Session.Redis(client) => redis_step(client, op, step, resources),
+    }
+    if !obs.alive {
+        close_session(session, resources)
+        return Exchange { session: Session.Closed, observation: obs }
+    }
+    return Exchange { session: session, observation: obs }
+}
+
+fn write_step(mut json: JsonBuilder, id: String, op: String, obs: Observation, elapsed_ns: i64) -> void {
+    json.begin_object()
+    json.field_str("id", id)
+    json.field_str("op", op)
+    json.field_str("outcome", if obs.category == "none" { "ok" } else { "err" })
+    json.field_str("error_category", obs.category)
+    json.field_str("protocol_code", obs.code)
+    json.field_str("error_message", obs.message)
+    json.field_str("tx_status", obs.tx)
+    json.field_bool("conn_alive_after", obs.alive)
+    json.field_raw("value", obs.value)
+    json.field_raw("pushes", obs.pushes)
+    json.field_f64("elapsed_ms", elapsed_ns as f64 / 1000000.0)
+    json.end_object()
+}
+
+fn execute(doc: String, output_path: String) -> i64 {
+    let protocol = get_text(doc, "protocol") orelse ""
+    let scenario = get_text(doc, "scenario_id") orelse ""
+    let target = read_target(get_raw(doc, "target") orelse "{}")
+    let steps = JsonArray.open(get_raw(doc, "steps") orelse "[]") catch |_| { return 1 }
+    let supported = protocol == "http" || protocol == "pg" || protocol == "redis"
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema_version", "1.0")
+    json.field_str("runner", "keel")
+    json.field_str("scenario_id", scenario)
+    json.field_str("protocol", protocol)
+    json.field_str("status", if supported { "completed" } else { "not_implemented" })
+    let mut result_steps = JsonBuilder.create()
+    defer result_steps.close()
+    result_steps.begin_array()
+
+    // Initialize the runtime reactor before measuring application descriptors.
+    unsafe { keel_default_reactor() }
+    let resources = ResourceAudit.create()
+    defer resources.destroy()
+    let live_before = resources.live()
+    let before = open_fds()
+    let mut session = Session.Closed
+    while true {
+        let step = (steps.next() catch |_| {
+            close_session(session, resources)
+            return 1
+        }) orelse { break }
+        let id = get_text(step, "id") orelse ""
+        let op = get_text(step, "op") orelse ""
+        let started = monotonic_now_ns()
+        let mut obs = if supported {
+            let previous = set_deadline(started + target.timeout_ns)
+            defer { set_deadline(previous) }
+            let exchange = run_step(session, protocol, target, op, step, resources)
+            session = exchange.session
+            exchange.observation
+        } else {
+            failed("not_implemented", protocol ++ " driver is not implemented")
+        }
+        let elapsed = monotonic_now_ns() - started
+        // TCP and PG collapse the reactor's deadline into a generic I/O error.
+        if elapsed >= target.timeout_ns && obs.category == "transport_error" {
+            obs.category = "timeout"
+        }
+        write_step(result_steps, id, op, obs, elapsed)
+    }
+    let previous = set_deadline(monotonic_now_ns() + target.timeout_ns)
+    close_session(session, resources)
+    set_deadline(previous)
+    let after = open_fds()
+
+    result_steps.end_array()
+    json.field_raw("steps", result_steps.finish())
+    json.field_raw("audit", audit_value(before, after, resources.live() - live_before))
+    json.end_object()
+    write_file(output_path, json.finish()) catch |_| {
+        println("cannot write observation JSON")
+        return 1
+    }
+    return 0
+}
+
+fn execute_request(request_path: String, output_path: String) -> i64 {
+    let doc = read_file(request_path) catch |_| {
+        println("cannot read request JSON")
+        return 1
+    }
+    validate_request(doc) catch |_| {
+        println("malformed request JSON")
+        return 1
+    }
+    return execute(doc, output_path)
+}
+
+pub fn execute_cli(request_path: String, output_path: String) -> i64 {
+    // The debug RESP decoder can reach its depth limit on the main stack.
+    // Give the root frame a cancellation token so its I/O still has deadlines.
+    // Stage-1's 64-bit CancelState uses 184 bytes and cancel_state is word 3
+    // of ContextFrame. The buffer covers the token's aligned native storage.
+    let token_buffer = Bytes.with_capacity(256) catch |_| { return 1 }
+    defer token_buffer.destroy()
+    let frame = unsafe { keel_current_frame() }
+    let previous = unsafe { ptr_load[*mut u8](frame, 3) }
+    let token = unsafe { keel_bytes_data(token_buffer.runtime_handle()) }
+    unsafe {
+        keel_cancel_init(token, 0, 0)
+        ptr_store[*mut u8](frame, 3, token)
+    }
+    defer { unsafe { ptr_store[*mut u8](frame, 3, previous) } }
+
+    let memory = ArenaMgr.create(268435456)
+    defer memory.destroy()
+    return with (mem: memory) { execute_request(request_path, output_path) }
+}

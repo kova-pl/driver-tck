@@ -1,0 +1,164 @@
+package keel_tck_runner
+
+import request
+import std.collections.{Vec}
+import std.http.{HttpErr, HttpKeepAliveConn, HttpResponse, HttpServer, HttpTimeouts, header_value}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64}
+
+struct ServerOptions {
+    port: i64,
+    ready_file: String,
+    max_requests: i64,
+    timeout_ns: i64,
+}
+
+fn parse_server_options(argv: Vec[String]) -> Option[ServerOptions] {
+    let mut options = ServerOptions { port: -1, ready_file: "", max_requests: 0, timeout_ns: 0 }
+    let mut i = 2
+    while i < argv.len() {
+        let flag = argv.get(i) orelse { return None }
+        let value = argv.get(i + 1) orelse { return None }
+        if flag == "--port" && options.port == -1 {
+            options.port = parse_i64(value) orelse { return None }
+            if options.port < 0 || options.port > 65535 { return None }
+        } else if flag == "--ready-file" && options.ready_file == "" && value != "" {
+            options.ready_file = value
+        } else if flag == "--max-requests" {
+            options.max_requests = parse_i64(value) orelse { return None }
+            if options.max_requests < 0 { return None }
+        } else if flag == "--timeout-ms" {
+            let timeout = parse_i64(value) orelse { return None }
+            if timeout < 0 || timeout > 2147483647 { return None }
+            options.timeout_ns = timeout * 1000000
+        } else {
+            return None
+        }
+        i += 2
+    }
+    if options.port < 0 || options.ready_file == "" { return None }
+    return Some(options)
+}
+
+fn ready_json(port: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("host", "127.0.0.1")
+    json.field_i64("port", port)
+    json.field_str("runner", "keel")
+    json.end_object()
+    return json.finish()
+}
+
+struct Served {
+    count: i64,
+    stop: bool,
+    keep: bool,
+}
+
+fn serve_request(conn: HttpKeepAliveConn, options: ServerOptions, mut count: i64) -> Served {
+    let next = conn.next_request() catch |_| { None }
+    let req = next orelse { return Served { count: count, stop: false, keep: false } }
+    count += 1
+    let shutdown = req.method == "POST" && req.path == "/shutdown"
+    let at_limit = options.max_requests > 0 && count >= options.max_requests
+    let stop = shutdown || at_limit
+    let close_route = req.method == "GET" && req.path == "/close"
+    let keep = !stop && !close_route
+    let response = if req.method == "GET" && req.path == "/chunked" {
+        let chunks: []String = ["alpha", "beta", "gamma"]
+        conn.respond_chunked(200, "text/plain", chunks, keep)
+    } else {
+        let reply = if req.method == "GET" && req.path == "/healthz" {
+            HttpResponse.ok("ok")
+        } else if req.method == "GET" && req.path == "/echo" {
+            let target = if req.query == "" { req.path } else { req.path ++ "?" ++ req.query }
+            let echo = header_value(req.headers, "X-TCK-Echo") orelse ""
+            HttpResponse.ok(req.method ++ " " ++ target ++ "|" ++ echo)
+        } else if req.method == "POST" && req.path == "/echo-body" {
+            let content_type = header_value(req.headers, "Content-Type") orelse "text/plain"
+            HttpResponse { status: 200, content_type: content_type, body: req.body }
+        } else if req.method == "HEAD" && req.path == "/head-check" {
+            // The native writer sends the body length and omits the bytes for HEAD.
+            HttpResponse.ok("head-check")
+        } else if req.method == "GET" && req.path == "/status/204" {
+            HttpResponse.no_content()
+        } else if close_route {
+            HttpResponse.ok("bye")
+        } else if shutdown {
+            HttpResponse.ok("stopping")
+        } else {
+            HttpResponse.not_found("not_found")
+        }
+        conn.respond(reply, keep)
+    }
+    response catch |_| { return Served { count: count, stop: stop, keep: false } }
+    return Served { count: count, stop: stop, keep: keep }
+}
+
+fn serve_peer(conn: HttpKeepAliveConn, options: ServerOptions, mut count: i64) -> Served {
+    defer conn.close()
+    let timeout = if options.timeout_ns > 0 { options.timeout_ns } else { 5000000000 }
+    conn.set_timeouts(HttpTimeouts { read_header_ns: timeout as u64, idle_ns: timeout as u64 })
+    while true {
+        let arena = ArenaMgr.create(8388608)
+        defer arena.destroy()
+        let served = with (mem: arena) { serve_request(conn, options, count) }
+        if !served.keep { return served }
+        count = served.count
+    }
+    return Served { count: count, stop: false, keep: false }
+}
+
+fn serve_listener(server: HttpServer, options: ServerOptions) -> Result[void, HttpErr] {
+    let mut count = 0
+    while true {
+        let conn = try server.accept_conn()
+        let served = serve_peer(conn, options, count)
+        if served.stop { return Ok(void) }
+        count = served.count
+    }
+    return Ok(void)
+}
+
+pub fn http_server_cli(argv: Vec[String]) -> i64 {
+    let options = parse_server_options(argv) orelse {
+        println("invalid --http-server arguments")
+        return 2
+    }
+    let mut server = (if options.port == 0 { HttpServer.bind_loopback() }
+        else { HttpServer.bind("127.0.0.1", options.port) }) catch |_| {
+        println("cannot bind HTTP listener")
+        return 1
+    }
+    defer server.close()
+    write_file(options.ready_file, ready_json(server.port())) catch |_| {
+        println("cannot write HTTP ready file")
+        return 1
+    }
+    if options.timeout_ns == 0 {
+        serve_listener(server, options) catch |_| { return 1 }
+        return 0
+    }
+
+    let done = Channel.create(1)
+    defer done.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + options.timeout_ns
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut code = 0
+        serve_listener(server, options) catch |_| { code = 1 }
+        done.send(code) catch |_| {}
+    }) catch |_| { return 1 }
+    let joined = scope.join()
+    if monotonic_now_ns() >= deadline { return 0 }
+    if joined != 0 { return 1 }
+    return done.recv() catch |_| { 1 }
+}

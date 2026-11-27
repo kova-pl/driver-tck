@@ -1,0 +1,71 @@
+package keel_tck_runner
+
+import std.json.{JsonBuilder}
+import std.net.{NetErr}
+import std.tls.{TlsErr}
+
+pub struct Observation {
+    category: String,
+    code: String,
+    message: String,
+    value: String,
+    pushes: String,
+    tx: String,
+    alive: bool,
+}
+
+pub fn observed(value: String) -> Observation {
+    return Observation {
+        category: "none", code: "", message: "", value: value,
+        pushes: "[]", tx: "none", alive: false,
+    }
+}
+
+pub fn void_value() -> String { return "{\"kind\":\"void\"}" }
+
+pub fn failed(category: String, message: String) -> Observation {
+    let mut result = observed(void_value())
+    result.category = category
+    result.message = message
+    return result
+}
+
+pub fn scalar(kind: String, value: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", kind)
+    json.field_str("val", value)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn int_value(value: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "int")
+    json.field_i64("val", value)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn optional_text(value: Option[String]) -> String {
+    return match value {
+        Some(text) => scalar("text", text),
+        None => "{\"kind\":\"null\"}",
+    }
+}
+
+pub fn net_category(error: NetErr) -> String {
+    return match error {
+        NetErr.BadHttp => "protocol_violation",
+        NetErr.BadFrame => "protocol_violation",
+        NetErr.FrameTooLarge => "frame_too_large",
+        _ => "transport_error",
+    }
+}
+
+pub fn tls_category(error: TlsErr) -> String {
+    return if error == TlsErr.TimedOut { "timeout" } else { "tls_error" }
+}

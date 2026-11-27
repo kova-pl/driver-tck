@@ -1,0 +1,298 @@
+package keel_tck_runner
+
+import audit
+import redis_state
+import observation
+import request
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder}
+import std.redis.{RedisClient, RedisArg, RedisErr, RedisPipeline, RedisValue}
+import std.text.{parse_i64, starts_with}
+
+pub fn open_redis(target: Target, resources: ResourceAudit) -> Result[RedisClient, RedisErr] {
+    let version = target.protocol_version
+    let database = if target.database == "" { 0 } else {
+        parse_i64(target.database) orelse { return Err(RedisErr.Protocol) }
+    }
+    if (version != 2 && version != 3) || database < 0 { return Err(RedisErr.Protocol) }
+    let client = if target.tls {
+        try RedisClient.connect_tls(target.host, target.port, tls_config(target))
+    } else {
+        try RedisClient.connect(target.host, target.port)
+    }
+    configure_redis(client, target, database, resources) catch |error| {
+        client.close()
+        return Err(error)
+    }
+    return Ok(client)
+}
+
+fn configure_redis(client: RedisClient, target: Target, database: i64, resources: ResourceAudit) -> Result[void, RedisErr] {
+    if target.password != "" {
+        try authenticate(client, target.user, target.password)
+    }
+    if target.protocol_version == 3 || database != 0 {
+        let args = Vec[RedisArg].create()
+        resources.acquire()
+        defer clear_args(args, resources)
+        if target.protocol_version == 3 {
+            args.push(RedisArg.Text("HELLO"))
+            args.push(RedisArg.Text("3"))
+            try discard_reply(client, args, resources)
+            args.clear()
+        }
+        if database != 0 {
+            args.push(RedisArg.Text("SELECT"))
+            args.push(RedisArg.Text(fmt_i64(database)))
+            try discard_reply(client, args, resources)
+        }
+    }
+    return Ok(void)
+}
+
+fn authenticate(client: RedisClient, user: String, password: String) -> Result[void, RedisErr] {
+    if user == "" { return client.auth(password) }
+    return client.auth_user(user, password)
+}
+
+pub fn redis_failure(error: RedisErr, authenticating: bool) -> Observation {
+    return match error {
+        RedisErr.Network(net) => failed(net_category(net), "Redis network I/O failed"),
+        RedisErr.Tls(tls) => failed(tls_category(tls), "Redis TLS failed"),
+        RedisErr.Protocol => failed("protocol_violation", "invalid Redis frame or command input"),
+        RedisErr.Server(message) => failed(
+            if authenticating || starts_with(message, "NOAUTH ") || starts_with(message, "WRONGPASS ") {
+                "auth_failed"
+            } else { "server_rejected" }, message),
+        RedisErr.FrameTooLarge => failed("frame_too_large", "Redis frame exceeds its limit"),
+        RedisErr.InvalidUtf8 => failed("protocol_violation", "Redis reply is not NUL-free UTF-8"),
+        RedisErr.OutOfMemory => failed("oom", "Redis allocation failed"),
+        RedisErr.Closed => failed("closed", "Redis connection is closed"),
+    }
+}
+
+fn binary_value(data: ByteBuffer) -> String {
+    return scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(data)))
+}
+
+fn text_or_bytes(data: ByteBuffer) -> String {
+    let text = data.to_str() catch |_| { return binary_value(data) }
+    return scalar("text", text)
+}
+
+fn aggregate(items: Vec[RedisValue]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < items.len() {
+        json.elem_raw(redis_value(items.get(i) orelse RedisValue.Null))
+        i += 1
+    }
+    json.end_array()
+    return "{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}"
+}
+
+// This borrows a reply. Its owner destroys the reply after serialization.
+fn redis_value(reply: RedisValue) -> String {
+    return match reply.data() {
+        RedisValue.Simple(text) => scalar("text", text),
+        RedisValue.Bulk(data) => text_or_bytes(data),
+        RedisValue.Int(n) => int_value(n),
+        RedisValue.Bool(b) => if b { "{\"kind\":\"bool\",\"val\":true}" }
+            else { "{\"kind\":\"bool\",\"val\":false}" },
+        RedisValue.Null => "{\"kind\":\"null\"}",
+        RedisValue.Double(text) => scalar("double", text),
+        RedisValue.BigNumber(text) => scalar("bignum", text),
+        RedisValue.Verbatim(data) => text_or_bytes(data),
+        RedisValue.ServerError(text) => scalar("error", text),
+        RedisValue.BlobError(data) => scalar("error", data.to_str() catch |_| {
+            base64_encode_bytes(ByteString.from_bytes(data))
+        }),
+        RedisValue.Array(items) => aggregate(items),
+        RedisValue.Map(items) => aggregate(items),
+        RedisValue.Set(items) => aggregate(items),
+        RedisValue.Push(items) => aggregate(items),
+        RedisValue.Attributed(_) => "{\"kind\":\"null\"}",
+    }
+}
+
+fn decode_bytes(text: String) -> Result[ByteBuffer, RedisErr] {
+    let decoded = base64_decode(text) catch |_| { return Err(RedisErr.Protocol) }
+    let bytes = decoded.to_bytes() catch |_| { return Err(RedisErr.OutOfMemory) }
+    return Ok(bytes)
+}
+
+fn clear_args(args: Vec[RedisArg], resources: ResourceAudit) -> void {
+    while true {
+        let arg = args.pop() orelse { break }
+        if let RedisArg.Binary(bytes) = arg { bytes.destroy(); resources.release() }
+    }
+    args.destroy()
+    resources.release()
+}
+
+fn read_args(doc: String, args: Vec[RedisArg], resources: ResourceAudit) -> Result[void, RedisErr] {
+    let values = JsonArray.open(doc) catch |_| { return Err(RedisErr.Protocol) }
+    while true {
+        let item = (values.next() catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
+        let kind = get_text(item, "kind") orelse ""
+        let value = get_text(item, "val") orelse { return Err(RedisErr.Protocol) }
+        if kind == "text" {
+            args.push(RedisArg.Text(value))
+        } else if kind == "bytes_b64" {
+            let bytes = try decode_bytes(value)
+            resources.acquire()
+            args.push(RedisArg.Binary(bytes))
+        } else {
+            return Err(RedisErr.Protocol)
+        }
+    }
+    return Ok(void)
+}
+
+fn discard_reply(client: RedisClient, args: Vec[RedisArg], resources: ResourceAudit) -> Result[void, RedisErr] {
+    let reply = try client.command(args)
+    resources.acquire()
+    reply.destroy()
+    resources.release()
+    return Ok(void)
+}
+
+fn command_value(client: RedisClient, args: Vec[RedisArg], resources: ResourceAudit) -> Result[String, RedisErr] {
+    let reply = try client.command(args)
+    resources.acquire()
+    defer { reply.destroy(); resources.release() }
+    return Ok(redis_value(reply))
+}
+
+fn queue_command(pipeline: RedisPipeline, doc: String, resources: ResourceAudit) -> Result[void, RedisErr] {
+    let args = Vec[RedisArg].create()
+    resources.acquire()
+    defer clear_args(args, resources)
+    try read_args(doc, args, resources)
+    return pipeline.queue(args)
+}
+
+fn pipeline_item(reply: RedisValue) -> String {
+    let rejected = match reply.data() {
+        RedisValue.ServerError(_) => true,
+        RedisValue.BlobError(_) => true,
+        _ => false,
+    }
+    let head = if rejected { "{\"outcome\":\"err\",\"error_category\":\"server_rejected\",\"value\":" }
+        else { "{\"outcome\":\"ok\",\"error_category\":\"none\",\"value\":" }
+    return head ++ redis_value(reply) ++ "}"
+}
+
+fn pipeline_value(client: RedisClient, commands: String, resources: ResourceAudit) -> Result[String, RedisErr] {
+    let pipeline = RedisPipeline.create()
+    resources.acquire()
+    defer { pipeline.destroy(); resources.release() }
+    let values = JsonArray.open(commands) catch |_| { return Err(RedisErr.Protocol) }
+    while true {
+        let command = (values.next() catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
+        try queue_command(pipeline, command, resources)
+    }
+    let replies = try client.flush(pipeline)
+    resources.acquire()
+    defer { replies.destroy(); resources.release() }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < replies.len() {
+        json.elem_raw(pipeline_item(replies.get(i) orelse RedisValue.Null))
+        i += 1
+    }
+    json.end_array()
+    return Ok("{\"kind\":\"pipeline\",\"items\":" ++ json.finish() ++ "}")
+}
+
+fn take_pushes(client: RedisClient, resources: ResourceAudit) -> String {
+    let replies = client.take_pushes() orelse { return "[]" }
+    resources.acquire()
+    defer { replies.destroy(); resources.release() }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < replies.len() {
+        json.elem_raw(redis_value(replies.get(i) orelse RedisValue.Null))
+        i += 1
+    }
+    json.end_array()
+    return json.finish()
+}
+
+fn redis_operation(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Result[String, RedisErr] {
+    let key = get_text(step, "key") orelse ""
+    let field = get_text(step, "field") orelse ""
+    if op == "redis.ping" { return Ok(scalar("text", try client.ping())) }
+    if op == "redis.auth" {
+        let password = get_text(step, "password") orelse ""
+        let user = get_text(step, "user") orelse ""
+        try authenticate(client, user, password)
+    } else if op == "redis.set" {
+        if let Some(encoded) = get_text(step, "value_b64") {
+            let bytes = try decode_bytes(encoded)
+            resources.acquire()
+            defer { bytes.destroy(); resources.release() }
+            try client.set_bytes(key, bytes)
+        } else {
+            try client.set(key, get_text(step, "value") orelse "")
+        }
+    } else if op == "redis.get" {
+        return Ok(optional_text(try client.get(key)))
+    } else if op == "redis.get_bytes" {
+        let bytes = (try client.get_bytes(key)) orelse { return Ok("{\"kind\":\"null\"}") }
+        resources.acquire()
+        defer { bytes.destroy(); resources.release() }
+        return Ok(binary_value(bytes))
+    } else if op == "redis.del" {
+        return Ok(int_value(try client.del(key)))
+    } else if op == "redis.incr" {
+        return Ok(int_value(try client.incr(key)))
+    } else if op == "redis.hset" {
+        return Ok(int_value(try client.hset(key, field, get_text(step, "value") orelse "")))
+    } else if op == "redis.hget" {
+        return Ok(optional_text(try client.hget(key, field)))
+    } else if op == "redis.pipeline" {
+        return pipeline_value(client, get_raw(step, "commands") orelse "[]", resources)
+    } else if op == "redis.hello" || op == "redis.sentinel" || op == "redis.command" {
+        let args = Vec[RedisArg].create()
+        resources.acquire()
+        defer clear_args(args, resources)
+        if op == "redis.hello" {
+            let version = get_int(step, "version") orelse 0
+            if version != 2 && version != 3 { return Err(RedisErr.Protocol) }
+            args.push(RedisArg.Text("HELLO"))
+            args.push(RedisArg.Text(fmt_i64(version)))
+        } else if op == "redis.sentinel" {
+            let token = get_text(step, "token") orelse "keel_sync_ok"
+            args.push(RedisArg.Text("PING"))
+            if token != "" { args.push(RedisArg.Text(token)) }
+        } else {
+            try read_args(get_raw(step, "args") orelse "[]", args, resources)
+        }
+        return command_value(client, args, resources)
+    } else if op != "redis.take_pushes" {
+        return Err(RedisErr.Protocol)
+    }
+    return Ok(void_value())
+}
+
+pub fn redis_step(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Observation {
+    let mut obs = observed(void_value())
+    obs.value = redis_operation(client, op, step, resources) catch |error| {
+        let mut failure = redis_failure(error, op == "redis.auth")
+        failure.alive = tck_redis_alive(client)
+        return failure
+    }
+    obs.alive = true
+    if op == "redis.take_pushes" { obs.pushes = take_pushes(client, resources) }
+    return obs
+}

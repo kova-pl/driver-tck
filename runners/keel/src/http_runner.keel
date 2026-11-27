@@ -1,0 +1,122 @@
+package keel_tck_runner
+
+import http_wire
+import observation
+import request
+import std.encoding.{ByteString, base64_encode_bytes}
+import std.fmt.{StringWriter, FormatWriter}
+import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpTimeouts}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{find_byte_offset, starts_with, to_lower}
+
+pub fn open_http(target: Target) -> Result[HttpClientConn, HttpErr] {
+    let client = if target.tls {
+        try HttpClientConn.connect_tls(target.host, target.port, tls_config(target))
+    } else {
+        try HttpClientConn.connect(target.host, target.port)
+    }
+    let timeout = target.timeout_ns as u64
+    client.set_timeouts(HttpTimeouts { read_header_ns: timeout, idle_ns: timeout })
+    return Ok(client)
+}
+
+fn http_response_value(response: HttpResponse) -> String {
+    let body = ByteString.from_str(response.body)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "http_response")
+    json.field_i64("status", response.status)
+    json.field_str("content_type", response.content_type)
+    json.field_str("body", body.as_text() orelse "")
+    json.field_str("body_b64", base64_encode_bytes(body))
+    json.end_object()
+    return json.finish()
+}
+
+pub fn http_failure(error: HttpErr) -> Observation {
+    return match error {
+        HttpErr.Malformed => failed("protocol_violation", "malformed HTTP message"),
+        HttpErr.Incomplete => failed("transport_error", "incomplete HTTP message"),
+        HttpErr.TrailingData => failed("protocol_violation", "trailing HTTP data"),
+        HttpErr.UnsupportedTransferEncoding => failed("protocol_violation", "unsupported HTTP transfer encoding"),
+        HttpErr.MessageTooLarge => failed("frame_too_large", "HTTP message exceeds its limit"),
+        HttpErr.InvalidPort => failed("transport_error", "invalid HTTP port"),
+        HttpErr.Network(net) => failed(net_category(net), "HTTP network I/O failed"),
+        HttpErr.TimedOut => failed("timeout", "HTTP request timed out"),
+        HttpErr.Tls(tls) => failed(tls_category(tls), "HTTP TLS failed"),
+    }
+}
+
+fn nonempty_chunks(step: String) -> String {
+    let raw = get_raw(step, "chunks") orelse { return "" }
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_array_start() catch |_| { return raw }
+    return if cursor.next_array_elem() catch |_| { true } { raw } else { "" }
+}
+
+fn step_headers(step: String, keep: bool) -> Result[String, HttpErr] {
+    let list = JsonArray.open(get_raw(step, "headers") orelse "[]") catch |_| { return Err(HttpErr.Malformed) }
+    let mut writer = StringWriter.create()
+    defer writer.close()
+    while true {
+        let field = (list.next() catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
+        let name = get_text(field, "name") orelse { return Err(HttpErr.Malformed) }
+        let lower = to_lower(name)
+        let value = get_text(field, "value") orelse { return Err(HttpErr.Malformed) }
+        if name == "" || find_byte_offset(name, ":", 0) != None ||
+            find_byte_offset(name, "\r", 0) != None || find_byte_offset(name, "\n", 0) != None ||
+            find_byte_offset(value, "\r", 0) != None || find_byte_offset(value, "\n", 0) != None {
+            return Err(HttpErr.Malformed)
+        }
+        if keep || lower != "connection" {
+            writer.write_str(name ++ ": " ++ value ++ "\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+        }
+    }
+    if !keep { writer.write_str("Connection: close\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) } }
+    let headers = writer.finish()
+    return Ok(if headers == "" { "" } else { headers[..headers.len - 2] })
+}
+
+fn http_input(op: String, step: String) -> Result[HttpInput, HttpErr] {
+    let sentinel = op == "http.sentinel"
+    let keep = sentinel || (get_bool(step, "keep_alive") orelse true)
+    let path = get_text(step, "path") orelse ""
+    let target = if sentinel && path == "" { "/healthz" } else { path }
+    if !starts_with(target, "/") || find_byte_offset(target, "#", 0) != None {
+        return Err(HttpErr.Malformed)
+    }
+    let headers = if sentinel { "" } else { try step_headers(step, keep) }
+    let body = if sentinel { "" } else {
+        let raw = get_raw(step, "body") orelse "\"\""
+        JsonCursor.create(raw).read_string() catch |_| { return Err(HttpErr.Malformed) }
+    }
+    return Ok(HttpInput {
+        method: if sentinel { "GET" } else { get_text(step, "method") orelse "GET" },
+        path: target, headers: headers, keep: keep,
+        content_type: if sentinel { "" } else { get_text(step, "content_type") orelse "" },
+        body: body,
+        chunks: if sentinel { "" } else { nonempty_chunks(step) },
+    })
+}
+
+pub fn http_step(client: HttpClientConn, op: String, step: String) -> Observation {
+    if op != "http.request" && op != "http.sentinel" {
+        let mut obs = failed("not_implemented", "unknown HTTP operation")
+        obs.alive = true
+        return obs
+    }
+    let input = http_input(op, step) catch |error| {
+        let mut obs = http_failure(error)
+        obs.alive = true
+        return obs
+    }
+    let response = tck_http_request(client, input) catch |error| {
+        let mut obs = http_failure(error)
+        obs.alive = tck_http_alive(client)
+        return obs
+    }
+    let mut obs = observed(http_response_value(response))
+    obs.alive = tck_http_alive(client)
+    return obs
+}

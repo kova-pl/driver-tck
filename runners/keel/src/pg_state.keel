@@ -1,0 +1,7 @@
+// Read native session state for TCK observations.
+package std.pg
+
+
+pub fn tck_pg_alive(client: PgClient) -> bool {
+    return client.state.value.wire != None
+}

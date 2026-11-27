@@ -1,0 +1,164 @@
+package keel_tck_runner
+
+import audit
+import pg_state
+import observation
+import request
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgRows, PgTxStatus}
+import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, replace_all, starts_with}
+
+pub fn open_pg(target: Target) -> Result[PgClient, PgError] {
+    let config = PgConfig.create_with_system_entropy(target.user, target.database, target.password)
+    if target.tls { return PgClient.connect_tls(target.host, target.port, config, tls_config(target)) }
+    return PgClient.connect(target.host, target.port, config)
+}
+
+pub fn pg_observed(client: PgClient, value: String) -> Observation {
+    let mut obs = observed(value)
+    obs.alive = true
+    obs.tx = match client.transaction_status() {
+        PgTxStatus.Idle => "idle",
+        PgTxStatus.InTransaction => "in_tx",
+        PgTxStatus.FailedTransaction => "failed_tx",
+    }
+    return obs
+}
+
+pub fn pg_failure(error: PgError) -> Observation {
+    let category = match error.kind {
+        PgErrorKind.Network(net) => net_category(net),
+        PgErrorKind.Tls(tls) => tls_category(tls),
+        PgErrorKind.TlsRefused => "tls_error",
+        PgErrorKind.Protocol => "protocol_violation",
+        PgErrorKind.Server => {
+            let state = error.sqlstate
+            if starts_with(state, "28") { "auth_failed" }
+            else if state == "08P01" { "protocol_violation" }
+            else if state == "53200" { "oom" }
+            else if state == "08003" || state == "57P01" { "closed" }
+            else if starts_with(state, "08") { "transport_error" }
+            else { "server_rejected" }
+        },
+        PgErrorKind.Authentication => "auth_failed",
+        PgErrorKind.UnsupportedAuth => "auth_failed",
+        PgErrorKind.Entropy => "auth_failed",
+        PgErrorKind.FrameTooLarge => "frame_too_large",
+        PgErrorKind.OutOfMemory => "oom",
+        PgErrorKind.Closed => "closed",
+    }
+    let mut obs = failed(category, error.message)
+    obs.code = error.sqlstate
+    return obs
+}
+
+fn affected_rows(tag: String) -> i64 {
+    let mut start = 0
+    while true {
+        let separator = find_byte_offset(tag, " ", start) orelse { break }
+        start = separator + 1
+    }
+    return parse_i64(byte_slice(tag, start, byte_len(tag))) orelse 0
+}
+
+fn rows_value(rows: PgRows, include_data: bool) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    let tag = rows.command_tag()
+    json.field_str("kind", "rows")
+    json.field_str("command_tag", tag)
+    json.field_i64("affected_rows", if include_data { 0 } else { affected_rows(tag) })
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    let mut col = 0
+    while include_data && col < rows.col_count() {
+        columns.elem_str(rows.col_name(col) orelse "")
+        col += 1
+    }
+    columns.end_array()
+    json.field_raw("columns", columns.finish())
+    let mut values = JsonBuilder.create()
+    defer values.close()
+    values.begin_array()
+    let mut row = 0
+    while include_data && row < rows.row_count() {
+        values.begin_array()
+        col = 0
+        while col < rows.col_count() {
+            values.elem_raw(optional_text(rows.get_str(row, col)))
+            col += 1
+        }
+        values.end_array()
+        row += 1
+    }
+    values.end_array()
+    json.field_raw("rows", values.finish())
+    json.end_object()
+    return json.finish()
+}
+
+fn run_sql(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    let sql = if op == "pg.sentinel" {
+        let mut token = get_text(step, "token") orelse "keel_sync_ok"
+        if client.parameter("standard_conforming_strings") == Some("off") {
+            token = replace_all(token, "\\", "\\\\")
+        }
+        "SELECT '" ++ replace_all(token, "'", "''") ++ "' AS sentinel"
+    } else { get_text(step, "sql") orelse "" }
+    let extended = op == "pg.query_params" || op == "pg.exec_params"
+    let rows = if extended {
+        let params = Vec[Option[String]].create()
+        resources.acquire()
+        defer { params.destroy(); resources.release() }
+        let bad_param = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL parameter" }
+        let values = JsonArray.open(get_raw(step, "params") orelse "[]") catch |_| { return Err(bad_param) }
+        while true {
+            let param = (values.next() catch |_| { return Err(bad_param) }) orelse { break }
+            let kind = get_text(param, "kind") orelse ""
+            if kind == "text" {
+                params.push(Some(get_text(param, "val") orelse ""))
+            } else if kind == "null" {
+                params.push(None)
+            } else {
+                return Err(PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL parameter kind" })
+            }
+        }
+        try client.query_params(sql, params)
+    } else {
+        try client.query(sql)
+    }
+    resources.acquire()
+    defer { rows.destroy(); resources.release() }
+    return Ok(rows_value(rows, op != "pg.exec" && op != "pg.exec_params"))
+}
+
+fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    if op == "pg.begin" { try client.begin() }
+    else if op == "pg.commit" { try client.commit() }
+    else if op == "pg.rollback" { try client.rollback() }
+    else { return run_sql(client, op, step, resources) }
+    return Ok(void_value())
+}
+
+pub fn pg_step(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Observation {
+    if op != "pg.query" && op != "pg.exec" && op != "pg.query_params" && op != "pg.exec_params" &&
+        op != "pg.begin" && op != "pg.commit" && op != "pg.rollback" && op != "pg.sentinel" {
+        let mut obs = pg_observed(client, void_value())
+        obs.category = "not_implemented"
+        obs.message = "unknown PostgreSQL operation"
+        return obs
+    }
+    let value = pg_value(client, op, step, resources) catch |error| {
+        let mut obs = pg_failure(error)
+        if tck_pg_alive(client) {
+            let state = pg_observed(client, void_value())
+            obs.tx = state.tx
+            obs.alive = true
+        }
+        return obs
+    }
+    return pg_observed(client, value)
+}

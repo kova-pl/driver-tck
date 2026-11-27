@@ -1,0 +1,76 @@
+// Stage-1 uses package visibility for the native client's wire helpers.
+// This extension lives in the runner and is compiled alongside std.http.
+package std.http
+
+import std.http
+import std.fmt.{StringWriter, FormatWriter, fmt_hex_lower}
+import std.json.{JsonCursor}
+import std.text.{byte_len}
+
+pub struct HttpInput {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+    pub content_type: String,
+    pub body: String,
+    pub chunks: String,
+    pub keep: bool,
+}
+
+pub fn tck_http_alive(client: HttpClientConn) -> bool {
+    return client.socket.is_open()
+}
+
+fn tck_http_chunks(head: String, document: String) -> Result[String, HttpErr] {
+    let mut writer = StringWriter.create()
+    defer writer.close()
+    writer.write_str(head) catch |_| { return Err(HttpErr.MessageTooLarge) }
+    let cursor = JsonCursor.create(document)
+    cursor.expect_array_start() catch |_| { return Err(HttpErr.Malformed) }
+    let mut body_bytes = 0
+    let mut wire_bytes = byte_len(head) + 5
+    while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
+        let chunk = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+        let size = byte_len(chunk)
+        if size == 0 { continue }
+        let hex = fmt_hex_lower(size)
+        body_bytes += size
+        wire_bytes += byte_len(hex) + size + 4
+        if body_bytes > max_body_bytes() || wire_bytes > max_message_bytes() {
+            return Err(HttpErr.MessageTooLarge)
+        }
+        writer.write_str(hex ++ "\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+        writer.write_str(chunk) catch |_| { return Err(HttpErr.MessageTooLarge) }
+        writer.write_str("\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    }
+    writer.write_str("0\r\n\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    return Ok(writer.finish())
+}
+
+pub fn tck_http_request(client: HttpClientConn, input: HttpInput) -> Result[HttpResponse, HttpErr] {
+    try client.socket.check()
+    let mut headers = input.headers
+    if header_value(headers, "Host") == None {
+        let host = try client.request_head("")
+        headers = if headers == "" { host } else { host ++ "\r\n" ++ headers }
+    }
+    if input.content_type != "" && header_value(headers, "Content-Type") == None {
+        if !is_field_value(input.content_type) { return Err(HttpErr.Malformed) }
+        headers = headers ++ "\r\nContent-Type: " ++ input.content_type
+    }
+    if input.chunks != "" { headers = headers ++ "\r\nTransfer-Encoding: chunked" }
+
+    let parts = split_target(input.path)
+    let empty_body = input.chunks != ""
+    let raw = try format_http_request_with_connection(HttpRequest {
+        method: input.method, path: parts.path, query: parts.query, headers: headers,
+        body: if empty_body { "" } else { input.body },
+    }, input.keep)
+    let wire = if empty_body {
+        try tck_http_chunks(http_slice(raw, 0, byte_len(raw) - 5), input.chunks)
+    } else { raw }
+    let fields = try inspect_headers(headers)
+    let response = try client.exchange(wire, input.method)
+    if !input.keep || fields.close_connection { client.socket.disconnect() }
+    return Ok(response)
+}

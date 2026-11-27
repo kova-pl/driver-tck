@@ -1,0 +1,9 @@
+.tck-artifacts/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+.keel-cache/
+/runners/go/go-runner
+/runners/keel/keel-runner
+build/
