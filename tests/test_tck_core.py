@@ -94,6 +94,7 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(selected.keelc.resolve(), Path(sys.executable).resolve())
             self.assertEqual(selected.driver_packages, {
                 "http": "std.http", "pg": "x.pg", "redis": "x.redis", "mysql": "x.mysql", "kafka": "x.kafka",
+                "sqlite": "x.sqlite",
             })
             compat = resolve_target("keel-stdlib-compat", "./missing-keelc")
             self.assertEqual(compat.keelc, ROOT / "missing-keelc")

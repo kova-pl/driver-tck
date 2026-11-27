@@ -20,7 +20,7 @@
     "id": {
       "type": "string",
       "maxLength": 128,
-      "pattern": "^(http|pg|redis|mysql|kafka)(\\.[a-z0-9_]+)+$"
+      "pattern": "^(http|pg|redis|mysql|kafka|sqlite)(\\.[a-z0-9_]+)+$"
     },
     "description": {
       "type": "string",
@@ -32,7 +32,8 @@
         "pg",
         "redis",
         "mysql",
-        "kafka"
+        "kafka",
+        "sqlite"
       ]
     },
     "tier": {
@@ -208,6 +209,60 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "mode"
+          ],
+          "properties": {
+            "kind": {
+              "const": "sqlite"
+            },
+            "mode": {
+              "enum": [
+                "memory",
+                "file"
+              ]
+            },
+            "wal": {
+              "type": "boolean"
+            },
+            "busy_timeout_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "read_only": {
+              "type": "boolean"
+            },
+            "setup": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/step"
+              },
+              "minItems": 1
+            },
+            "post_check": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/step"
+              },
+              "minItems": 1
+            },
+            "post_check_expected": {
+              "$ref": "#/$defs/expectations"
+            },
+            "sweep": {
+              "const": "oom_alloc"
+            },
+            "sweep_points": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -317,6 +372,26 @@
               },
               "expected": {
                 "$ref": "#/$defs/expectations"
+              },
+              "sync": {
+                "description": "SQLite file fixture coordination keyed by role step ID. A step waits before execution and signals after completion.",
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "properties": {
+                    "wait_for": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                    },
+                    "signal": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                    }
+                  },
+                  "additionalProperties": false
+                }
               }
             },
             "additionalProperties": false
@@ -2421,6 +2496,433 @@
             "cancel_after_ms": {
               "type": "integer",
               "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.exec"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.query"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql",
+            "params"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.exec_params"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "params": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/sqlite_param"
+              }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql",
+            "params"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.query_params"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "params": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/sqlite_param"
+              }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql",
+            "iterations"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.prepare_loop"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "params": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/sqlite_param"
+              }
+            },
+            "iterations": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.begin"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.begin_immediate"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.commit"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.rollback"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.savepoint"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.rollback_to"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.release_savepoint"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.sentinel"
+            },
+            "token": {
+              "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sqlite_param": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "null"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "int"
+            },
+            "val": {
+              "type": "string",
+              "pattern": "^[+-]?[0-9]+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "float"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bytes_b64"
+            },
+            "val": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+              "contentEncoding": "base64"
             }
           },
           "additionalProperties": false

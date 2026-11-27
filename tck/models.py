@@ -1,12 +1,13 @@
 """Load scenario fixtures and construct requests for the locked runner CLI."""
 
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from .validator import SchemaError, require_json, validate
 
 ROOT = Path(__file__).resolve().parents[1]
-PROTOCOLS = ("http", "pg", "redis", "mysql", "kafka")
+PROTOCOLS = ("http", "pg", "redis", "mysql", "kafka", "sqlite")
 TIERS = ("l1", "l2", "crosstalk", "soak")
 PROFILES = ("core", "all", "ha")
 TARGET_DEFAULTS = {
@@ -59,6 +60,10 @@ class Scenario:
         compose = self.fixture["kind"] == "compose"
         if self.protocol == "redis" and compose:
             defaults.update(user="default", password="tck")
+        if self.protocol == "sqlite":
+            defaults.update(database=":memory:", wal=self.fixture.get("wal", False),
+                            busy_timeout_ms=int(self.fixture.get("busy_timeout_ms", 0)),
+                            read_only=self.fixture.get("read_only", False))
         target = defaults | self.data.get("target", {}) | endpoint | {"namespace": namespace}
         if self.protocol == "kafka":
             target["topic"] = (f"{namespace}_{target['topic'] or 'topic'}"
@@ -69,9 +74,11 @@ class Scenario:
             target["ca_file"] = str((ROOT / target["ca_file"]).resolve())
         steps = self.steps
         if setup:
-            steps = _wrap_session(self.fixture["setup"], "setup")
+            steps = _wrap_session(self.fixture.get("setup", ()), "setup")
         if observer:
             steps = _observer_steps(self.fixture)
+        if self.protocol == "sqlite" and not (setup or observer):
+            steps = _sqlite_session(steps, self.fixture)
         if compose:
             steps = _substitute_namespace(steps, namespace)
         return {"schema_version": "1.0", "scenario_id": self.id, "protocol": self.protocol,
@@ -79,10 +86,15 @@ class Scenario:
 
     def expectations(self, namespace):
         expected = self.data.get("expected", [])
+        if self.protocol == "sqlite":
+            projections = {entry["id"]: entry for entry in expected}
+            return [{"id": step["id"], "outcome": "ok", **projections.get(step["id"], {})}
+                    for step in _sqlite_session(self.steps, self.fixture)]
         return _substitute_namespace(expected, namespace) if self.fixture["kind"] == "compose" else expected
 
     def observer_expectations(self, namespace):
-        return _substitute_namespace(self.fixture["post_check_expected"], namespace)
+        expected = self.fixture["post_check_expected"]
+        return expected if self.protocol == "sqlite" else _substitute_namespace(expected, namespace)
 
 
 def _wrap_session(steps, prefix):
@@ -95,6 +107,46 @@ def _observer_steps(fixture):
     if any(step["op"] in {"connect", "close"} for step in steps):
         return steps
     return _wrap_session(steps, "post_check")
+
+
+def _sqlite_session(steps, fixture):
+    if fixture["mode"] != "memory" or not fixture.get("setup"):
+        return steps
+    setup = [step | {"id": f"fixture_{step['id']}"} for step in fixture["setup"]]
+    return [steps[0], *setup, *steps[1:]]
+
+
+def _check_role_sync(data, roles):
+    if not any("sync" in role for role in roles):
+        return
+    fixture = data["fixture"]
+    if fixture["kind"] != "sqlite" or fixture["mode"] != "file" or "sweep" in fixture:
+        raise SchemaError("$.concurrency.roles.sync: requires a SQLite file fixture without a sweep")
+    order, signals, waits = TopologicalSorter(), {}, {}
+    for role in roles:
+        sync = role.get("sync", {})
+        if sync.keys() - {step["id"] for step in role["steps"]}:
+            raise SchemaError("$.concurrency.roles.sync: unknown step ID")
+        prior = None
+        for step in role["steps"]:
+            node = (role["name"], step["id"])
+            order.add(node, *(() if prior is None else (prior,)))
+            prior = node
+            gate = sync.get(step["id"], {})
+            if marker := gate.get("signal"):
+                if marker in signals:
+                    raise SchemaError(f"$.concurrency.roles.sync: duplicate signal {marker!r}")
+                signals[marker] = node
+            if marker := gate.get("wait_for"):
+                waits[node] = marker
+    for node, marker in waits.items():
+        if marker not in signals:
+            raise SchemaError(f"$.concurrency.roles.sync: missing signal {marker!r}")
+        order.add(node, signals[marker])
+    try:
+        order.prepare()
+    except CycleError as exc:
+        raise SchemaError("$.concurrency.roles.sync: cyclic step dependencies") from exc
 
 
 def _substitute_namespace(value, namespace):
@@ -143,7 +195,17 @@ def _semantic_check(data):
     kind = fixture["kind"]
     if not data["id"].startswith(protocol + "."):
         raise SchemaError("$.id: prefix must match protocol")
-    if tier != "soak" and kind != {"l1": "twin", "l2": "compose", "crosstalk": "http_server"}[tier]:
+    if protocol == "sqlite" or kind == "sqlite":
+        if protocol != "sqlite" or kind != "sqlite" or tier not in {"l1", "soak"}:
+            raise SchemaError("$.fixture.kind: SQLite requires a SQLite fixture in l1 or soak")
+        if fixture["mode"] == "memory":
+            if fixture.get("wal") or "post_check" in fixture or "concurrency" in data:
+                raise SchemaError("$.fixture.mode: WAL, post_check and concurrency require a file")
+            if fixture.get("read_only") and fixture.get("setup"):
+                raise SchemaError("$.fixture.setup: read-only setup requires a file")
+        if "sweep_points" in fixture and "sweep" not in fixture:
+            raise SchemaError("$.fixture.sweep_points: requires a sweep")
+    elif tier != "soak" and kind != {"l1": "twin", "l2": "compose", "crosstalk": "http_server"}[tier]:
         raise SchemaError("$.fixture.kind: fixture does not match tier")
     if kind == "compose" and fixture["service"] != protocol:
         raise SchemaError("$.fixture.service: service must match protocol")
@@ -157,6 +219,8 @@ def _semantic_check(data):
     _check_session(data["steps"], expected, protocol, kind, "$.steps")
     if setup := fixture.get("setup"):
         _check_session(_wrap_session(setup, "setup"), [], protocol, kind, "$.fixture.setup")
+        if fixture.get("mode") == "memory":
+            _check_session(_sqlite_session(data["steps"], fixture), expected, protocol, kind, "$.steps")
     if ("post_check" in fixture) != ("post_check_expected" in fixture):
         raise SchemaError("$.fixture: post_check and post_check_expected must be provided together")
     if "post_check" in fixture:
@@ -170,6 +234,7 @@ def _semantic_check(data):
             raise SchemaError("$.concurrency.roles: require one uniquely named role per worker")
         for index, role in enumerate(roles):
             _check_session(role["steps"], role["expected"], protocol, kind, f"$.concurrency.roles[{index}]")
+        _check_role_sync(data, roles)
     if (kind != "compose" or len(data["runners"]) == 1) and not (expected or roles):
         raise SchemaError("$.expected: fixture requires a reviewed step expectation")
 

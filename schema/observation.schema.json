@@ -31,7 +31,8 @@
         "pg",
         "redis",
         "mysql",
-        "kafka"
+        "kafka",
+        "sqlite"
       ]
     },
     "status": {

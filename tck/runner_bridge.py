@@ -790,6 +790,41 @@ class Suite:
         request, observation, _ = results[0]
         return request, observation, observer_failure
 
+    def _run_sqlite_group(self, scenario, runner, namespace, directory, workers, *, oom_after=None):
+        fixture = scenario.fixture
+        flags = () if oom_after is None else ("--oom-fail-after", str(oom_after))
+        with ExitStack() as stack:
+            endpoint = {"database": ":memory:"}
+            if fixture["mode"] == "file":
+                scratch = Path(stack.enter_context(TemporaryDirectory(prefix=f"{namespace}-", dir=directory)))
+                endpoint["database"] = str(scratch / "tck.db")
+                if any(role.get("sync") for role in scenario.data.get("concurrency", {}).get("roles", [])):
+                    endpoint["sqlite_sync_dir"] = str(scratch)
+                if fixture.get("setup") or fixture.get("wal") or fixture.get("read_only"):
+                    # Initialize WAL before opening any role connections, and seed
+                    # the file in a writable session when the primary is read-only.
+                    setup = scenario.request(endpoint | {"read_only": False}, namespace, setup=True)
+                    observation = self._request(self.build("go"), "go", setup, directory, ".setup")
+                    expected = [{"id": step["id"], "outcome": "ok"} for step in setup["steps"]]
+                    if observation["status"] != "completed":
+                        raise InfraError("Go oracle could not initialize SQLite fixture")
+                    if failure := compare(setup, {"go": observation}, expected):
+                        raise InfraError(f"SQLite fixture setup failed: {compact_json(failure.detail)}")
+
+            def execute(worker, worker_dir):
+                request = worker.request(endpoint, namespace)
+                observation = self._request(self.binaries[runner], runner, request, worker_dir, extra_args=flags)
+                return request, observation, None
+
+            results = _parallel(workers, execute)
+            observer_failure = None
+            if (oom_after is None and "post_check" in fixture
+                    and all(result["status"] == "completed" for _, result, _ in results)):
+                observer_failure = self._post_check(scenario, endpoint | {"read_only": True}, namespace, directory)
+                if observer_failure:
+                    write_json(directory / "post_check.failure.json", observer_failure.detail)
+        return results, observer_failure
+
     def _repro(self, scenario):
         command = [str(ROOT / "bin/tck"), "run", "--scenario", scenario.id,
                    "--runner", self.args.runner, "--driver-target", self.target.name]
@@ -888,11 +923,15 @@ class Suite:
             worker = scenario
             if roles:
                 role = roles[index]
-                steps = [
-                    {"role": role["name"], **step, "barrier_file": barrier}
-                    if step["op"] == "kafka.rebalance_sync" else step
-                    for step in role["steps"]
-                ]
+                if scenario.protocol == "sqlite":
+                    sync = role.get("sync", {})
+                    steps = [step | sync.get(step["id"], {}) for step in role["steps"]]
+                else:
+                    steps = [
+                        {"role": role["name"], **step, "barrier_file": barrier}
+                        if step["op"] == "kafka.rebalance_sync" else step
+                        for step in role["steps"]
+                    ]
                 worker = replace(scenario, data=scenario.data | {"steps": steps, "expected": role["expected"]})
             worker_dir = directory / f"worker-{index + 1:02d}"
             worker_dir.mkdir()
@@ -913,6 +952,9 @@ class Suite:
                 self.soak_requests = {path: process for (_, path), process in zip(workers, persistent[runner])}
             if kind == "compose" and len(workers) > 1:
                 runs, observer_failure = self._run_compose_group(scenario, runner, namespace, runner_dir, workers)
+                auxiliary = auxiliary or observer_failure
+            elif kind == "sqlite":
+                runs, observer_failure = self._run_sqlite_group(scenario, runner, namespace, runner_dir, workers)
                 auxiliary = auxiliary or observer_failure
             else:
                 method = {"twin": self._run_twin, "compose": self._run_compose, "http_server": self._run_http}[kind]
@@ -985,9 +1027,11 @@ class Suite:
                 if sweep == "prefix_truncation":
                     affected = next(step for start, stop, step in ranges if start <= offset < stop)
                     flags["truncate_step"] = affected
-                request, result, assertion = self._run_twin(
-                    scenario, runner, namespace, trial, **flags,
-                )
+                if scenario.fixture["kind"] == "sqlite":
+                    runs, _ = self._run_sqlite_group(scenario, runner, namespace, trial, [(scenario, trial)], **flags)
+                    request, result, assertion = runs[0]
+                else:
+                    request, result, assertion = self._run_twin(scenario, runner, namespace, trial, **flags)
                 if affected is not None and result["status"] == "completed":
                     cut = _json_file(trial / "twin.trace.json").get("truncation")
                     if cut != {"offset": offset, "step_index": affected}:

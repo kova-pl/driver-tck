@@ -73,7 +73,7 @@
           "scenario_id": {
             "type": "string",
             "maxLength": 128,
-            "pattern": "^(http|pg|redis|mysql|kafka)(\\.[a-z0-9_]+)+$"
+            "pattern": "^(http|pg|redis|mysql|kafka|sqlite)(\\.[a-z0-9_]+)+$"
           },
           "protocol": {
             "enum": [
@@ -81,7 +81,8 @@
               "pg",
               "redis",
               "mysql",
-              "kafka"
+              "kafka",
+              "sqlite"
             ]
           },
           "tier": {

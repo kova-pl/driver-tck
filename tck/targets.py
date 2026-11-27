@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shutil
 
-from .models import ROOT
+from .models import PROTOCOLS, ROOT
 from .validator import SchemaError
 
 BUILTIN_RUNNER = ROOT / "runners/keel/src/main.keel"
@@ -79,7 +79,7 @@ def resolve_target(name=None, keelc=None):
         compiler = compiler_override or binding["keelc"].replace("${keel_root}", str(root))
         packages = binding.get("driver_packages", {})
         if not isinstance(packages, dict) or any(
-            protocol not in ("http", "pg", "redis", "mysql", "kafka")
+            protocol not in PROTOCOLS
             or package not in ({"std.http"} if protocol == "http" else {f"std.{protocol}", f"x.{protocol}"})
             for protocol, package in packages.items()
         ):

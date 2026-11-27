@@ -70,6 +70,30 @@ def v2_audit(result, **fields):
 
 
 class SchemaV2Tests(unittest.TestCase):
+    def test_sqlite_memory_setup_and_file_requirements(self):
+        fixture = {"kind": "sqlite", "mode": "memory",
+                   "setup": [step("create", "sqlite.exec", sql="CREATE TABLE t (id INTEGER)")]}
+        candidate = scenario("sqlite", fixture=fixture)
+        check_scenario(candidate)
+        request = candidate.request({}, "tck_test")
+        self.assertEqual(request["target"]["database"], ":memory:")
+        self.assertEqual([item["id"] for item in request["steps"]], ["connect", "fixture_create", "query", "close"])
+        self.assertIn({"id": "fixture_create", "outcome": "ok"}, candidate.expectations("tck_test"))
+        with self.assertRaisesRegex(SchemaError, "require a file"):
+            check_scenario(scenario("sqlite", fixture=fixture | {"wal": True}))
+
+    def test_sqlite_role_sync_rejects_a_cycle(self):
+        roles = [{"name": name, "steps": session(step("read", "sqlite.query", sql="SELECT 1")),
+                  "expected": [{"id": "read", "outcome": "ok"}], "sync": {"read": sync}}
+                 for name, sync in (("reader", {"signal": "ready"}),
+                                    ("writer", {"wait_for": "ready", "signal": "done"}))]
+        candidate = scenario("sqlite", fixture={"kind": "sqlite", "mode": "file"},
+                             concurrency={"mode": "roles", "workers": 2, "roles": roles})
+        check_scenario(candidate)
+        roles[0]["sync"]["read"]["wait_for"] = "done"
+        with self.assertRaisesRegex(SchemaError, "cyclic"):
+            check_scenario(candidate)
+
     def test_all_v2_operations_and_fixture_fields(self):
         rows = {"kind": "rows", "command_tag": "SELECT", "affected_rows": 0, "columns": [], "rows": []}
         messages = [{"kind": "text", "val": "猫"}, {"kind": "binary", "val": "AA=="}]
@@ -290,6 +314,43 @@ class SuiteV2Tests(unittest.TestCase):
         self.capabilities = patch.object(self.suite, "check_capabilities", return_value=True)
         self.capabilities.start()
         self.addCleanup(self.capabilities.stop)
+
+    def test_sqlite_file_shared_by_workers_then_read_by_observer_and_removed(self):
+        candidate = scenario("sqlite", fixture={
+            "kind": "sqlite", "mode": "file", "wal": True, "read_only": True, "busy_timeout_ms": 25,
+            "setup": [step("seed", "sqlite.exec", sql="CREATE TABLE t (id INTEGER)")],
+            "post_check": [step("observe", "sqlite.query", sql="SELECT id FROM t")],
+            "post_check_expected": [{"id": "observe", "outcome": "ok"}],
+        }, concurrency={"mode": "identical", "workers": 2})
+        directory = self.path / "sqlite"
+        directory.mkdir()
+        visits = []
+
+        def request(_binary, runner, payload, worker_dir, suffix="", *, extra_args=()):
+            target = payload["target"]
+            db = Path(target["database"])
+            self.assertTrue(db.is_relative_to(directory))
+            self.assertEqual(target["busy_timeout_ms"], 25)
+            self.assertTrue(target["wal"])
+            self.assertEqual(target["read_only"], suffix != ".setup")
+            if suffix == ".setup":
+                db.touch()
+                db.with_suffix(".db-wal").touch()
+            self.assertTrue(db.is_file())
+            visits.append((suffix, runner, db, worker_dir))
+            return observation(runner, payload)
+
+        with patch.object(self.suite, "_request", side_effect=request), patch.object(self.suite, "build"):
+            failure, skipped, _ = self.suite._round(candidate, ["keel", "go"], directory)
+        self.assertIsNone(failure)
+        self.assertIsNone(skipped)
+        for start, runner in ((0, "keel"), (4, "go")):
+            group = visits[start:start + 4]
+            self.assertEqual([visit[:2] for visit in group],
+                             [(".setup", "go"), ("", runner), ("", runner), (".post_check", "go")])
+            self.assertEqual(len({visit[2] for visit in group}), 1)
+            self.assertFalse(group[0][2].parent.exists())
+        self.assertNotEqual(visits[0][2], visits[4][2])
 
     def test_independent_post_check_pass_mismatch_and_after_timeout(self):
         direct = {"host": "127.0.0.1", "port": 15432, "tls": True, "ca_file": str(self.path / "ca.pem")}
