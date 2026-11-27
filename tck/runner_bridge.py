@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
@@ -158,12 +158,12 @@ def compose_action(action, profiles="core", directory=None, services=()):
 
 
 @contextmanager
-def _background(command, directory, name):
+def _background(command, directory, name, *, stdin=None):
     with (directory / f"{name}.stdout").open("xb") as out, (
         directory / f"{name}.stderr"
     ).open("xb") as err:
         try:
-            process = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=err, start_new_session=True)
+            process = subprocess.Popen(command, cwd=ROOT, stdin=stdin, stdout=out, stderr=err, start_new_session=True)
         except OSError as exc:
             raise InfraError(f"cannot start {name}: {exc}") from exc
         try:
@@ -411,8 +411,58 @@ def _rss_growth(samples):
     return None
 
 
+class SoakRunner:
+    def __init__(self, process, directory, runner):
+        self.process = process
+        self.request = directory / "request.json"
+        self.result = directory / "result.json"
+        self.log = directory / f"{runner}.stderr"
+
+    @classmethod
+    @contextmanager
+    def start(cls, binary, directory, runner, rounds):
+        directory.mkdir()
+        command = [str(binary), "--execute", str(directory / "request.json"),
+                   "--output", str(directory / "result.json"), "--soak-rounds", str(rounds),
+                   "--soak-control", "stdin"]
+        with _background(command, directory, runner, stdin=subprocess.PIPE) as process:
+            try:
+                yield cls(process, directory, runner)
+            finally:
+                with suppress(BrokenPipeError):
+                    process.stdin.close()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1)
+
+    def execute(self, request_file, result_file, timeout):
+        self.result.unlink(missing_ok=True)
+        shutil.copyfile(request_file, self.request)
+        try:
+            self.process.stdin.write(b"\n")
+            self.process.stdin.flush()
+        except BrokenPipeError as exc:
+            self.finish()
+            raise InfraError("soak runner closed its input before the next round") from exc
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            exited = self.process.poll() is not None
+            if self.result.is_file():
+                shutil.copyfile(self.result, result_file)
+                return
+            if exited:
+                self.finish()
+                raise InfraError("soak runner exited without a round observation")
+            time.sleep(0.01)
+        raise InfraError(f"soak runner did not publish a round observation within {timeout:g} seconds")
+
+    def finish(self):
+        _wait(self.process, "soak runner")
+        _require_success(self.process, "soak runner", self.log)
+
+
 class Suite:
     def __init__(self, target, args):
+        self.soak_requests = {}
         self.target = target
         self.args = args
         self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:12]
@@ -514,10 +564,14 @@ class Suite:
         request_file = directory / f"request{suffix}.json"
         result_file = directory / f"{runner}.result{suffix}.json"
         write_json(request_file, request)
-        result = _execute([str(binary), "--execute", str(request_file), "--output", str(result_file), *extra_args],
-                          directory=directory, name=f"{runner}{suffix}",
-                          timeout=max(15, len(request["steps"]) * request["target"]["timeout_ms"] / 1000 + 5))
-        _require_success(result, f"{runner} --execute", directory / f"{runner}{suffix}.stderr")
+        timeout = max(15, len(request["steps"]) * request["target"]["timeout_ms"] / 1000 + 5)
+        persistent = self.soak_requests.get(directory) if not suffix and not extra_args else None
+        if persistent:
+            persistent.execute(request_file, result_file, timeout)
+        else:
+            result = _execute([str(binary), "--execute", str(request_file), "--output", str(result_file), *extra_args],
+                              directory=directory, name=f"{runner}{suffix}", timeout=timeout)
+            _require_success(result, f"{runner} --execute", directory / f"{runner}{suffix}.stderr")
         return _observation(result_file, runner, request)
 
     def _run_twin(self, scenario, runner, namespace, directory, *, truncate_at=None, truncate_step=None, oom_after=None):
@@ -791,21 +845,36 @@ class Suite:
         if rounds == 1 and scenario.tier != "soak":
             failure, skipped, _ = self._round(scenario, runners, directory)
             return failure, skipped
+        return self._soak(scenario, runners, directory, rounds)
+
+    def _soak(self, scenario, runners, directory, rounds):
         samples = []
         failure = skipped = None
-        for index in range(1, rounds + 1):
-            round_dir = directory / f"round-{index:04d}"
-            round_dir.mkdir()
-            failure, skipped, rss = self._round(scenario, runners, round_dir)
-            if failure or skipped:
-                if failure:
+        count = int(scenario.data.get("concurrency", {}).get("workers", 1))
+        with ExitStack() as stack:
+            persistent = {runner: [stack.enter_context(SoakRunner.start(
+                self.binaries[runner], directory / f"soak-{runner}-{index + 1:02d}", runner, rounds,
+            )) for index in range(count)] for runner in runners}
+            stack.callback(lambda: self.soak_requests.clear())
+            pids = {runner: [worker.process.pid for worker in workers] for runner, workers in persistent.items()}
+            for index in range(1, rounds + 1):
+                round_dir = directory / f"round-{index:04d}"
+                round_dir.mkdir()
+                failure, skipped, rss = self._round(scenario, runners, round_dir, persistent=persistent)
+                if failure or skipped:
+                    if failure:
+                        failure = replace(failure, detail={"round": index, **failure.detail})
+                    break
+                samples.append(rss)
+                if failure := _rss_growth(samples):
                     failure = replace(failure, detail={"round": index, **failure.detail})
-                break
-            samples.append(rss)
-            if failure := _rss_growth(samples):
-                failure = replace(failure, detail={"round": index, **failure.detail})
-                break
-        write_json(directory / "rss.json", {"rss_kb_after": samples, "tolerance_kb": RSS_TOLERANCE_KB})
+                    break
+            if not failure and not skipped:
+                for workers in persistent.values():
+                    for worker in workers:
+                        worker.finish()
+        write_json(directory / "rss.json", {"rss_kb_after": samples, "final_rss_kb_after": samples[-1] if samples else {},
+                                           "runner_pids": pids, "tolerance_kb": RSS_TOLERANCE_KB})
         return failure, skipped
 
     def _workers(self, scenario, directory):
@@ -830,7 +899,7 @@ class Suite:
             workers.append((worker, worker_dir))
         return workers
 
-    def _round(self, scenario, runners, directory):
+    def _round(self, scenario, runners, directory, *, persistent=None):
         kind = scenario.fixture["kind"]
         results = {}
         auxiliary = None
@@ -840,6 +909,8 @@ class Suite:
             runner_dir.mkdir()
             namespace = f"tck_{uuid4().hex[:16]}"
             workers = self._workers(scenario, runner_dir)
+            if persistent is not None:
+                self.soak_requests = {path: process for (_, path), process in zip(workers, persistent[runner])}
             if kind == "compose" and len(workers) > 1:
                 runs, observer_failure = self._run_compose_group(scenario, runner, namespace, runner_dir, workers)
                 auxiliary = auxiliary or observer_failure

@@ -502,6 +502,13 @@ class SuiteV2Tests(unittest.TestCase):
         candidate = scenario(tier="soak", soak_rounds=3, concurrency={"workers": 3, "mode": "identical"})
         barrier = Barrier(3)
         calls = []
+        starts = []
+
+        @contextmanager
+        def start(_binary, directory, _runner, rounds):
+            starts.append(directory)
+            self.assertEqual(rounds, 3)
+            yield SimpleNamespace(process=SimpleNamespace(pid=len(starts)), finish=lambda: None)
 
         def request(_binary, runner, payload, directory):
             barrier.wait(timeout=2)
@@ -514,8 +521,10 @@ class SuiteV2Tests(unittest.TestCase):
         for case in ("pass", "growth"):
             with self.subTest(case=case), TemporaryDirectory(dir=self.path) as directory:
                 calls.clear()
+                starts.clear()
                 with (patch.object(self.suite, "_prepare_compose",
                                    return_value=("http", {"host": "127.0.0.1", "port": 18080})),
+                      patch("tck.runner_bridge.SoakRunner.start", start),
                       patch.object(self.suite, "_request", side_effect=request)):
                     failure, skipped = self.suite._scenario(candidate, ["keel"], Path(directory))
                 self.assertIsNone(skipped)
@@ -524,11 +533,51 @@ class SuiteV2Tests(unittest.TestCase):
                 self.assertEqual((len(evidence), len(calls)), (rounds, rounds * 3))
                 self.assertEqual(len({ns for ns, _ in calls}), rounds)
                 self.assertEqual(len({directory for _, directory in calls}), rounds * 3)
+                self.assertEqual(len(starts), 3)
                 if case == "growth":
                     self.assertEqual(failure.kind, "audit_leak")
                     self.assertEqual(failure.detail["round"], 2)
                 else:
                     self.assertIsNone(failure)
+
+    def test_soak_detects_rss_growth_from_state_retained_in_one_process(self):
+        candidate = scenario(tier="soak", soak_rounds=3)
+        template = observation("keel", candidate.request({}, "ns"))
+        runner = self.path / "soak-runner.py"
+        runner.write_text("#!/usr/bin/env python3\n" + f"""
+import json
+from pathlib import Path
+import sys
+
+request, output = Path(sys.argv[2]), Path(sys.argv[4])
+rounds = int(sys.argv[6])
+assert sys.argv[5] == "--soak-rounds" and sys.argv[7:] == ["--soak-control", "stdin"]
+result = {template!r}
+retained = []
+for _ in range(rounds):
+    if not sys.stdin.buffer.read(1):
+        break
+    retained.append(json.loads(request.read_text())["target"]["namespace"])
+    assert len(set(retained)) == len(retained)
+    result["audit"]["rss_kb_after"] = 4096 + 16000 * (len(retained) - 1)
+    temporary = output.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result))
+    temporary.replace(output)
+""", encoding="utf-8")
+        runner.chmod(0o755)
+        self.suite.binaries["keel"] = runner
+        with (TemporaryDirectory(dir=self.path) as directory,
+              patch.object(self.suite, "_prepare_compose",
+                           return_value=("http", {"host": "127.0.0.1", "port": 18080}))):
+            directory = Path(directory)
+            failure, skipped = self.suite._scenario(candidate, ["keel"], directory)
+            self.assertIsNone(skipped)
+            self.assertEqual(failure.kind, "audit_leak")
+            self.assertEqual(failure.detail["round"], 2)
+            evidence = json.loads((directory / "rss.json").read_text())
+            self.assertEqual(evidence["rss_kb_after"], [{"keel": [4096]}, {"keel": [20096]}])
+            self.assertEqual(evidence["final_rss_kb_after"], {"keel": [20096]})
+            self.assertEqual(len(evidence["runner_pids"]["keel"]), 1)
 
     def test_roles_share_a_barrier_namespace_and_group_with_role_specific_assertions(self):
         roles = [
