@@ -13,6 +13,11 @@ SALT = b"keel-tck-scram-salt"
 ITERATIONS = 4096
 INT8 = 20
 TEXT = 25
+BYTEA = 17
+FLOAT8 = 701
+NUMERIC = 1700
+SSL_REQUEST = 80877103
+GSSENC_REQUEST = 80877104
 
 
 class Message:
@@ -57,7 +62,7 @@ def receive(peer, expected=None):
 def startup(peer):
     while True:
         length, code = struct.unpack("!II", peer.read_exact(8, "PG startup header"))
-        if length == 8 and code in (80877103, 80877104):
+        if length == 8 and code in (SSL_REQUEST, GSSENC_REQUEST):
             peer.send(b"N", "PG no TLS/GSS upgrade")
             continue
         peer.check("pg.startup_version", code == 196608 and 9 <= length <= 65536)
@@ -151,7 +156,7 @@ def description(peer, columns, formats=()):
     data = bytearray(struct.pack("!H", len(columns)))
     for (name, oid), fmt in zip(columns, formats, strict=True):
         data.extend(name + b"\0")
-        data.extend(struct.pack("!IhIhih", 0, 0, oid, 8 if oid == INT8 else -1, -1, fmt))
+        data.extend(struct.pack("!IhIhih", 0, 0, oid, 8 if oid in (INT8, FLOAT8) else -1, -1, fmt))
     send(peer, b"T", data, "PG RowDescription")
 
 
@@ -181,7 +186,7 @@ def parse(peer, data):
     return name, sql, types
 
 
-def bind(peer, data, statement, columns):
+def bind(peer, data, statement, columns, *, allow_binary=False):
     message = Message(data)
     portal, name = message.string(), message.string()
     count = message.number("!H")
@@ -195,7 +200,8 @@ def bind(peer, data, statement, columns):
     formats = tuple(message.number("!H") for _ in range(count))
     message.finish()
     peer.check("pg.bind_statement", name == statement, repr(name))
-    peer.check("pg.bind_parameter_formats", len(parameter_formats) in (0, 1, len(values)) and not any(parameter_formats))
+    peer.check("pg.bind_parameter_formats", len(parameter_formats) in (0, 1, len(values))
+               and all(0 <= code <= int(allow_binary) for code in parameter_formats))
     peer.check("pg.bind_result_formats", count in (0, 1, len(columns)) and all(code in (0, 1) for code in formats))
     return portal, values, formats * len(columns) if count == 1 else formats
 
@@ -329,10 +335,159 @@ def frame_limit_reject(peer):
     peer.expect_disconnect("pg.closed_after_4097_column_description")
 
 
+def negotiate_ssl(peer, *, accept):
+    length, code = struct.unpack("!II", peer.read_exact(8, "PG SSLRequest"))
+    if (length, code) == (8, GSSENC_REQUEST):
+        peer.send(b"N", "PG GSS encryption refused")
+        length, code = struct.unpack("!II", peer.read_exact(8, "PG SSLRequest"))
+    peer.check("pg.ssl_request", (length, code) == (8, SSL_REQUEST), f"{length}, {code}")
+    peer.send(b"S" if accept else b"N", "PG SSL negotiation reply")
+
+
+def ssl_request_refused(peer):
+    negotiate_ssl(peer, accept=False)
+    trailing = peer.read_exact(1, "PG bytes after TLS refusal", eof_ok=True)
+    peer.check("pg.closed_after_tls_refusal", trailing is None, repr(trailing))
+
+
+def tls_scram_ok(peer):
+    negotiate_ssl(peer, accept=True)
+    peer.start_tls()
+    startup(peer)
+    scram(peer)
+    startup_ok(peer)
+    sql = query(peer)
+    peer.check("pg.tls_select", sql.upper().startswith(b"SELECT "), repr(sql))
+    description(peer, [(b"n", INT8)])
+    data_row(peer, [b"1"])
+    complete(peer, b"SELECT 1")
+    ready(peer)
+    sentinel(peer)
+
+
+def async_notify_and_notice_interleave(peer):
+    startup(peer)
+    startup_ok(peer)
+    sql = query(peer)
+    channel = b"tck_events"
+    if match := re.fullmatch(rb'LISTEN\s+"?([a-zA-Z_][a-zA-Z_0-9]*)"?;?', sql, re.IGNORECASE):
+        channel = match[1]
+        complete(peer, b"LISTEN")
+        ready(peer)
+        sql = query(peer)
+    peer.check("pg.async_query", sql != SENTINEL_SQL, repr(sql))
+    description(peer, [(b"n", INT8)])
+    send(peer, b"N", b"SNOTICE\0VNOTICE\0C00000\0Mwire notice\0\0", "PG NoticeResponse")
+    data_row(peer, [b"1"])
+    send(peer, b"A", struct.pack("!I", 1234) + channel + b"\0wire notification\0", "PG NotificationResponse")
+    complete(peer, b"SELECT 1")
+    ready(peer)
+    sentinel(peer)
+
+
+def extended_pipeline_batch_error(peer):
+    startup(peer)
+    startup_ok(peer)
+    statements, portals = {}, {}
+    executions = 0
+    while True:
+        tag, data = receive(peer)
+        if tag == b"S":
+            peer.check("pg.pipeline_sync", not data and executions in (0, 2))
+            ready(peer)
+            if executions == 2:
+                break
+        elif executions == 2:
+            # PostgreSQL discards messages after an extended-query error until Sync.
+            peer.trace.frame("event", f"PG ignored after error: {tag!r}", b"")
+        elif tag == b"P":
+            statement, sql, types = parse(peer, data)
+            count = max(map(int, re.findall(rb"\$([1-9][0-9]*)", sql)), default=0)
+            peer.check("pg.pipeline_parameter_count", count <= 65535)
+            columns = [(b"n", INT8)] if sql.lstrip().upper().startswith(b"SELECT ") else []
+            statements[statement] = (tuple(oid or TEXT for oid in types) or (TEXT,) * count, columns)
+            send(peer, b"1", name="PG ParseComplete")
+        elif tag == b"B":
+            message = Message(data)
+            message.string()
+            statement = message.string()
+            peer.check("pg.pipeline_known_statement", statement in statements, repr(statement))
+            types, columns = statements[statement]
+            portal, values, formats = bind(peer, data, statement, columns, allow_binary=True)
+            peer.check("pg.pipeline_bind_count", len(values) == len(types))
+            portals[portal] = columns, formats
+            send(peer, b"2", name="PG BindComplete")
+        elif tag in (b"D", b"C"):
+            scope, name = data[:1], sql_string(data[1:])
+            peer.check("pg.pipeline_scope", scope in (b"P", b"S"))
+            objects = portals if scope == b"P" else statements
+            peer.check("pg.pipeline_known_object", name in objects, repr(name))
+            if tag == b"C":
+                del objects[name]
+                send(peer, b"3", name="PG CloseComplete")
+            else:
+                if scope == b"S":
+                    types, columns = objects[name]
+                    formats = ()
+                    send(peer, b"t", struct.pack("!H", len(types)) + b"".join(
+                        struct.pack("!I", oid) for oid in types
+                    ), "PG ParameterDescription")
+                else:
+                    columns, formats = objects[name]
+                if columns:
+                    description(peer, columns, formats)
+                else:
+                    send(peer, b"n", name="PG NoData")
+        elif tag == b"E":
+            message = Message(data)
+            portal, limit = message.string(), message.number("!I")
+            message.finish()
+            peer.check("pg.pipeline_execute", portal in portals and limit in (0, 1), repr(portal))
+            executions += 1
+            if executions == 2:
+                duplicate_key(peer)
+            else:
+                columns, formats = portals[portal]
+                if columns:
+                    data_row(peer, [struct.pack("!q", 1) if formats == (1,) else b"1"])
+                complete(peer, b"SELECT 1" if columns else b"INSERT 0 1")
+        else:
+            peer.check("pg.pipeline_flush", tag == b"H" and not data, repr(tag))
+    sentinel(peer)
+
+
+def type_matrix_and_large_rows(peer):
+    startup(peer)
+    startup_ok(peer)
+    sql = query(peer)
+    peer.check("pg.type_matrix_query", sql.upper().startswith(b"SELECT "), repr(sql))
+    description(peer, [
+        (b"min_i64", INT8), (b"max_i64", INT8), (b"decimal", NUMERIC), (b"float8", FLOAT8),
+        (b"payload", BYTEA), (b"utf8", TEXT), (b"nullable", TEXT), (b"row_no", INT8),
+    ])
+    for index in range(1, 251):
+        data_row(peer, [
+            b"-9223372036854775808", b"9223372036854775807", b"1234567890.0123456789",
+            b"NaN", b"\\x00ff0d0a", "猫🚀".encode(), None, str(index).encode(),
+        ])
+    complete(peer, b"SELECT 250")
+    ready(peer)
+    sentinel(peer)
+
+
 TWINS = (
     Twin("pg.scram_auth_and_query", "Verified SCRAM-SHA-256, simple and extended rows, and sentinel", scram_auth_and_query),
     Twin("pg.scram_bad_server_sig", "Verified SCRAM proof followed by a corrupted server signature", scram_bad_server_sig),
     Twin("pg.extended_error_recovery", "Extended query SQLSTATE 23505, Sync, and same-socket sentinel", extended_error_recovery),
     Twin("pg.tx_failed_rollback_recovery", "Transaction enters failed state, rolls back, and serves sentinel", tx_failed_rollback_recovery),
     Twin("pg.frame_limit_reject", "RowDescription with 4097 columns", frame_limit_reject, supports_go_oracle=False),
+    Twin("pg.ssl_request_refused", "Decline SSLRequest and require the client to close", ssl_request_refused),
+    Twin("pg.tls_scram_ok", "SSLRequest upgrade, verified SCRAM, query, and sentinel", tls_scram_ok,
+         tls=True, starttls=True),
+    Twin("pg.async_notify_and_notice_interleave", "Notice and notification interleaved with a query result",
+         async_notify_and_notice_interleave),
+    Twin("pg.extended_pipeline_batch_error", "Second pipelined execution fails with 23505 before Sync",
+         extended_pipeline_batch_error),
+    Twin("pg.type_matrix_and_large_rows", "250 rows with numeric, binary, UTF-8, and NULL values",
+         type_matrix_and_large_rows),
 )

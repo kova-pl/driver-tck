@@ -36,6 +36,11 @@ TWIN_IDS = {
     "pg.extended_error_recovery",
     "pg.tx_failed_rollback_recovery",
     "pg.frame_limit_reject",
+    "pg.ssl_request_refused",
+    "pg.tls_scram_ok",
+    "pg.async_notify_and_notice_interleave",
+    "pg.extended_pipeline_batch_error",
+    "pg.type_matrix_and_large_rows",
     "redis.resp3_pipeline_push_recovery",
     "redis.server_error_sync",
     "redis.malformed_frame_disconnect",
@@ -53,7 +58,7 @@ SPEC_TWIN_IDS = {
     "kafka.ordered_headers",
     "kafka.rebalance_offset_commit",
 }
-TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni"}
+TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.tls_scram_ok"}
 
 
 def exact(stream, size):
@@ -623,6 +628,110 @@ class TwinTests(unittest.TestCase):
                 self.pg_login_ok(stream)
                 client.sendall(self.pg_message(b"Q", b"SELECT 1\0"))
                 self.pg_columns(stream, [(f"c{i}".encode(), 25, -1) for i in range(4097)])
+
+    def test_pg_ssl_request_refused_requires_disconnect(self):
+        for close in (True, False):
+            with self.subTest(close=close), self.start("pg.ssl_request_refused", success=close) as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    client.sendall(struct.pack("!II", 8, 80877103))
+                    self.assertEqual(exact(stream, 1), b"N")
+                    if close:
+                        client.shutdown(socket.SHUT_WR)
+                    else:
+                        client.sendall(b"\0")
+                    self.assertEqual(stream.read(1), b"")
+
+    def test_pg_tls_upgrade_scram_and_sentinel(self):
+        for bad in (False, True):
+            options = ("--bad-cert",) if bad else ()
+            with self.subTest(bad=bad), self.start("pg.tls_scram_ok", options=options) as (ready, _):
+                self.assertTrue(ready["tls"])
+                context = ssl.create_default_context(cafile=ready["ca_file"])
+                with socket.create_connection((ready["host"], ready["port"]), timeout=4) as raw:
+                    raw.sendall(struct.pack("!II", 8, 80877103))
+                    self.assertEqual(raw.recv(1), b"S")
+                    if bad:
+                        with self.assertRaises(ssl.SSLCertVerificationError):
+                            context.wrap_socket(raw, server_hostname="localhost").close()
+                        continue
+                    with context.wrap_socket(raw, server_hostname="localhost") as client, client.makefile("rb") as stream:
+                        self.pg_start(client)
+                        signature = self.pg_scram(client, stream)
+                        self.assertEqual(self.pg_read(stream, b"R"), b"\0\0\0\x0cv=" + base64.b64encode(signature))
+                        self.pg_login_ok(stream)
+                        client.sendall(self.pg_message(b"Q", b"SELECT 1 AS n\0"))
+                        self.pg_columns(stream, [(b"n", 20, 8)])
+                        self.pg_values(stream, b"1")
+                        self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
+                        self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                        self.pg_sentinel(client, stream)
+
+    def test_pg_async_frames_between_result_messages(self):
+        with self.start("pg.async_notify_and_notice_interleave") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b'LISTEN "my_events"\0'))
+                self.assertEqual(self.pg_read(stream, b"C"), b"LISTEN\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                client.sendall(self.pg_message(b"Q", b"SELECT 1 AS n\0"))
+                self.pg_columns(stream, [(b"n", 20, 8)])
+                self.assertEqual(self.pg_read(stream, b"N"), b"SNOTICE\0VNOTICE\0C00000\0Mwire notice\0\0")
+                self.pg_values(stream, b"1")
+                self.assertEqual(self.pg_read(stream, b"A"), struct.pack("!I", 1234) + b"my_events\0wire notification\0")
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+
+    def test_pg_extended_pipeline_ignores_batches_until_sync(self):
+        def execute(name, sql, *, binary=False):
+            return (
+                self.pg_message(b"P", name + b"\0" + sql + b"\0\0\0")
+                + self.pg_message(b"B", name + b"\0" + name + b"\0" + bytes(4)
+                                  + (b"\0\1\0\1" if binary else bytes(2)))
+                + self.pg_message(b"D", b"P" + name + b"\0")
+                + self.pg_message(b"E", name + bytes(5))
+            )
+
+        with self.start("pg.extended_pipeline_batch_error") as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(
+                    execute(b"one", b"SELECT 1", binary=True)
+                    + execute(b"two", b"INSERT INTO t VALUES (1)")
+                    + execute(b"three", b"SELECT 9")
+                    + self.pg_message(b"S")
+                )
+                for tag in (b"1", b"2"):
+                    self.assertEqual(self.pg_read(stream, tag), b"")
+                self.assertEqual(self.pg_read(stream, b"T"), b"\0\1n\0" + struct.pack("!IhIhih", 0, 0, 20, 8, -1, 1))
+                self.pg_values(stream, struct.pack("!q", 1))
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
+                for tag in (b"1", b"2", b"n"):
+                    self.assertEqual(self.pg_read(stream, tag), b"")
+                self.pg_duplicate(stream)
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+        self.assertEqual(sum("ignored after error" in frame["name"] for frame in trace["frames"]), 4)
+
+    def test_pg_type_matrix_and_all_250_rows(self):
+        with self.start("pg.type_matrix_and_large_rows", pattern="single-byte") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b"SELECT * FROM type_matrix\0"))
+                self.pg_columns(stream, [
+                    (b"min_i64", 20, 8), (b"max_i64", 20, 8), (b"decimal", 1700, -1),
+                    (b"float8", 701, 8), (b"payload", 17, -1), (b"utf8", 25, -1),
+                    (b"nullable", 25, -1), (b"row_no", 20, 8),
+                ])
+                for index in range(1, 251):
+                    self.pg_values(stream, b"-9223372036854775808", b"9223372036854775807", b"1234567890.0123456789",
+                                   b"NaN", b"\\x00ff0d0a", "猫🚀".encode(), None, str(index).encode())
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 250\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
 
     @staticmethod
     def redis_request(*args):
