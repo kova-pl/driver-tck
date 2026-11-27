@@ -41,25 +41,32 @@ def hello_reply(peer, version):
     peer.send(response, "RESP HELLO " + version.decode())
 
 
-def next_command(peer):
+def negotiated_command(peer, version=b"2"):
     # A driver can negotiate RESP and identify itself on initial connection.
     while True:
         args = command(peer)
         if args in ([b"HELLO", b"2"], [b"HELLO", b"3"]):
-            hello_reply(peer, args[1])
+            version = args[1]
+            hello_reply(peer, version)
         elif args[0] == b"CLIENT" and len(args) == 4 and args[1].upper() == b"SETINFO":
             peer.send(b"+OK\r\n", "RESP CLIENT SETINFO")
         else:
-            return args
+            return args, version
 
 
-def sentinel(peer):
-    args = command(peer)
+def next_command(peer):
+    args, _ = negotiated_command(peer)
+    return args
+
+
+def sentinel(peer, args=None):
+    if args is None:
+        args = command(peer)
     peer.check("redis.same_connection_sentinel", args == [b"PING", b"keel_sync_ok"], repr(args))
     peer.send(bulk(args[1]), "RESP sentinel")
 
 
-def reply(peer, args, values):
+def reply(peer, args, values, *, version=b"3"):
     verb = args[0]
     if verb == b"PING" and len(args) in (1, 2):
         return b"+PONG\r\n" if len(args) == 1 else bulk(args[1])
@@ -69,7 +76,7 @@ def reply(peer, args, values):
         values[args[1]] = args[2]
         return b"+OK\r\n"
     if verb == b"GET" and len(args) == 2:
-        return bulk(values[args[1]]) if args[1] in values else b"_\r\n"
+        return bulk(values[args[1]]) if args[1] in values else (b"_\r\n" if version == b"3" else b"$-1\r\n")
     if verb == b"DEL" and len(args) >= 2:
         count = sum(values.pop(key, None) is not None for key in args[1:])
         return b":%d\r\n" % count
@@ -131,10 +138,81 @@ def nesting_limit_reject(peer):
     peer.expect_disconnect("redis.closed_after_excessive_nesting")
 
 
+def tls_auth_acl_error(peer):
+    authenticated = wrongpass_seen = noperm_seen = False
+    while True:
+        args = next_command(peer)
+        if args == [b"PING", b"keel_sync_ok"]:
+            peer.check("redis.tls_auth_and_acl_sequence", authenticated and wrongpass_seen and noperm_seen)
+            sentinel(peer, args)
+            return
+        if args[0] == b"AUTH":
+            peer.check("redis.auth_arity", len(args) in (2, 3))
+            authenticated = args[1:] in ([b"tck"], [b"default", b"tck"], [b"tck", b"tck"])
+            if authenticated:
+                peer.send(b"+OK\r\n", "RESP AUTH OK")
+            else:
+                wrongpass_seen = True
+                peer.send(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n", "RESP WRONGPASS")
+        else:
+            noperm_seen = True
+            peer.send(b"-NOPERM this user has no permissions to run the command\r\n", "RESP NOPERM")
+
+
+def multi_exec_watch_abort(peer):
+    args, version = negotiated_command(peer)
+    peer.check("redis.watch_command", args == [b"WATCH", b"k"], repr(args))
+    peer.send(b"+OK\r\n", "RESP WATCH")
+    for expected, response in (
+        ([b"MULTI"], b"+OK\r\n"),
+        ([b"SET", b"k", b"v"], b"+QUEUED\r\n"),
+        ([b"EXEC"], b"_\r\n" if version == b"3" else b"*-1\r\n"),
+    ):
+        args = command(peer)
+        peer.check("redis.transaction_command", args == expected, repr(args))
+        peer.send(response, f"RESP {expected[0].decode()}")
+    sentinel(peer)
+
+
+def blocking_timeout_and_push(peer):
+    args, version = negotiated_command(peer)
+    peer.check("redis.blpop_resp3", version == b"3")
+    peer.check("redis.blpop_command", args[0] == b"BLPOP" and len(args) >= 3, repr(args))
+    peer.send(PUSH, "RESP3 push during BLPOP")
+    peer.send(b"_\r\n", "RESP3 BLPOP timeout")
+    sentinel(peer)
+
+
+def pipeline_limit_1024_boundary(peer):
+    args, version = negotiated_command(peer)
+    values = {}
+    replies = []
+    request_bytes = response_bytes = 0
+    for index in range(1024):
+        if index:
+            args = command(peer)
+        request_bytes += sum(map(len, args))
+        peer.check("redis.pipeline_request_limit", request_bytes <= 16 * 1024 * 1024)
+        peer.check("redis.pipeline_before_sentinel", args != [b"PING", b"keel_sync_ok"], f"command {index + 1}")
+        response = reply(peer, args, values, version=version)
+        response_bytes += len(response)
+        peer.check("redis.pipeline_response_limit", response_bytes <= 16 * 1024 * 1024)
+        replies.append(response)
+    for index, response in enumerate(replies, 1):
+        peer.send(response, f"RESP pipeline reply {index}")
+    sentinel(peer)
+
+
 TWINS = (
     Twin("redis.resp3_pipeline_push_recovery", "Binary RESP3, pipeline with push and server error, and sentinel", resp3_pipeline_push_recovery, supports_go_oracle=False),
     Twin("redis.server_error_sync", "RESP server error followed by a same-socket PING sentinel", server_error_sync),
     Twin("redis.malformed_frame_disconnect", "Bulk string with a corrupted CRLF terminator", malformed_frame_disconnect, supports_go_oracle=False),
     Twin("redis.oversize_bulk_reject", "Bulk length one byte over 16 MiB", oversize_bulk_reject, supports_go_oracle=False),
     Twin("redis.nesting_limit_reject", "RESP aggregate nested one level beyond the driver limit", nesting_limit_reject, supports_go_oracle=False),
+    Twin("redis.tls_auth_acl_error", "TLS Redis authentication and ACL errors before successful AUTH and PING",
+         tls_auth_acl_error, tls=True),
+    Twin("redis.multi_exec_watch_abort", "WATCH abort returns null from EXEC before a sentinel", multi_exec_watch_abort),
+    Twin("redis.blocking_timeout_and_push", "RESP3 push precedes a null BLPOP timeout reply", blocking_timeout_and_push),
+    Twin("redis.pipeline_limit_1024_boundary", "1024 pipelined replies before a same-socket sentinel",
+         pipeline_limit_1024_boundary),
 )

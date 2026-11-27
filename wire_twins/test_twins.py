@@ -46,6 +46,10 @@ TWIN_IDS = {
     "redis.malformed_frame_disconnect",
     "redis.oversize_bulk_reject",
     "redis.nesting_limit_reject",
+    "redis.tls_auth_acl_error",
+    "redis.multi_exec_watch_abort",
+    "redis.blocking_timeout_and_push",
+    "redis.pipeline_limit_1024_boundary",
     "mysql.handshake_and_query",
     "mysql.packet_16mb_boundary",
     "mysql.duplicate_key_recovery",
@@ -58,7 +62,7 @@ SPEC_TWIN_IDS = {
     "kafka.ordered_headers",
     "kafka.rebalance_offset_commit",
 }
-TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.tls_scram_ok"}
+TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.tls_scram_ok", "redis.tls_auth_acl_error"}
 
 
 def exact(stream, size):
@@ -813,6 +817,58 @@ class TwinTests(unittest.TestCase):
                     pass
         self.assertEqual(trace["assertions"][-1]["name"], "redis.closed_after_malformed_bulk")
         self.assertIn("unexpected trailing byte", trace["assertions"][-1]["detail"])
+
+    def test_redis_tls_auth_acl_error_and_reauthentication(self):
+        with self.start("redis.tls_auth_acl_error") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.assertIsInstance(client, ssl.SSLSocket)
+                client.sendall(self.redis_request(b"AUTH", b"tck", b"bad"))
+                self.assertTrue(stream.readline().startswith(b"-WRONGPASS "))
+                client.sendall(self.redis_request(b"AUTH", b"tck", b"tck"))
+                self.assertEqual(stream.readline(), b"+OK\r\n")
+                client.sendall(self.redis_request(b"FLUSHALL"))
+                self.assertTrue(stream.readline().startswith(b"-NOPERM "))
+                self.redis_sentinel(client, stream)
+
+    def test_redis_transaction_watch_abort_in_resp2_and_resp3(self):
+        for version, null in ((b"2", b"*-1\r\n"), (b"3", b"_\r\n")):
+            with self.subTest(version=version), self.start("redis.multi_exec_watch_abort") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    if version == b"3":
+                        client.sendall(self.redis_request(b"HELLO", b"3"))
+                        hello = b"%3\r\n+server\r\n+redis\r\n+version\r\n+7.2.0\r\n+proto\r\n:3\r\n"
+                        self.assertEqual(exact(stream, len(hello)), hello)
+                    for args, response in (
+                        ((b"WATCH", b"k"), b"+OK\r\n"), ((b"MULTI",), b"+OK\r\n"),
+                        ((b"SET", b"k", b"v"), b"+QUEUED\r\n"), ((b"EXEC",), null),
+                    ):
+                        client.sendall(self.redis_request(*args))
+                        self.assertEqual(stream.readline(), response)
+                    self.redis_sentinel(client, stream)
+
+    def test_redis_blpop_push_then_null(self):
+        with self.start("redis.blocking_timeout_and_push") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"HELLO", b"3"))
+                hello = b"%3\r\n+server\r\n+redis\r\n+version\r\n+7.2.0\r\n+proto\r\n:3\r\n"
+                self.assertEqual(exact(stream, len(hello)), hello)
+                client.sendall(self.redis_request(b"BLPOP", b"k", b"0.01"))
+                self.assertEqual(exact(stream, 24), b">2\r\n+notice\r\n+push1\r\n_\r\n")
+                self.redis_sentinel(client, stream)
+
+    def test_redis_pipeline_exact_1024_boundary_and_sentinel(self):
+        with self.start("redis.pipeline_limit_1024_boundary") as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"INCR", b"n") * 1024)
+                self.assertEqual([stream.readline() for _ in range(1024)],
+                                 [b":%d\r\n" % index for index in range(1, 1025)])
+                self.redis_sentinel(client, stream)
+        self.assertEqual(sum("pipeline reply " in frame["name"] for frame in trace["frames"]), 1024)
+        with self.start("redis.pipeline_limit_1024_boundary", success=False) as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"PING") * 1023 + self.redis_request(b"PING", b"keel_sync_ok"))
+                self.assertEqual(stream.read(), b"")
+        self.assertEqual(trace["assertions"][-1]["name"], "redis.pipeline_before_sentinel")
 
     @staticmethod
     def mysql_send(client, sequence, payload):
