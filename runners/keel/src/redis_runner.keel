@@ -64,7 +64,8 @@ pub fn redis_failure(error: RedisErr, authenticating: bool) -> Observation {
         RedisErr.Tls(tls) => failed(tls_category(tls), "Redis TLS failed"),
         RedisErr.Protocol => failed("protocol_violation", "invalid Redis frame or command input"),
         RedisErr.Server(message) => failed(
-            if authenticating || starts_with(message, "NOAUTH ") || starts_with(message, "WRONGPASS ") {
+            if authenticating || message == "NOAUTH" || starts_with(message, "NOAUTH ") ||
+                message == "WRONGPASS" || starts_with(message, "WRONGPASS ") {
                 "auth_failed"
             } else { "server_rejected" }, message),
         RedisErr.FrameTooLarge => failed("frame_too_large", "Redis frame exceeds its limit"),
@@ -183,9 +184,7 @@ fn pipeline_item(reply: RedisValue) -> String {
         RedisValue.BlobError(_) => true,
         _ => false,
     }
-    let head = if rejected { "{\"outcome\":\"err\",\"error_category\":\"server_rejected\",\"value\":" }
-        else { "{\"outcome\":\"ok\",\"error_category\":\"none\",\"value\":" }
-    return head ++ redis_value(reply) ++ "}"
+    return pipeline_item_value(if rejected { "server_rejected" } else { "none" }, redis_value(reply))
 }
 
 fn pipeline_value(client: RedisClient, commands: String, resources: ResourceAudit) -> Result[String, RedisErr] {
@@ -228,6 +227,84 @@ fn take_pushes(client: RedisClient, resources: ResourceAudit) -> String {
     return json.finish()
 }
 
+fn append_keys(doc: String, args: Vec[RedisArg]) -> Result[void, RedisErr] {
+    let cursor = open_json_array(doc) catch |_| { return Err(RedisErr.Protocol) }
+    while cursor.next_array_elem() catch |_| { return Err(RedisErr.Protocol) } {
+        let key = cursor.read_string() catch |_| { return Err(RedisErr.Protocol) }
+        args.push(RedisArg.Text(key))
+    }
+    return Ok(void)
+}
+
+fn redis_v2(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Result[String, RedisErr] {
+    let args = Vec[RedisArg].create()
+    resources.acquire()
+    defer clear_args(args, resources)
+    let command = if op == "redis.multi" { "MULTI" }
+        else if op == "redis.exec" { "EXEC" }
+        else if op == "redis.discard" { "DISCARD" }
+        else if op == "redis.watch" { "WATCH" }
+        else if op == "redis.blpop" { "BLPOP" }
+        else { "EVAL" }
+    args.push(RedisArg.Text(command))
+    if op == "redis.eval" {
+        let script = get_text(step, "script") orelse { return Err(RedisErr.Protocol) }
+        args.push(RedisArg.Text(script))
+        args.push(RedisArg.Text("0"))
+        try append_keys(get_raw(step, "keys") orelse "[]", args)
+        args.set(2, RedisArg.Text(fmt_i64(args.len() - 3)))
+        try read_args(get_raw(step, "args") orelse "[]", args, resources)
+    } else if op == "redis.watch" || op == "redis.blpop" {
+        try append_keys(get_raw(step, "keys") orelse "[]", args)
+        if args.len() == 1 { return Err(RedisErr.Protocol) }
+        if op == "redis.blpop" {
+            let timeout = get_int(step, "timeout_sec") orelse 0
+            if timeout < 0 { return Err(RedisErr.Protocol) }
+            args.push(RedisArg.Text(fmt_i64(timeout)))
+        }
+    }
+    return command_value(client, args, resources)
+}
+
+fn redis_subscribe(client: RedisClient, step: String, resources: ResourceAudit) -> Observation {
+    let channel = get_text(step, "channel") orelse ""
+    if channel == "" {
+        let mut obs = redis_failure(RedisErr.Protocol, false)
+        obs.alive = true
+        return obs
+    }
+    let args = Vec[RedisArg].create()
+    resources.acquire()
+    defer clear_args(args, resources)
+    args.push(RedisArg.Text("SUBSCRIBE"))
+    args.push(RedisArg.Text(channel))
+    let pushes = Vec[RedisValue].create()
+    resources.acquire()
+    defer { pushes.destroy(); resources.release() }
+    let mut obs = match tck_redis_subscribe(client, args, pushes) {
+        Ok(reply) => {
+            resources.acquire()
+            defer { reply.destroy(); resources.release() }
+            observed(redis_value(reply))
+        },
+        Err(error) => redis_failure(error, false),
+    }
+    obs.alive = tck_redis_alive(client)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < pushes.len() {
+        let push = pushes.get(i) orelse { break }
+        json.elem_raw(redis_value(push))
+        push.destroy()
+        i += 1
+    }
+    json.end_array()
+    obs.pushes = json.finish()
+    return obs
+}
+
 fn redis_operation(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Result[String, RedisErr] {
     let key = get_text(step, "key") orelse ""
     let field = get_text(step, "field") orelse ""
@@ -262,6 +339,9 @@ fn redis_operation(client: RedisClient, op: String, step: String, resources: Res
         return Ok(optional_text(try client.hget(key, field)))
     } else if op == "redis.pipeline" {
         return pipeline_value(client, get_raw(step, "commands") orelse "[]", resources)
+    } else if op == "redis.multi" || op == "redis.exec" || op == "redis.discard" ||
+        op == "redis.watch" || op == "redis.blpop" || op == "redis.eval" {
+        return redis_v2(client, op, step, resources)
     } else if op == "redis.hello" || op == "redis.sentinel" || op == "redis.command" {
         let args = Vec[RedisArg].create()
         resources.acquire()
@@ -286,6 +366,7 @@ fn redis_operation(client: RedisClient, op: String, step: String, resources: Res
 }
 
 pub fn redis_step(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Observation {
+    if op == "redis.subscribe" { return redis_subscribe(client, step, resources) }
     let mut obs = observed(void_value())
     obs.value = redis_operation(client, op, step, resources) catch |error| {
         let mut failure = redis_failure(error, op == "redis.auth")
