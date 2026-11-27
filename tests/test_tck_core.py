@@ -236,13 +236,20 @@ class DiffTests(unittest.TestCase):
         }}]
         keel, go = (observation(runner, request) for runner in ("keel", "go"))
         keel["steps"][0]["value"] = value | {"content_type": "text/plain"}
-        go["steps"][0]["value"] = value | {"content_type": "text/plain; charset=utf-8"}
+        go["steps"][0]["value"] = value | {"content_type": ' Text/Plain ; charset="utf-8" '}
         for report in (keel, go):
             self.assertIsNone(compare(request, {report["runner"]: report}, expectation))
         failure = compare(request, {"keel": keel, "go": go}, expectation)
         self.assertEqual(failure.detail["path"], "value.content_type")
-        for content_type in ("", "text/plain; charset=", "text/html"):
-            with self.subTest(content_type=content_type):
+        invalid = {
+            "empty": "",
+            "missing parameter": "text/plain; charset=",
+            "different type": "text/html",
+            "oversized continuation": "text/plain; charset*" + "9" * 5000 + "=utf-8",
+            "nested comments": "text/plain" + "(" * 1200 + ")" * 1200,
+        }
+        for case, content_type in invalid.items():
+            with self.subTest(case=case):
                 go["steps"][0]["value"]["content_type"] = content_type
                 failure = compare(request, {"go": go}, expectation)
                 self.assertEqual(failure.detail["path"], "value.media_type")

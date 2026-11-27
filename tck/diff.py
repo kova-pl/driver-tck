@@ -1,12 +1,19 @@
 """Compare canonical observations and produce bounded failure records."""
 
 from dataclasses import dataclass
-from email import policy
 import json
+import re
 
 from .validator import equal
 
 PACKET_LIMIT = 4096
+CONTENT_TYPE_LIMIT = 4096
+# HTTP media types use tokens and optional token or quoted-string parameters.
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_QUOTED = r'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
+_MEDIA_TYPE = re.compile(
+    rf"(?P<name>{_TOKEN}/{_TOKEN})(?:[ \t]*;[ \t]*(?:{_TOKEN}=(?:{_TOKEN}|{_QUOTED}))?)*"
+)
 FIELDS = (
     "outcome", "value", "error_category", "protocol_code", "tx_status",
     "conn_alive_after", "pushes",
@@ -77,9 +84,11 @@ def _http_route_difference(expected, value):
     wanted = {"kind": "http_response", **expected}
     actual = {key: value.get(key, MISSING) for key in wanted}
     if "media_type" in wanted and "content_type" in value:
-        content_type = policy.default.header_factory("Content-Type", value["content_type"])
-        if not content_type.defects:
-            actual["media_type"] = content_type.content_type
+        content_type = value["content_type"]
+        if len(content_type) <= CONTENT_TYPE_LIMIT:
+            match = _MEDIA_TYPE.fullmatch(content_type.strip(" \t"))
+            if match:
+                actual["media_type"] = match["name"].lower()
     return _difference(wanted, actual, "value")
 
 
