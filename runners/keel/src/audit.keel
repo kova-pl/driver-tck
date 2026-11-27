@@ -12,11 +12,22 @@ extern "c" fn fcntl(fd: i32, command: i32) -> i32
 pub fn arm_oom(fail_after: i64) -> void {}
 pub fn disarm_oom() -> void {}
 
-fn runtime_audit_fields(mut json: JsonBuilder) -> void {
-    json.field_bool("runtime_audit", false)
-    json.field_i64("live_bytes_delta", 0)
-    json.field_i64("live_handles_delta", 0)
-    json.field_i64("oom_injected", 0)
+pub struct RuntimeAudit {
+    supported: bool,
+    live_bytes: i64,
+    live_handles: i64,
+    oom_hits: i64,
+}
+
+pub fn runtime_audit_snapshot() -> RuntimeAudit {
+    return RuntimeAudit { supported: false, live_bytes: 0, live_handles: 0, oom_hits: 0 }
+}
+
+fn runtime_audit_fields(mut json: JsonBuilder, before: RuntimeAudit, after: RuntimeAudit) -> void {
+    json.field_bool("runtime_audit", after.supported)
+    json.field_i64("live_bytes_delta", after.live_bytes - before.live_bytes)
+    json.field_i64("live_handles_delta", after.live_handles - before.live_handles)
+    json.field_i64("oom_injected", after.oom_hits)
 }
 
 pub fn open_fds() -> i64 {
@@ -63,7 +74,8 @@ impl ResourceAudit {
     pub fn release(self) -> void { self.count.set(0, self.live() - 1) }
 }
 
-pub fn audit_value(before: i64, after: i64, live_delta: i64) -> String {
+pub fn audit_value(before: i64, after: i64, live_delta: i64, runtime_before: RuntimeAudit) -> String {
+    let runtime_after = runtime_audit_snapshot()
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
@@ -73,7 +85,7 @@ pub fn audit_value(before: i64, after: i64, live_delta: i64) -> String {
     json.field_i64("fd_delta", after - before)
     json.field_i64("live_alloc_delta", live_delta)
     json.field_i64("rss_kb_after", resident_kb())
-    runtime_audit_fields(json)
+    runtime_audit_fields(json, runtime_before, runtime_after)
     json.end_object()
     return json.finish()
 }

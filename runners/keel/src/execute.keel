@@ -149,6 +149,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     defer resources.destroy()
     let live_before = resources.live()
     let before = open_fds()
+    let runtime_before = runtime_audit_snapshot()
     if oom >= 0 { arm_oom(oom) }
     let mut session = Session.Closed
     while true {
@@ -191,7 +192,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
 
     result_steps.end_array()
     json.field_raw("steps", result_steps.finish())
-    json.field_raw("audit", audit_value(before, after, resources.live() - live_before))
+    json.field_raw("audit", audit_value(before, after, resources.live() - live_before, runtime_before))
     json.end_object()
     write_file(output_path, json.finish()) catch |_| {
         println("cannot write observation JSON")
