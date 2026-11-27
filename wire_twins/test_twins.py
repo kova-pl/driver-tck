@@ -1358,20 +1358,24 @@ class TwinTests(unittest.TestCase):
             ("kafka.ordered_headers_wire", True, False),
             ("kafka.ordered_headers", False, False),
         ):
-            with self.subTest(twin=twin_id, produce_tombstone=produce_tombstone), self.start(twin_id) as (ready, _):
+            missing = with_tombstone and not produce_tombstone
+            with (self.subTest(twin=twin_id, produce_tombstone=produce_tombstone),
+                  self.start(twin_id, success=not missing) as (ready, trace)):
                 with self.connect(ready) as (client, stream):
                     self.kafka_bootstrap(client, stream)
                     tombstone = (b"key", None, headers)
                     batch = self.kafka_batch(rows + ([tombstone] if produce_tombstone else []))
                     self.kafka_produce(client, 3, {0: batch})
-                    self.kafka_produce_reply(stream, 3, {0: 0})
-                    records = self.kafka_fetch(client, stream, 4, 2 if with_tombstone else 1)
-                    expected = batch[:12] + bytes(4) + batch[16:]
-                    if with_tombstone and not produce_tombstone:
-                        extra = self.kafka_batch([tombstone])
-                        expected += struct.pack("!q", 1) + extra[8:12] + bytes(4) + extra[16:]
-                    self.assertEqual(records, expected)
-                    self.kafka_sentinel(client, stream, 5)
+                    if missing:
+                        self.assertEqual(stream.read(), b"")
+                    else:
+                        self.kafka_produce_reply(stream, 3, {0: 0})
+                        records = self.kafka_fetch(client, stream, 4, 2 if with_tombstone else 1)
+                        self.assertEqual(records, batch[:12] + bytes(4) + batch[16:])
+                        self.kafka_sentinel(client, stream, 5)
+            if missing:
+                self.assertTrue(any(a["name"] == "kafka.produced_tombstone" and not a["ok"]
+                                    for a in trace["assertions"]))
 
 
 if __name__ == "__main__":

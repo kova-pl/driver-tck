@@ -568,9 +568,8 @@ def ordered_records(peer, *, tombstones):
     batches = partitions[0]
     records = [record for batch in batches for record in batch.records]
     peer.check("kafka.produced_headers", any(record.headers for record in records))
-    if tombstones and not any(record.value is None for record in records):
-        record = records[-1]
-        batches.append(fixture_batch([Record(record.key, None, record.headers)]))
+    if tombstones:
+        peer.check("kafka.produced_tombstone", any(record.value is None for record in records))
     broker.log[0] = batches
     broker.produce_response(version, correlation, {0: 0})
     broker.fetch_and_sentinel(require_fetch=True)
