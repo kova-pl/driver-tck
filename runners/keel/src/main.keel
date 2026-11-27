@@ -3,6 +3,7 @@ package keel_tck_runner
 import execute
 import http_server
 import std.os.{args}
+import std.text.{parse_i64}
 
 fn capabilities() -> void {
     println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
@@ -21,13 +22,16 @@ fn main() -> i64 {
         capabilities()
         return 0
     }
-    if mode == "--execute" && argv.len() == 5 && argv.get(3) == Some("--output") {
+    if mode == "--execute" && (argv.len() == 5 || argv.len() == 7) && argv.get(3) == Some("--output") {
         let input = argv.get(2) orelse ""
         let output = argv.get(4) orelse ""
-        if input != "" && output != "" { return execute_cli(input, output) }
+        let oom = if argv.len() == 5 { -1 }
+            else if argv.get(5) == Some("--oom-fail-after") { parse_i64(argv.get(6) orelse "") orelse -2 }
+            else { -2 }
+        if input != "" && output != "" && oom >= -1 { return execute_cli(input, output, oom) }
     }
     if mode == "--http-server" { return http_server_cli(argv) }
-    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT | " ++
+    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] | " ++
         "--http-server --port PORT --ready-file FILE [--max-requests N] [--timeout-ms MS]")
     return 2
 }

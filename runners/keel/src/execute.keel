@@ -125,7 +125,7 @@ fn write_step(mut json: JsonBuilder, id: String, op: String, obs: Observation, e
     json.end_object()
 }
 
-fn execute(doc: String, output_path: String) -> i64 {
+fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     let protocol = get_text(doc, "protocol") orelse ""
     let scenario = get_text(doc, "scenario_id") orelse ""
     let target = read_target(get_raw(doc, "target") orelse "{}")
@@ -150,34 +150,44 @@ fn execute(doc: String, output_path: String) -> i64 {
     defer resources.destroy()
     let live_before = resources.live()
     let before = open_fds()
+    if oom >= 0 { arm_oom(oom) }
     let mut session = Session.Closed
     while true {
         let step = (next_json_array_elem(step_cursor, steps) catch |_| {
             close_session(session, resources)
+            if oom >= 0 { disarm_oom() }
             return 1
         }) orelse { break }
         let id = get_text(step, "id") orelse ""
         let op = get_text(step, "op") orelse ""
         let started = monotonic_now_ns()
+        let cancel_ms = get_int(step, "cancel_after_ms") orelse 0
+        let cancel_ns = cancel_ms * 1000000
+        let cancel_first = cancel_ns > 0 && cancel_ns <= target.timeout_ns
+        let mut step_target = target
+        if cancel_first { step_target.timeout_ns = cancel_ns }
         let mut obs = if supported {
-            let previous = set_deadline(started + target.timeout_ns)
+            let previous = set_deadline(started + step_target.timeout_ns)
             defer { set_deadline(previous) }
-            let exchange = run_step(session, protocol, target, op, step, resources)
+            let exchange = run_step(session, protocol, step_target, op, step, resources)
             session = exchange.session
             exchange.observation
         } else {
             failed("not_implemented", protocol ++ " driver is not implemented")
         }
         let elapsed = monotonic_now_ns() - started
-        // TCP and PG collapse the reactor's deadline into a generic I/O error.
-        if elapsed >= target.timeout_ns && obs.category == "transport_error" {
-            obs.category = "timeout"
+        // TCP and PG can collapse reactor deadline expiry into generic I/O.
+        if obs.category == "timeout" || obs.category == "cancelled" ||
+            (elapsed >= step_target.timeout_ns && obs.category == "transport_error") {
+            obs.category = if cancel_first { "cancelled" } else { "timeout" }
+            obs.message = if cancel_first { "step cancellation deadline exceeded" } else { "step timed out" }
         }
         write_step(result_steps, id, op, obs, elapsed)
     }
     let previous = set_deadline(monotonic_now_ns() + target.timeout_ns)
     close_session(session, resources)
     set_deadline(previous)
+    if oom >= 0 { disarm_oom() }
     let after = open_fds()
 
     result_steps.end_array()
@@ -191,7 +201,7 @@ fn execute(doc: String, output_path: String) -> i64 {
     return 0
 }
 
-fn execute_request(request_path: String, output_path: String) -> i64 {
+fn execute_request(request_path: String, output_path: String, oom: i64) -> i64 {
     let doc = read_file(request_path) catch |_| {
         println("cannot read request JSON")
         return 1
@@ -200,10 +210,10 @@ fn execute_request(request_path: String, output_path: String) -> i64 {
         println("malformed request JSON")
         return 1
     }
-    return execute(doc, output_path)
+    return execute(doc, output_path, oom)
 }
 
-pub fn execute_cli(request_path: String, output_path: String) -> i64 {
+pub fn execute_cli(request_path: String, output_path: String, oom: i64) -> i64 {
     // The debug RESP decoder can reach its depth limit on the main stack.
     // Give the root frame a cancellation token so its I/O still has deadlines.
     // Stage-1's 64-bit CancelState uses 184 bytes and cancel_state is word 3
@@ -221,5 +231,5 @@ pub fn execute_cli(request_path: String, output_path: String) -> i64 {
 
     let memory = ArenaMgr.create(268435456)
     defer memory.destroy()
-    return with (mem: memory) { execute_request(request_path, output_path) }
+    return with (mem: memory) { execute_request(request_path, output_path, oom) }
 }

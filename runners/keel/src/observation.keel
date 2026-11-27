@@ -67,5 +67,9 @@ pub fn net_category(error: NetErr) -> String {
 }
 
 pub fn tls_category(error: TlsErr) -> String {
-    return if error == TlsErr.TimedOut { "timeout" } else { "tls_error" }
+    return match error {
+        TlsErr.TimedOut => "timeout",
+        TlsErr.Canceled => "cancelled",
+        _ => "tls_error",
+    }
 }

@@ -81,6 +81,10 @@ pub fn validate_request(doc: String) -> Result[void, JsonDecodeErr] {
         let id = get_text(step, "id") orelse ""
         let op = get_text(step, "op") orelse ""
         if id == "" || op == "" { return Err(JsonDecodeErr.TypeMismatch) }
+        if get_raw(step, "cancel_after_ms") != None {
+            let ms = get_int(step, "cancel_after_ms") orelse 0
+            if ms <= 0 || ms > 9223372036854 { return Err(JsonDecodeErr.TypeMismatch) }
+        }
     }
     return Ok(void)
 }
