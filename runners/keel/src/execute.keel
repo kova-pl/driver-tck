@@ -12,7 +12,6 @@ import std.internal.rt.{keel_bytes_data}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
 import std.pg.{PgClient}
-import std.redis.{RedisClient}
 import std.task.{monotonic_now_ns}
 
 extern "c" fn keel_default_reactor() -> i64
@@ -35,7 +34,7 @@ enum Session {
     Closed,
     Http(TckHttpClient),
     Postgres(PgClient),
-    Redis(RedisClient),
+    Redis(RedisSession),
 }
 
 struct Exchange {
@@ -51,7 +50,7 @@ fn close_session(session: Session, resources: ResourceAudit) -> Observation {
         Session.Postgres(client) => {
             client.close() catch |error| { return pg_failure(error) }
         },
-        Session.Redis(client) => { client.close() },
+        Session.Redis(session) => { session.client.close() },
         Session.Closed => {},
     }
     return observed(void_value())
