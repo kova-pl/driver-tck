@@ -135,12 +135,17 @@ func (s *Socket) Close() {
 
 type trackedConn struct {
 	net.Conn
-	closed atomic.Bool
+	closed    atomic.Bool
+	closeOnce sync.Once
 }
 
 func (c *trackedConn) Close() error {
-	if c.closed.Swap(true) {
-		return nil
-	}
-	return c.Conn.Close()
+	var err error
+	// A driver may close from a background reader. Wait for it to release
+	// the descriptor before session teardown samples the process FDs.
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		err = c.Conn.Close()
+	})
+	return err
 }
