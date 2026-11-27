@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import re
 
+from .models import replace_strings
 from .validator import equal
 
 PACKET_LIMIT = 4096
@@ -92,22 +93,42 @@ def _http_route_difference(expected, value):
     return _difference(wanted, actual, "value")
 
 
-def compare(request, observations, expected=()):
-    """Return the first driver failure, ordered by audit, step, then field."""
-    keel = observations.get("keel")
-    if keel:
-        audit = keel["audit"]
-        for field in ("fd_delta", "live_alloc_delta"):
-            if audit[field] != 0:
-                return Failure("audit_leak", "resource_lifetime", {
-                    "path": f"audit.{field}", "expected": 0, "actual": audit[field],
-                })
-        if not audit["supported"]:
-            return Failure("audit_unavailable", "runner", {
-                "path": "audit.supported", "expected": True, "actual": False,
+def check_audit(audit, *, require_runtime=False, managed_heap=False):
+    fields = ("fd_delta",)
+    if not managed_heap:
+        fields += ("live_alloc_delta",)
+    if audit.get("runtime_audit") is True:
+        fields += ("live_bytes_delta", "live_handles_delta")
+    for field in fields:
+        if field in audit and audit[field] != 0:
+            return Failure("audit_leak", "resource_lifetime", {
+                "path": f"audit.{field}", "expected": 0, "actual": audit[field],
             })
+    required = {"supported": True, **{field: 0 for field in fields}}
+    if require_runtime:
+        required["runtime_audit"] = True
+    for field, expected in required.items():
+        if audit.get(field) != expected:
+            return Failure("audit_unavailable", "runner", {
+                "path": f"audit.{field}", "expected": expected, "actual": audit.get(field),
+            })
+    return None
 
+
+def compare(request, observations, expected=(), *, expected_by_runner=None, namespaces=None):
+    """Return the first driver failure, ordered by audit, step, then field."""
+    for runner, result in observations.items():
+        audit = result["audit"]
+        if runner == "keel" or audit.get("runtime_audit") is True:
+            if failure := check_audit(audit):
+                return failure
+
+    keel = observations.get("keel")
     projections = {item["id"]: item for item in expected}
+    runner_projections = {
+        runner: {item["id"]: item for item in entries}
+        for runner, entries in (expected_by_runner or {}).items()
+    }
     baseline = observations.get("go")
     for index, step in enumerate(request["steps"]):
         for runner, result in observations.items():
@@ -116,7 +137,7 @@ def compare(request, observations, expected=()):
                 return _step_failure(step, {
                     "runner": runner, "path": "outcome", "expected": "ok", "actual": actual["outcome"],
                 })
-            if projection := projections.get(step["id"]):
+            if projection := runner_projections.get(runner, projections).get(step["id"]):
                 if "http_response" in projection:
                     diff = _http_route_difference(projection["http_response"], actual["value"])
                     if diff:
@@ -127,8 +148,12 @@ def compare(request, observations, expected=()):
                         if diff:
                             return _step_failure(step, {"runner": runner, "reference": "fixture", **diff})
         if keel and baseline:
+            left, right = baseline["steps"][index], keel["steps"][index]
+            if namespaces:
+                left = replace_strings(left, namespaces["go"], "${namespace}")
+                right = replace_strings(right, namespaces["keel"], "${namespace}")
             for field in FIELDS:
-                diff = _difference(baseline["steps"][index][field], keel["steps"][index][field], field)
+                diff = _difference(left[field], right[field], field)
                 if diff:
                     return _step_failure(step, {"runner": "keel", "reference": "go", **diff})
     return None

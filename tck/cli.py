@@ -6,7 +6,7 @@ import json
 import sys
 
 from .diff import compact_json
-from .models import PROTOCOLS, TIERS, load_scenarios
+from .models import PROFILES, PROTOCOLS, TIERS, load_scenarios
 from .runner_bridge import InfraError, Suite, check_twin_metadata, compose_action, discover_twins, environment
 from .targets import resolve_target
 from .validator import SchemaError
@@ -58,7 +58,7 @@ def _parser():
     validate = commands.add_parser("validate", help="validate the scenario catalog")
     _format(validate)
     up = commands.add_parser("up", help="start Docker fixtures")
-    up.add_argument("--profiles", choices=("core", "all"), default="core")
+    up.add_argument("--profiles", choices=PROFILES, default="core")
     commands.add_parser("down", help="stop Docker fixtures")
     run = commands.add_parser("run", help="run driver scenarios")
     run.add_argument("--protocol", type=_protocols)
@@ -68,6 +68,8 @@ def _parser():
     run.add_argument("--artifacts-dir")
     run.add_argument("--junit")
     run.add_argument("--allow-not-implemented", action="store_true")
+    run.add_argument("--strict-runtime-audit", action="store_true",
+                     help="require runtime instrumentation for Keel OOM sweeps")
     _target(run)
     _format(run)
     return parser
@@ -105,7 +107,7 @@ def _dispatch(args):
     if args.command == "validate":
         twins = discover_twins()
         for scenario in scenarios:
-            if scenario.tier == "l1":
+            if scenario.fixture["kind"] == "twin":
                 check_twin_metadata(scenario, twins)
         _emit({"valid": True, "scenario_count": len(scenarios)}, args.format,
               [f"Validated {len(scenarios)} scenarios"])
@@ -121,7 +123,8 @@ def _dispatch(args):
     for scenario in _selected(scenarios, args, args.tier):
         runners = [runner for runner in scenario.runners if args.runner in ("both", runner)]
         if runners:
-            if len(runners) == 1 and not scenario.data.get("expected"):
+            if (len(runners) == 1 and not scenario.data.get("expected")
+                    and scenario.data.get("concurrency", {}).get("mode") != "roles"):
                 probes = scenario.steps[1:-1]
                 if not probes or not all(step["op"] == f"{scenario.protocol}.sentinel" for step in probes):
                     raise SchemaError(

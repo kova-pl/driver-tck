@@ -39,7 +39,8 @@
       "enum": [
         "l1",
         "l2",
-        "crosstalk"
+        "crosstalk",
+        "soak"
       ]
     },
     "driver_maturity": {
@@ -75,6 +76,23 @@
             "timeout_sec": {
               "type": "integer",
               "minimum": 1
+            },
+            "sweep": {
+              "enum": [
+                "prefix_truncation",
+                "oom_alloc"
+              ]
+            },
+            "sweep_points": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 12
+            },
+            "tls": {
+              "type": "boolean"
+            },
+            "bad_cert": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -138,6 +156,30 @@
                 }
               },
               "additionalProperties": false
+            },
+            "tls": {
+              "type": "boolean"
+            },
+            "profile": {
+              "enum": [
+                "core",
+                "all",
+                "ha"
+              ]
+            },
+            "post_check": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/step"
+              },
+              "minItems": 1
+            },
+            "post_check_expected": {
+              "$ref": "#/$defs/expectations"
+            },
+            "fault_after_step": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "additionalProperties": false
@@ -157,6 +199,12 @@
                 "keel",
                 "go"
               ]
+            },
+            "tls": {
+              "type": "boolean"
+            },
+            "graceful_drain": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false
@@ -226,94 +274,80 @@
       "additionalProperties": false
     },
     "expected": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": [
-          "id"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
-          },
-          "outcome": {
-            "enum": [
-              "ok",
-              "err"
-            ]
-          },
-          "error_category": {
-            "enum": [
-              "none",
-              "server_rejected",
-              "auth_failed",
-              "protocol_violation",
-              "frame_too_large",
-              "transport_error",
-              "tls_error",
-              "timeout",
-              "closed",
-              "oom",
-              "not_implemented"
-            ]
-          },
-          "protocol_code": {
-            "type": "string"
-          },
-          "tx_status": {
-            "enum": [
-              "none",
-              "idle",
-              "in_tx",
-              "failed_tx"
-            ]
-          },
-          "conn_alive_after": {
-            "type": "boolean"
-          },
-          "value": {
-            "$ref": "observation.schema.json#/$defs/value"
-          },
-          "pushes": {
-            "type": "array",
-            "items": {
-              "$ref": "observation.schema.json#/$defs/value"
-            }
-          },
-          "http_response": {
+      "$ref": "#/$defs/expectations"
+    },
+    "concurrency": {
+      "type": "object",
+      "required": [
+        "workers",
+        "mode"
+      ],
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16
+        },
+        "mode": {
+          "enum": [
+            "identical",
+            "roles"
+          ]
+        },
+        "roles": {
+          "type": "array",
+          "items": {
             "type": "object",
             "required": [
-              "status",
-              "body",
-              "body_b64"
+              "name",
+              "steps",
+              "expected"
             ],
             "properties": {
-              "status": {
-                "type": "integer",
-                "minimum": 100,
-                "maximum": 599
-              },
-              "body": {
-                "type": "string"
-              },
-              "body_b64": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9+/]*={0,2}$",
-                "contentEncoding": "base64"
-              },
-              "media_type": {
+              "name": {
                 "type": "string",
                 "minLength": 1
+              },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/step"
+                },
+                "minItems": 1
+              },
+              "expected": {
+                "$ref": "#/$defs/expectations"
               }
             },
             "additionalProperties": false
-          }
-        },
-        "additionalProperties": false,
-        "minProperties": 2
+          },
+          "minItems": 2,
+          "maxItems": 16
+        }
       },
-      "minItems": 1
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "roles"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "roles"
+        ]
+      },
+      "else": {
+        "properties": {
+          "roles": false
+        }
+      }
+    },
+    "soak_rounds": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1
     }
   },
   "additionalProperties": false,
@@ -333,6 +367,10 @@
             },
             "op": {
               "const": "connect"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -350,6 +388,10 @@
             },
             "op": {
               "const": "close"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -367,6 +409,10 @@
             },
             "op": {
               "const": "pg.begin"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -384,6 +430,10 @@
             },
             "op": {
               "const": "pg.commit"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -401,6 +451,10 @@
             },
             "op": {
               "const": "pg.rollback"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -418,6 +472,10 @@
             },
             "op": {
               "const": "redis.ping"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -435,6 +493,10 @@
             },
             "op": {
               "const": "redis.take_pushes"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -452,6 +514,10 @@
             },
             "op": {
               "const": "mysql.begin"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -469,6 +535,10 @@
             },
             "op": {
               "const": "mysql.commit"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -486,6 +556,10 @@
             },
             "op": {
               "const": "mysql.rollback"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -550,6 +624,17 @@
             },
             "keep_alive": {
               "type": "boolean"
+            },
+            "headers_wanted": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[!#$%&'*+.^_`|~0-9a-z-]+$"
+              }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -571,6 +656,10 @@
             "path": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -593,6 +682,10 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -615,6 +708,10 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -635,6 +732,10 @@
             },
             "token": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -657,6 +758,10 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -679,6 +784,10 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -699,6 +808,10 @@
             },
             "token": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -760,6 +873,10 @@
                   }
                 ]
               }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -821,6 +938,10 @@
                   }
                 ]
               }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -916,6 +1037,10 @@
                   }
                 ]
               }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1011,6 +1136,10 @@
                   }
                 ]
               }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1035,6 +1164,10 @@
             },
             "user": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1059,6 +1192,10 @@
                 2,
                 3
               ]
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1089,6 +1226,10 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9+/]*={0,2}$",
               "contentEncoding": "base64"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1111,6 +1252,10 @@
             "key": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1133,6 +1278,10 @@
             "key": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1155,6 +1304,10 @@
             "key": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1177,6 +1330,10 @@
             "key": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1207,6 +1364,10 @@
             },
             "value": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1233,6 +1394,10 @@
             },
             "field": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1293,6 +1458,10 @@
                 ]
               },
               "minItems": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1357,6 +1526,10 @@
                 "minItems": 1
               },
               "minItems": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1377,6 +1550,10 @@
             },
             "token": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1412,9 +1589,16 @@
                     "contentEncoding": "base64"
                   },
                   "val_b64": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9+/]*={0,2}$",
-                    "contentEncoding": "base64"
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                        "contentEncoding": "base64"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "headers": {
                     "type": "array",
@@ -1448,6 +1632,19 @@
             },
             "idempotent": {
               "type": "boolean"
+            },
+            "compression": {
+              "enum": [
+                "none",
+                "gzip",
+                "snappy",
+                "lz4",
+                "zstd"
+              ]
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1483,6 +1680,10 @@
             "group_id": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1508,6 +1709,10 @@
             "group_id": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
@@ -1529,11 +1734,800 @@
             "topic": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "http.ws_exchange"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expect_ping": {
+              "type": "boolean"
+            },
+            "close_code": {
+              "type": "integer"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "val"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "text",
+                      "binary"
+                    ]
+                  },
+                  "val": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "http.sse_stream"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "max_events": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.savepoint"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.rollback_to"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.release_savepoint"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.pipeline"
+            },
+            "queries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "sql",
+                  "params"
+                ],
+                "properties": {
+                  "sql": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "params": {
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind",
+                            "val"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "text"
+                            },
+                            "val": {
+                              "type": "string"
+                            }
+                          },
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "null"
+                            },
+                            "val": {
+                              "type": "string"
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "minItems": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.listen"
+            },
+            "channel": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.notify"
+            },
+            "channel": {
+              "type": "string",
+              "minLength": 1
+            },
+            "payload": {
+              "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.multi"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.exec"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.discard"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.watch"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.blpop"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "timeout_sec": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.eval"
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "script": {
+              "type": "string"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "val"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "text"
+                      },
+                      "val": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "val"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "bytes_b64"
+                      },
+                      "val": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                        "contentEncoding": "base64"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "minItems": 0
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "redis.subscribe"
+            },
+            "channel": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "mysql.multi_query"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "mysql.prepare_loop"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "params": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "val"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "text"
+                      },
+                      "val": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "val"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "int"
+                      },
+                      "val": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "val"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "bytes_b64"
+                      },
+                      "val": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                        "contentEncoding": "base64"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "null"
+                      },
+                      "val": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "iterations": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "kafka.rebalance_sync"
+            },
+            "role": {
+              "type": "string",
+              "minLength": 1
+            },
+            "barrier_file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expected_min_records": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "topic": {
+              "type": "string"
+            },
+            "group_id": {
+              "type": "string"
+            },
+            "cancel_after_ms": {
+              "type": "integer",
+              "minimum": 1
             }
           },
           "additionalProperties": false
         }
       ]
+    },
+    "expectations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+          },
+          "outcome": {
+            "enum": [
+              "ok",
+              "err"
+            ]
+          },
+          "error_category": {
+            "enum": [
+              "none",
+              "server_rejected",
+              "auth_failed",
+              "protocol_violation",
+              "frame_too_large",
+              "transport_error",
+              "tls_error",
+              "timeout",
+              "closed",
+              "oom",
+              "not_implemented",
+              "cancelled"
+            ]
+          },
+          "protocol_code": {
+            "type": "string"
+          },
+          "tx_status": {
+            "enum": [
+              "none",
+              "idle",
+              "in_tx",
+              "failed_tx"
+            ]
+          },
+          "conn_alive_after": {
+            "type": "boolean"
+          },
+          "value": {
+            "$ref": "observation.schema.json#/$defs/value"
+          },
+          "pushes": {
+            "type": "array",
+            "items": {
+              "$ref": "observation.schema.json#/$defs/value"
+            }
+          },
+          "http_response": {
+            "type": "object",
+            "required": [
+              "status",
+              "body",
+              "body_b64"
+            ],
+            "properties": {
+              "status": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 599
+              },
+              "body": {
+                "type": "string"
+              },
+              "body_b64": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                "contentEncoding": "base64"
+              },
+              "media_type": {
+                "type": "string",
+                "minLength": 1
+              },
+              "headers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "value"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[!#$%&'*+.^_`|~0-9a-z-]+$"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false,
+        "minProperties": 2
+      },
+      "minItems": 1
     }
   }
 }

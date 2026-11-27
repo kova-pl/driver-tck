@@ -14,6 +14,7 @@ class SchemaError(ValueError):
 
 SCHEMAS = Path(__file__).resolve().parents[1] / "schema"
 _TYPES = {
+    "null": lambda value: value is None,
     "object": lambda value: type(value) is dict,
     "array": lambda value: type(value) is list,
     "string": lambda value: type(value) is str,
@@ -94,8 +95,9 @@ def _check(value, schema, root, path):
         _one_of(value, schema["oneOf"], root, path)
     for clause in schema.get("allOf", ()):
         _check(value, clause, root, path)
-    if "if" in schema and _matches(value, schema["if"], root, path):
-        _check(value, schema["then"], root, path)
+    if "if" in schema:
+        branch = "then" if _matches(value, schema["if"], root, path) else "else"
+        _check(value, schema.get(branch, True), root, path)
     if isinstance(value, dict):
         if len(value) < schema.get("minProperties", 0):
             raise SchemaError(f"{path}: expected at least {schema['minProperties']} properties")
@@ -109,6 +111,8 @@ def _check(value, schema, root, path):
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
             raise SchemaError(f"{path}: expected at least {schema['minItems']} items")
+        if len(value) > schema.get("maxItems", math.inf):
+            raise SchemaError(f"{path}: expected at most {schema['maxItems']} items")
         if schema.get("uniqueItems") and any(
             equal(item, prior) for index, item in enumerate(value) for prior in value[:index]
         ):

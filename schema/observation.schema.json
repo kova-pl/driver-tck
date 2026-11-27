@@ -85,7 +85,8 @@
               "timeout",
               "closed",
               "oom",
-              "not_implemented"
+              "not_implemented",
+              "cancelled"
             ]
           },
           "protocol_code": {
@@ -151,6 +152,19 @@
           "type": "integer"
         },
         "rss_kb_after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "runtime_audit": {
+          "type": "boolean"
+        },
+        "live_bytes_delta": {
+          "type": "integer"
+        },
+        "live_handles_delta": {
+          "type": "integer"
+        },
+        "oom_injected": {
           "type": "integer",
           "minimum": 0
         }
@@ -328,6 +342,26 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9+/]*={0,2}$",
               "contentEncoding": "base64"
+            },
+            "headers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "value"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[!#$%&'*+.^_`|~0-9a-z-]+$"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           },
           "additionalProperties": false
@@ -427,7 +461,8 @@
                       "timeout",
                       "closed",
                       "oom",
-                      "not_implemented"
+                      "not_implemented",
+                      "cancelled"
                     ]
                   },
                   "value": {
@@ -468,9 +503,16 @@
                     "contentEncoding": "base64"
                   },
                   "val_b64": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9+/]*={0,2}$",
-                    "contentEncoding": "base64"
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                        "contentEncoding": "base64"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "headers": {
                     "type": "array",
@@ -503,6 +545,121 @@
                   }
                 },
                 "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "messages",
+            "pongs",
+            "close_code"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ws_messages"
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "val"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "text",
+                      "binary"
+                    ]
+                  },
+                  "val": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "pongs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "close_code": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "events"
+          ],
+          "properties": {
+            "kind": {
+              "const": "sse_events"
+            },
+            "events": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "event",
+                  "id",
+                  "data",
+                  "retry"
+                ],
+                "properties": {
+                  "event": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "string"
+                  },
+                  "retry": {
+                    "type": "integer",
+                    "minimum": -1
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "sets"
+          ],
+          "properties": {
+            "kind": {
+              "const": "result_sets"
+            },
+            "sets": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/value"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "rows"
+                      }
+                    }
+                  }
+                ]
               }
             }
           },

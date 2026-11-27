@@ -88,7 +88,8 @@
             "enum": [
               "l1",
               "l2",
-              "crosstalk"
+              "crosstalk",
+              "soak"
             ]
           },
           "status": {
