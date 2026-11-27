@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -46,7 +47,13 @@ func Execute(ctx context.Context, req Request, session Session) Result {
 
 func observe(ctx context.Context, timeout time.Duration, session Session, step Step) Observation {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	deadline := start.Add(timeout)
+	cause := error(context.DeadlineExceeded)
+	if step.CancelAfterMS > 0 && int64(step.CancelAfterMS) <= int64(timeout/time.Millisecond) {
+		deadline = start.Add(time.Duration(step.CancelAfterMS) * time.Millisecond)
+		cause = context.Canceled
+	}
+	ctx, cancel := context.WithDeadlineCause(ctx, deadline, cause)
 	defer cancel()
 	var value Value
 	var pushes []Value
@@ -75,6 +82,18 @@ func observe(ctx context.Context, timeout time.Duration, session Session, step S
 	if err != nil {
 		obs.Outcome = "err"
 		obs.ErrorCategory, obs.ProtocolCode = session.Classify(err)
+		// Drivers can report a socket timeout or close in response to the
+		// deadline. Preserve completed protocol errors and their codes.
+		switch obs.ErrorCategory {
+		case Cancelled, Timeout, Closed, TransportError:
+			if errors.Is(context.Cause(ctx), context.Canceled) ||
+				(obs.ErrorCategory == Timeout && cause == context.Canceled &&
+					!time.Now().Before(deadline) && ctx.Err() == nil) {
+				obs.ErrorCategory, obs.ProtocolCode = Cancelled, ""
+			} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				obs.ErrorCategory, obs.ProtocolCode = Timeout, ""
+			}
+		}
 		obs.ErrorMessage = err.Error()
 	}
 	return obs

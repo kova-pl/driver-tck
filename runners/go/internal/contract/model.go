@@ -33,6 +33,7 @@ type Target struct {
 	Password        string `json:"password"`
 	Database        string `json:"database"`
 	TLS             bool   `json:"tls"`
+	SSLMode         string `json:"sslmode"`
 	CAFile          string `json:"ca_file"`
 	Hostname        string `json:"hostname"`
 	TimeoutMS       int    `json:"timeout_ms"`
@@ -54,33 +55,51 @@ func (t Target) Timeout() time.Duration {
 }
 
 type Step struct {
-	ID          string    `json:"id"`
-	Op          string    `json:"op"`
-	Method      string    `json:"method"`
-	Path        string    `json:"path"`
-	ContentType string    `json:"content_type"`
-	Body        string    `json:"body"`
-	Headers     []Header  `json:"headers"`
-	Chunks      []string  `json:"chunks"`
-	KeepAlive   *bool     `json:"keep_alive"`
-	SQL         string    `json:"sql"`
-	Params      []Input   `json:"params"`
-	Token       *string   `json:"token"`
-	User        string    `json:"user"`
-	Password    string    `json:"password"`
-	Version     int       `json:"version"`
-	Key         string    `json:"key"`
-	Field       string    `json:"field"`
-	Value       string    `json:"value"`
-	ValueB64    *string   `json:"value_b64"`
-	Args        []Input   `json:"args"`
-	Commands    [][]Input `json:"commands"`
-	Topic       string    `json:"topic"`
-	GroupID     string    `json:"group_id"`
-	Idempotent  bool      `json:"idempotent"`
-	Records     []Record  `json:"records"`
-	MaxRecords  int       `json:"max_records"`
-	TimeoutMS   int       `json:"timeout_ms"`
+	ID                 string      `json:"id"`
+	Op                 string      `json:"op"`
+	Method             string      `json:"method"`
+	Path               string      `json:"path"`
+	ContentType        string      `json:"content_type"`
+	Body               string      `json:"body"`
+	Headers            []Header    `json:"headers"`
+	Chunks             []string    `json:"chunks"`
+	KeepAlive          *bool       `json:"keep_alive"`
+	SQL                string      `json:"sql"`
+	Params             []Input     `json:"params"`
+	Token              *string     `json:"token"`
+	User               string      `json:"user"`
+	Password           string      `json:"password"`
+	Version            int         `json:"version"`
+	Key                string      `json:"key"`
+	Field              string      `json:"field"`
+	Value              string      `json:"value"`
+	ValueB64           *string     `json:"value_b64"`
+	Args               []Input     `json:"args"`
+	Commands           [][]Input   `json:"commands"`
+	Topic              string      `json:"topic"`
+	GroupID            string      `json:"group_id"`
+	Idempotent         bool        `json:"idempotent"`
+	Records            []Record    `json:"records"`
+	MaxRecords         int         `json:"max_records"`
+	TimeoutMS          int         `json:"timeout_ms"`
+	CancelAfterMS      int         `json:"cancel_after_ms"`
+	HeadersWanted      []string    `json:"headers_wanted"`
+	Compression        string      `json:"compression"`
+	Messages           []WSMessage `json:"messages"`
+	ExpectPing         bool        `json:"expect_ping"`
+	CloseCode          int         `json:"close_code"`
+	MaxEvents          int         `json:"max_events"`
+	Name               string      `json:"name"`
+	Channel            string      `json:"channel"`
+	Payload            string      `json:"payload"`
+	Queries            []Query     `json:"queries"`
+	Keys               []string    `json:"keys"`
+	Script             string      `json:"script"`
+	TimeoutSec         int         `json:"timeout_sec"`
+	Iterations         int         `json:"iterations"`
+	Role               string      `json:"role"`
+	BarrierFile        string      `json:"barrier_file"`
+	ExpectedMinRecords int         `json:"expected_min_records"`
 }
 
 func (s Step) SentinelToken() string {
@@ -98,6 +117,24 @@ type Header struct {
 type Input struct {
 	Kind string `json:"kind"`
 	Val  string `json:"val"`
+}
+
+type Query struct {
+	SQL    string  `json:"sql"`
+	Params []Input `json:"params"`
+}
+
+type WSMessage struct {
+	Kind      string   `json:"kind"`
+	Val       string   `json:"val"`
+	Fragments []string `json:"fragments,omitempty"`
+}
+
+type SSEEvent struct {
+	Event string `json:"event"`
+	ID    string `json:"id"`
+	Data  string `json:"data"`
+	Retry int64  `json:"retry"`
 }
 
 type Record struct {
@@ -174,6 +211,46 @@ func Rows(tag string, affected int64, columns []string, rows [][]Value) Value {
 		"kind": "rows", "command_tag": tag, "affected_rows": affected,
 		"columns": columns, "rows": rows,
 	}
+}
+
+type PipelineItem struct {
+	Outcome       string `json:"outcome"`
+	ErrorCategory string `json:"error_category"`
+	Value         Value  `json:"value"`
+}
+
+func WSMessages(messages []WSMessage, pongs, closeCode int) Value {
+	if messages == nil {
+		messages = []WSMessage{}
+	}
+	return Value{"kind": "ws_messages", "messages": messages, "pongs": pongs, "close_code": closeCode}
+}
+
+func SSEEvents(events []SSEEvent) Value {
+	if events == nil {
+		events = []SSEEvent{}
+	}
+	return Value{"kind": "sse_events", "events": events}
+}
+
+func ResultSets(sets []Value) Value {
+	if sets == nil {
+		sets = []Value{}
+	}
+	return Value{"kind": "result_sets", "sets": sets}
+}
+
+func HTTPResponse(status int, contentType string, body []byte, headers []Header) Value {
+	text := ""
+	if utf8.Valid(body) && !bytes.ContainsRune(body, 0) {
+		text = string(body)
+	}
+	value := Value{"kind": "http_response", "status": status, "content_type": contentType,
+		"body": text, "body_b64": base64.StdEncoding.EncodeToString(body)}
+	if headers != nil {
+		value["headers"] = headers
+	}
+	return value
 }
 
 type Session interface {

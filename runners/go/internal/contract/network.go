@@ -22,6 +22,7 @@ const (
 	TransportError    = "transport_error"
 	TLSError          = "tls_error"
 	Timeout           = "timeout"
+	Cancelled         = "cancelled"
 	Closed            = "closed"
 	OOM               = "oom"
 	NotImplemented    = "not_implemented"
@@ -54,8 +55,10 @@ func CommonError(err error) (string, string) {
 	var alert tls.AlertError
 	var netErr net.Error
 	switch {
+	case errors.Is(err, context.Canceled):
+		return Cancelled, ""
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded),
-		errors.Is(err, context.Canceled), errors.As(err, &netErr) && netErr.Timeout():
+		errors.As(err, &netErr) && netErr.Timeout():
 		return Timeout, ""
 	case errors.As(err, &cert), errors.As(err, &authority), errors.As(err, &hostname),
 		errors.As(err, &record), errors.As(err, &alert):
