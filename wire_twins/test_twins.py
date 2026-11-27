@@ -55,6 +55,9 @@ TWIN_IDS = {
     "mysql.duplicate_key_recovery",
     "mysql.prepared_null_binary",
     "mysql.commit_disconnect_ambiguity",
+    "mysql.caching_sha2_auth",
+    "mysql.multi_result_set",
+    "mysql.prepared_null_binary_rotation",
     "kafka.api_versions_and_metadata",
 }
 SPEC_TWIN_IDS = {
@@ -880,7 +883,7 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(header[3], sequence)
         return exact(stream, int.from_bytes(header[:3], "little"))
 
-    def mysql_login(self, client, stream, *, clear=False):
+    def mysql_login(self, client, stream, *, clear=False, caching_sha2=False):
         greeting = self.mysql_read(stream, 0)
         self.assertEqual(greeting[0], 10)
         version, sep, fields = greeting[1:].partition(b"\0")
@@ -892,18 +895,26 @@ class TwinTests(unittest.TestCase):
         flags = low | high << 16
         self.assertEqual((charset, status, auth_len), (45, 2, 21))
         self.assertEqual(fields[21:31], bytes(10))
-        self.assertEqual(fields[43:], b"\0mysql_native_password\0")
+        advertised = b"caching_sha2_password" if caching_sha2 else b"mysql_native_password"
+        self.assertEqual(fields[43:], b"\0" + advertised + b"\0")
         salt = fields[4:12] + fields[31:43]
         self.assertEqual(len(salt), 20)
 
-        first = hashlib.sha1(b"tck").digest()
-        other = hashlib.sha1(salt + hashlib.sha1(first).digest()).digest()
-        plugin = b"mysql_clear_password" if clear else b"mysql_native_password"
-        auth = b"tck\0" if clear else (int.from_bytes(first) ^ int.from_bytes(other)).to_bytes(20)
+        if caching_sha2:
+            first = hashlib.sha256(b"tck").digest()
+            other = hashlib.sha256(hashlib.sha256(first).digest() + salt).digest()
+        else:
+            first = hashlib.sha1(b"tck").digest()
+            other = hashlib.sha1(salt + hashlib.sha1(first).digest()).digest()
+        plugin = b"mysql_clear_password" if clear else advertised
+        auth = b"tck\0" if clear else (int.from_bytes(first) ^ int.from_bytes(other)).to_bytes(len(first))
         response = struct.pack("<IIB", flags, 64 * 1024 * 1024, 45) + bytes(23)
         response += b"tck\0" + bytes([len(auth)]) + auth + b"tck\0" + plugin + b"\0"
         self.mysql_send(client, 1, response)
-        self.assertEqual(self.mysql_read(stream, 2), b"\0\0\0\2\0\0\0")
+        if caching_sha2:
+            self.assertEqual(self.mysql_read(stream, 2), b"\x01\x03")
+        self.assertEqual(self.mysql_read(stream, 3 if caching_sha2 else 2), b"\0\0\0\2\0\0\0")
+        return flags
 
     def mysql_columns(self, stream, sequence, name, field_type, width):
         self.assertEqual(self.mysql_read(stream, sequence), b"\1")
@@ -948,6 +959,87 @@ class TwinTests(unittest.TestCase):
                     self.assertEqual(self.mysql_read(stream, seq + 1), byte * extra)
                 self.assertEqual(self.mysql_read(stream, 9), b"\xfe\0\0\2\0")
                 self.mysql_sentinel(client, stream)
+
+    def test_mysql_caching_sha2_fast_auth_and_query(self):
+        with self.start("mysql.caching_sha2_auth") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.mysql_login(client, stream, caching_sha2=True)
+                self.mysql_send(client, 0, b"\x03SELECT 1 AS n")
+                self.mysql_columns(stream, 1, b"n", 3, 11)
+                self.assertEqual(self.mysql_read(stream, 4), b"\x011")
+                self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\2\0")
+                self.mysql_sentinel(client, stream)
+
+    def test_mysql_multi_result_continues_sequence_and_clears_status(self):
+        with self.start("mysql.multi_result_set") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                flags = self.mysql_login(client, stream)
+                self.assertEqual(flags & 0x30000, 0x30000)
+                self.mysql_send(client, 0, b"\x03SELECT 1 AS first; SELECT 2 AS second")
+                self.mysql_columns(stream, 1, b"first", 3, 11)
+                self.assertEqual(self.mysql_read(stream, 4), b"\x011")
+                self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\x0a\0")
+                self.mysql_columns(stream, 6, b"second", 3, 11)
+                self.assertEqual(self.mysql_read(stream, 9), b"\x012")
+                self.assertEqual(self.mysql_read(stream, 10), b"\xfe\0\0\2\0")
+                self.mysql_sentinel(client, stream)
+
+    def test_mysql_prepared_null_binary_rotation_reuses_statement_and_types(self):
+        with self.start("mysql.prepared_null_binary_rotation") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.mysql_login(client, stream)
+                self.mysql_send(client, 0, b"\x16SELECT ? AS first, ? AS second, ? AS payload, ? AS unsigned_value")
+                self.assertEqual(self.mysql_read(stream, 1), struct.pack("<BIHHBH", 0, 1, 4, 4, 0, 0))
+                definitions = [self.mysql_read(stream, sequence) for sequence in range(2, 6)]
+                self.assertEqual(self.mysql_read(stream, 6), b"\xfe\0\0\2\0")
+                self.assertEqual([self.mysql_read(stream, sequence) for sequence in range(7, 11)], definitions)
+                self.assertEqual(self.mysql_read(stream, 11), b"\xfe\0\0\2\0")
+                self.assertEqual(struct.unpack("<BHIBHBH", definitions[3][-13:]), (12, 45, 20, 8, 32, 0, 0))
+                blob_and_uint = b"\x06a\0b\r\nc" + struct.pack("<Q", 2**64 - 1)
+                for position in (0, 1):
+                    bound = b"\1\xfd\0\xfd\0\xfc\0\x08\x80" if position == 0 else b"\0"
+                    self.mysql_send(client, 0, struct.pack("<BIBIB", 0x17, 1, 0, 1, 1 << position)
+                                    + bound + b"\0" + blob_and_uint)
+                    self.assertEqual(self.mysql_read(stream, 1), b"\4")
+                    self.assertEqual([self.mysql_read(stream, sequence) for sequence in range(2, 6)], definitions)
+                    self.assertEqual(self.mysql_read(stream, 6), b"\xfe\0\0\2\0")
+                    self.assertEqual(self.mysql_read(stream, 7), bytes([0, 1 << (position + 2), 0]) + blob_and_uint)
+                    self.assertEqual(self.mysql_read(stream, 8), b"\xfe\0\0\2\0")
+                self.mysql_send(client, 0, struct.pack("<BI", 0x19, 1))
+                self.mysql_sentinel(client, stream)
+
+    def test_mysql_duplicate_key_error_prepared_and_simple_recovery(self):
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared), self.start("mysql.duplicate_key_recovery") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    self.mysql_login(client, stream)
+                    if prepared:
+                        self.mysql_send(client, 0, b"\x16INSERT INTO tck_keys VALUES (?)")
+                        self.assertEqual(self.mysql_read(stream, 1), struct.pack("<BIHHBH", 0, 1, 0, 1, 0, 0))
+                        self.assertIn(b"?", self.mysql_read(stream, 2))
+                        self.assertEqual(self.mysql_read(stream, 3), b"\xfe\0\0\2\0")
+                        self.mysql_send(client, 0, struct.pack("<BIBIBB", 0x17, 1, 0, 1, 0, 1)
+                                        + b"\x08\0" + struct.pack("<q", 1))
+                    else:
+                        self.mysql_send(client, 0, b"\x03INSERT INTO tck_keys VALUES (1)")
+                    error = self.mysql_read(stream, 1)
+                    self.assertEqual(error[:9], b"\xff\x26\x04#23000")
+                    self.assertIn(b"Duplicate entry", error[9:])
+                    if prepared:
+                        self.mysql_send(client, 0, struct.pack("<BI", 0x19, 1))
+                    self.mysql_sentinel(client, stream)
+
+    def test_mysql_commit_disconnect_without_reply(self):
+        for begin in (b"BEGIN", b"START TRANSACTION"):
+            with self.subTest(begin=begin), self.start("mysql.commit_disconnect_ambiguity") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    self.mysql_login(client, stream)
+                    self.mysql_send(client, 0, b"\x03" + begin)
+                    self.assertEqual(self.mysql_read(stream, 1), b"\0\0\0\3\0\0\0")
+                    self.mysql_send(client, 0, b"\x03INSERT INTO tck_keys VALUES (1)")
+                    self.assertEqual(self.mysql_read(stream, 1), b"\0\1\0\3\0\0\0")
+                    self.mysql_send(client, 0, b"\x03COMMIT")
+                    self.assertEqual(stream.read(), b"")
 
     @staticmethod
     def kafka_send(client, key, version, correlation, body, *, flexible=False):
