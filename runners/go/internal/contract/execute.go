@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -99,17 +100,42 @@ func observe(ctx context.Context, timeout time.Duration, session Session, step S
 	return obs
 }
 
+// Go initializes its process-wide poller on the first pollable descriptor.
+// Do that before the baseline so its wakeup descriptors belong to both samples.
+var initFDAudit = sync.OnceValue(func() bool {
+	reader, writer, err := os.Pipe()
+	return err == nil && errors.Join(reader.Close(), writer.Close()) == nil
+})
+
 func countFDs() int {
+	if !initFDAudit() {
+		return -1
+	}
 	path := "/dev/fd"
 	if runtime.GOOS == "linux" {
 		path = "/proc/self/fd"
 	}
-	entries, err := os.ReadDir(path)
+	directory, err := os.Open(path)
 	if err != nil {
 		return -1
 	}
-	// The directory descriptor is visible during enumeration.
-	return len(entries) - 1
+	names, err := directory.Readdirnames(-1)
+	if errors.Join(err, directory.Close()) != nil {
+		return -1
+	}
+	// Verify entries after closing the directory, including the duplicate
+	// descriptor that Darwin uses for enumeration.
+	count := 0
+	for _, name := range names {
+		open, err := descriptorOpen(path, name)
+		if err != nil {
+			return -1
+		}
+		if open {
+			count++
+		}
+	}
+	return count
 }
 
 func rssKB() int64 {
