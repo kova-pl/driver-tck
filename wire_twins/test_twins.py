@@ -1005,18 +1005,23 @@ class TwinTests(unittest.TestCase):
                 self.mysql_sentinel(client, stream)
 
     def test_mysql_multi_result_continues_sequence_and_clears_status(self):
-        with self.start("mysql.multi_result_set") as (ready, _):
-            with self.connect(ready) as (client, stream):
-                flags = self.mysql_login(client, stream)
-                self.assertEqual(flags & 0x30000, 0x30000)
-                self.mysql_send(client, 0, b"\x03SELECT 1 AS n; SELECT 'second' AS value")
-                self.mysql_columns(stream, 1, b"n", 3, 11)
-                self.assertEqual(self.mysql_read(stream, 4), b"\x011")
-                self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\x0a\0")
-                self.mysql_columns(stream, 6, b"value", 253, 6)
-                self.assertEqual(self.mysql_read(stream, 9), b"\x06second")
-                self.assertEqual(self.mysql_read(stream, 10), b"\xfe\0\0\2\0")
-                self.mysql_sentinel(client, stream)
+        for query, first, second in (
+            (b"SELECT 1 AS first; SELECT 2 AS second", b"first", (b"second", 3, 11, b"2")),
+            (b"SELECT 1 AS n; SELECT 'sec;ond' AS value", b"n", (b"value", 253, 7, b"sec;ond")),
+        ):
+            with self.subTest(query=query), self.start("mysql.multi_result_set") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    flags = self.mysql_login(client, stream)
+                    self.assertEqual(flags & 0x30000, 0x30000)
+                    self.mysql_send(client, 0, b"\x03" + query)
+                    self.mysql_columns(stream, 1, first, 3, 11)
+                    self.assertEqual(self.mysql_read(stream, 4), b"\x011")
+                    self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\x0a\0")
+                    name, kind, width, value = second
+                    self.mysql_columns(stream, 6, name, kind, width)
+                    self.assertEqual(self.mysql_read(stream, 9), bytes([len(value)]) + value)
+                    self.assertEqual(self.mysql_read(stream, 10), b"\xfe\0\0\2\0")
+                    self.mysql_sentinel(client, stream)
 
     def test_mysql_prepared_null_binary_rotation_reuses_statement_and_types(self):
         with self.start("mysql.prepared_null_binary_rotation") as (ready, _):

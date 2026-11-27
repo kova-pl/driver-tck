@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import re
 import struct
 
 from . import Twin
@@ -27,6 +28,7 @@ EOF_PACKET = b"\xfe\x00\x00\x02\x00"
 SERVER_MORE_RESULTS_EXISTS = 0x0008
 DUPLICATE_KEY = b"\xff" + struct.pack("<H", 1062) + b"#23000Duplicate entry '1' for key 'PRIMARY'"
 STRING_TYPES = (15, 249, 250, 251, 252, 253, 254)
+SELECT_LITERAL = re.compile(rb"\s*SELECT\s+([+-]?\d+|'(?:[^']|'')*')(?:\s+AS\s+([A-Za-z_]\w*))?\s*", re.IGNORECASE)
 
 
 def receive_message(peer, sequence):
@@ -284,12 +286,24 @@ def multi_result_set(peer):
     if message == b"\x1b\0\0":
         send_message(peer, EOF_PACKET, sequence, "enable multi-statements")
         message, sequence = receive_message(peer, 0)
-    sql = message[1:].upper()
-    peer.check("mysql.multi_result_query", message.startswith(b"\x03") and (
-        sql.startswith(b"CALL ") or (sql.startswith(b"SELECT ") and b";" in sql.rstrip(b"; "))
-    ), repr(message[:128]))
-    sequence = resultset(peer, sequence, [column(b"n", 3, 11)], [b"1"], more=True)
-    resultset(peer, sequence, [column(b"value", 253, 6)], [b"second"])
+    sql = message[1:].strip().removesuffix(b";")
+    peer.check("mysql.multi_result_query", message.startswith(b"\x03"), repr(message[:128]))
+    if sql.upper().startswith(b"CALL "):
+        sets = ((b"1", b"first"), (b"2", b"second"))
+    else:
+        first = SELECT_LITERAL.match(sql)
+        peer.check("mysql.multi_result_first_select", first is not None and sql[first.end():].startswith(b";"))
+        second = SELECT_LITERAL.fullmatch(sql[first.end() + 1:])
+        peer.check("mysql.multi_result_second_select", second is not None)
+        sets = (first.groups(), second.groups())
+    for index, (literal, alias) in enumerate(sets):
+        if literal.startswith(b"'"):
+            value = literal[1:-1].replace(b"''", b"'")
+            definition = column(alias or literal, 253, len(value))
+        else:
+            value = literal
+            definition = column(alias or literal, 3, 11)
+        sequence = resultset(peer, sequence, [definition], [value], more=index == 0)
     sentinel(peer)
 
 
