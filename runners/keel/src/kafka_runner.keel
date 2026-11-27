@@ -605,7 +605,7 @@ fn kafka_consume_value(session: TckKafkaSession, topic: String, step: String,
     return Ok(kafka_record_value(records))
 }
 
-fn kafka_commit_offsets(session: TckKafkaSession, current: KafkaMembership, recover: bool,
+fn kafka_commit_offsets(session: TckKafkaSession, mut current: KafkaMembership, recover: bool,
                         deadline: i64) -> Result[void, KafkaError] {
     let mut recovered = false
     for index in 0..session.positions.len() {
@@ -619,6 +619,7 @@ fn kafka_commit_offsets(session: TckKafkaSession, current: KafkaMembership, reco
                 joined = try kafka_join_until(session, deadline)
             }
             if joined.generation <= current.generation { return Err(kafka_timeout("Kafka generation did not renew")) }
+            current = joined
             try current.group.offset_commit(position.topic, position.partition, position.pending)
             recovered = true
         }

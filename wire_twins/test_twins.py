@@ -1314,13 +1314,15 @@ class TwinTests(unittest.TestCase):
                 self.assertEqual([frame["name"] for frame in trace["frames"] if frame["direction"] == "event"],
                                  ["TCP dropped before response", "TCP reconnected"])
 
-    def test_kafka_group_illegal_generation_and_clean_abort(self):
-        for twin_id, error, leave in (
-            ("kafka.rebalance_illegal_generation", 22, True),
-            ("kafka.rebalance_illegal_generation", 22, False),
-            ("kafka.rebalance_offset_commit", 0, False),
+    def test_kafka_group_illegal_generation_renews_before_commit(self):
+        for twin_id, error, retry_generation in (
+            ("kafka.rebalance_illegal_generation", 22, 2),
+            ("kafka.rebalance_illegal_generation", 22, 1),
+            ("kafka.rebalance_offset_commit", 0, 0),
         ):
-            with self.subTest(twin=twin_id, leave=leave), self.start(twin_id) as (ready, _):
+            success = retry_generation != 1
+            with (self.subTest(twin=twin_id, generation=retry_generation),
+                  self.start(twin_id, success=success) as (ready, trace)):
                 with self.connect(ready) as (client, stream):
                     self.kafka_bootstrap(client, stream, produce=False)
                     group = self.kafka_string(b"testgroup")
@@ -1352,13 +1354,32 @@ class TwinTests(unittest.TestCase):
                     self.kafka_send(client, 8, 7, 7, commit)
                     self.assertEqual(self.kafka_read(stream, 7), struct.pack("!ii", 0, 1) + self.kafka_string(b"tck")
                                      + struct.pack("!iih", 1, 0, error))
-                    if leave:
-                        self.kafka_send(client, 13, 2, 8, group + member)
-                        self.assertEqual(self.kafka_read(stream, 8), bytes(6))
-                    elif not error:
+                    if error:
+                        rejoin = group + struct.pack("!ii", 1000, 1000) + member + b"\xff\xff"
+                        rejoin += self.kafka_string(b"consumer") + struct.pack("!i", 1) + protocols
+                        self.kafka_send(client, 11, 5, 8, rejoin)
+                        self.assertEqual(
+                            self.kafka_read(stream, 8),
+                            struct.pack("!ihi", 0, 0, 2) + protocol + member * 2
+                            + struct.pack("!i", 1) + member + b"\xff\xff" + protocols[len(protocol):],
+                        )
+                        renewed = group + struct.pack("!i", 2) + member + b"\xff\xff"
+                        self.kafka_send(client, 14, 3, 9, renewed + struct.pack("!i", 1) + member + assignment_field)
+                        self.assertEqual(self.kafka_read(stream, 9), bytes(6) + assignment_field)
+                        retry = (renewed if success else identity) + commit[len(identity):]
+                        self.kafka_send(client, 8, 7, 10, retry)
+                        if success:
+                            self.assertEqual(self.kafka_read(stream, 10), struct.pack("!ii", 0, 1)
+                                             + self.kafka_string(b"tck") + struct.pack("!iih", 1, 0, 0))
+                            self.kafka_sentinel(client, stream, 11)
+                            self.kafka_send(client, 13, 2, 12, group + member)
+                            self.assertEqual(self.kafka_read(stream, 12), bytes(6))
+                    else:
                         self.kafka_sentinel(client, stream, 8)
                     client.shutdown(socket.SHUT_WR)
                     self.assertEqual(stream.read(), b"")
+            if not success:
+                self.assertTrue(any(a["name"] == "kafka.group_identity" and not a["ok"] for a in trace["assertions"]))
 
     def test_kafka_ordered_headers_fetch_and_tombstone(self):
         self.assertEqual(self.kafka_crc32c(b"123456789"), 0xE3069283)

@@ -681,45 +681,55 @@ class ConsumerGroup:
         respond(self.peer, correlation, data, "Kafka OffsetCommit")
         return offset
 
-    def run(self, error):
+    def leave(self, exchange=None):
+        _, request, version, correlation = exchange or self.broker.request(LEAVE_GROUP, metadata=False)
+        self.peer.check("kafka.leave_group_identity", (request.string(), request.string()) == (self.group_id, MEMBER_ID))
+        request.finish()
+        respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka LeaveGroup")
+
+    def run(self, *, recover=False):
         self.find_coordinator()
         self.join()
         self.sync()
         self.broker.log[0] = [fixture_batch([
             Record(b"key", value, ((b"source", b"tck"),)) for value in (b"first", b"second", b"third")
         ])]
+        fetched = False
         while True:
             key, request, version, correlation = self.broker.request(OFFSET_COMMIT, FETCH, HEARTBEAT)
             if key == OFFSET_COMMIT:
-                self.offset_commit(request, version, correlation, error)
+                self.peer.check("kafka.commit_after_fetch", fetched)
+                offset = self.offset_commit(request, version, correlation, ILLEGAL_GENERATION if recover else 0)
+                self.peer.check("kafka.commit_next_offset", offset == 3, str(offset))
                 break
             if key == FETCH:
-                self.broker.fetch(request, version, correlation)
+                fetched |= self.broker.fetch(request, version, correlation)
             else:
                 self.identity(request, static=version >= 3)
                 request.finish()
                 respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka Heartbeat")
-        if error:
-            exchange = receive_request(self.peer, eof_ok=True)
-            if exchange is not None:
-                key, request, version, correlation = exchange
-                self.peer.check("kafka.abort_request", key == LEAVE_GROUP, f"expected LeaveGroup or EOF, got {key}")
-                self.broker.check_version(key, version)
-                self.peer.check("kafka.leave_group_identity", (request.string(), request.string()) == (self.group_id, MEMBER_ID))
-                request.finish()
-                respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka LeaveGroup")
-                self.peer.expect_disconnect("kafka.closed_after_leave")
-            self.peer.check("kafka.consumer_aborted_after_illegal_generation", True)
-        else:
+        if not recover:
             self.broker.fetch_and_sentinel(require_fetch=False)
+            return
+        self.generation += 1
+        self.join()
+        self.sync()
+        _, request, version, correlation = self.broker.request(OFFSET_COMMIT)
+        retried = self.offset_commit(request, version, correlation, 0)
+        self.peer.check("kafka.retry_same_offset", retried == offset, str(retried))
+        _, request, version, correlation = self.broker.request(METADATA)
+        topics = self.broker.metadata(request, version, correlation)
+        self.peer.check("kafka.same_connection_sentinel", topics == [self.broker.topic])
+        self.leave()
+        self.peer.expect_disconnect("kafka.closed_after_leave")
 
 
 def rebalance_illegal_generation(peer):
-    ConsumerGroup(Broker(peer, GROUP_APIS)).run(ILLEGAL_GENERATION)
+    ConsumerGroup(Broker(peer, GROUP_APIS)).run(recover=True)
 
 
 def rebalance_offset_commit(peer):
-    ConsumerGroup(Broker(peer, GROUP_APIS)).run(0)
+    ConsumerGroup(Broker(peer, GROUP_APIS)).run()
 
 
 GO_GROUP_APIS = GROUP_APIS | {LIST_OFFSETS: (4, 4), OFFSET_FETCH: (5, 5)}
@@ -806,9 +816,7 @@ class GoBroker(Broker):
                     sentinel = True
             elif key == LEAVE_GROUP:
                 self.peer.check("kafka.leave_after_sentinel", sentinel)
-                self.peer.check("kafka.leave_group_identity", (request.string(), request.string()) == (group.group_id, MEMBER_ID))
-                request.finish()
-                respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka LeaveGroup")
+                group.leave(exchange)
                 left = True
         self.peer.check("kafka.group_closed_after_sentinel", left and sentinel and (not recover or rejected))
 
@@ -883,7 +891,7 @@ TWINS = (
          produce_partial_partition_retry, go_script=go_partial_retry),
     Twin("kafka.idempotent_ack_loss", "Replay the same producer ID, epoch, sequence, and records on reconnect",
          idempotent_ack_loss, reconnect=True, go_script=go_ack_loss),
-    Twin("kafka.rebalance_illegal_generation", "OffsetCommit returns IllegalGeneration and the consumer aborts",
+    Twin("kafka.rebalance_illegal_generation", "Rejoin after IllegalGeneration and retry the offset commit on the renewed generation",
          rebalance_illegal_generation, go_script=go_group_recovery),
     Twin("kafka.ordered_headers_wire", "Produce and fetch ordered headers and a null-value tombstone",
          ordered_headers_wire, go_script=go_ordered_tombstones),
