@@ -1,16 +1,84 @@
 package redis_oracle
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"math/big"
+	"net"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 	"github.com/redis/go-redis/v9"
 )
+
+func TestConnectInitializesConfiguredRedis(t *testing.T) {
+	const hello = "*5\r\n$5\r\nhello\r\n$1\r\n2\r\n$4\r\nauth\r\n$7\r\ndefault\r\n$6\r\nsecret\r\n"
+	for _, tc := range []struct {
+		name      string
+		category  string
+		exchanges [][2]string
+	}{
+		{"authenticate and select", contract.None, [][2]string{
+			{hello, "*2\r\n$5\r\nproto\r\n:2\r\n"},
+			{"*2\r\n$6\r\nselect\r\n$1\r\n3\r\n", "+OK\r\n"},
+			{"*1\r\n$4\r\nping\r\n", "+PONG\r\n"},
+		}},
+		{"rejected credentials", contract.AuthFailed, [][2]string{
+			{hello, "-WRONGPASS invalid credentials\r\n"},
+			{"*2\r\n$4\r\nauth\r\n$6\r\nsecret\r\n", "-WRONGPASS invalid credentials\r\n"},
+		}},
+		{"initialization deadline", contract.Timeout, [][2]string{{hello, ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			deadline := time.Now().Add(3 * time.Second)
+			if err := listener.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			session := New(contract.Target{
+				Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
+				Password: "secret", Database: "3", TimeoutMS: 2500,
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- session.Connect(ctx) }()
+			conn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			for _, exchange := range tc.exchanges {
+				command, reply := exchange[0], exchange[1]
+				data := make([]byte, len(command))
+				if _, err := io.ReadFull(conn, data); err != nil || string(data) != command {
+					t.Fatalf("request = %q (%v), want %q", data, err, command)
+				}
+				if _, err := io.WriteString(conn, reply); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = <-result
+			defer session.Close(t.Context())
+			category, _ := session.Classify(err)
+			if category != tc.category || session.Alive() != (tc.category == contract.None) {
+				t.Fatalf("Connect = %v (%s), Alive = %v, want %s", err, category, session.Alive(), tc.category)
+			}
+		})
+	}
+}
 
 func TestCanonicalValues(t *testing.T) {
 	value := encodeValue([]any{

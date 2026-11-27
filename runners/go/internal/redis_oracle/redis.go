@@ -81,8 +81,8 @@ func (s *Session) Connect(ctx context.Context) error {
 			return err
 		}
 	}
-	// Conn() acquires lazily. Hand it the socket opened by connect so the
-	// first command can initialize the driver without an extra PING.
+	// Hand the sticky connection the socket opened above, even when
+	// initialization is deferred until the first scenario command.
 	var claimed atomic.Bool
 	timeout := s.target.Timeout()
 	client := redis.NewClient(&redis.Options{
@@ -100,6 +100,13 @@ func (s *Session) Connect(ctx context.Context) error {
 		},
 	})
 	s.client, s.conn, s.socket = client, client.EphemeralConn(), socket
+	if s.target.Password != "" || s.target.Database != "" {
+		// go-redis completes HELLO/AUTH and SELECT before the first command.
+		if err := s.conn.Ping(ctx).Err(); err != nil {
+			_ = s.Close(ctx)
+			return err
+		}
+	}
 	return nil
 }
 
