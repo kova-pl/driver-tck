@@ -1,6 +1,8 @@
 package keel_tck_runner
 
 import std.json.{JsonBuilder}
+import std.internal.rt.{keel_rt_audit_live_bytes, keel_rt_audit_live_handles}
+import std.internal.rt.{keel_rt_audit_oom_arm, keel_rt_audit_oom_disarm, keel_rt_audit_oom_hits}
 import std.collections.{Vec}
 import std.os.{pid, run_process}
 import std.fmt.{fmt_i64}
@@ -8,23 +10,25 @@ import std.text.{parse_i64, trim}
 
 extern "c" fn fcntl(fd: i32, command: i32) -> i32
 
-// Wave A builds against a runtime without the allocation audit ABI.
-pub fn arm_oom(fail_after: i64) -> void {}
-pub fn disarm_oom() -> void {}
+pub fn arm_oom(fail_after: i64) -> void { unsafe { keel_rt_audit_oom_arm(fail_after) } }
+pub fn disarm_oom() -> void { unsafe { keel_rt_audit_oom_disarm() } }
 
 pub struct RuntimeAudit {
-    supported: bool,
     live_bytes: i64,
     live_handles: i64,
     oom_hits: i64,
 }
 
 pub fn runtime_audit_snapshot() -> RuntimeAudit {
-    return RuntimeAudit { supported: false, live_bytes: 0, live_handles: 0, oom_hits: 0 }
+    return RuntimeAudit {
+        live_bytes: unsafe { keel_rt_audit_live_bytes() },
+        live_handles: unsafe { keel_rt_audit_live_handles() },
+        oom_hits: unsafe { keel_rt_audit_oom_hits() },
+    }
 }
 
 fn runtime_audit_fields(mut json: JsonBuilder, before: RuntimeAudit, after: RuntimeAudit) -> void {
-    json.field_bool("runtime_audit", after.supported)
+    json.field_bool("runtime_audit", true)
     json.field_i64("live_bytes_delta", after.live_bytes - before.live_bytes)
     json.field_i64("live_handles_delta", after.live_handles - before.live_handles)
     json.field_i64("oom_injected", after.oom_hits)
