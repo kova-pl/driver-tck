@@ -1,4 +1,4 @@
-"""Relay plaintext test traffic while withholding a specific successful reply."""
+"""Relay plaintext fixture traffic and activate faults at protocol boundaries."""
 
 from contextlib import contextmanager, ExitStack
 import select
@@ -80,6 +80,53 @@ class KafkaProduce:
         return bytes(frame[4:8]) in self.correlation_ids
 
 
+def _redis_length(data, offset, marker):
+    end = data.find(b"\r\n", offset)
+    if end == -1 and len(data) - offset <= 12:
+        return None
+    digits = data[offset + 1:end]
+    if end == -1 or data[offset:offset + 1] != marker or not digits.isdigit() or len(digits) > 8:
+        raise OSError("invalid Redis command length")
+    return int(digits), end + 2
+
+
+class RedisBLPop:
+    server_frame = server_message = None
+
+    def __init__(self, index):
+        self.remaining = index
+
+    @staticmethod
+    def client_frame(data):
+        header = _redis_length(data, 0, b"*")
+        if header is None:
+            return None
+        count, offset = header
+        if not 0 < count <= 1024:
+            raise OSError("invalid Redis command argument count")
+        for _ in range(count):
+            arg = _redis_length(data, offset, b"$")
+            if arg is None:
+                return None
+            size, start = arg
+            offset = start + size + 2
+            if offset > 16 * 1024 * 1024:
+                raise OSError("Redis command exceeds relay limit")
+            if offset > len(data):
+                return None
+            if data[offset - 2:offset] != b"\r\n":
+                raise OSError("invalid Redis command argument terminator")
+        return offset
+
+    def client_message(self, frame):
+        _, offset = _redis_length(frame, 0, b"*")
+        size, start = _redis_length(frame, offset, b"$")
+        if frame[start:start + size].upper() == b"BLPOP":
+            self.remaining -= 1
+            return self.remaining == 0
+        return False
+
+
 def _relay(client, server, protocol, reset, stop):
     directions = {
         client: (server, protocol.client_frame, getattr(protocol, "client_message", None), bytearray()),
@@ -106,6 +153,14 @@ def _relay(client, server, protocol, reset, stop):
                     if forwarded:
                         destination.sendall(pending[:forwarded])
                     reset()
+                    if source is client:
+                        # Install downstream latency before Redis can reply.
+                        del pending[:forwarded]
+                        end -= forwarded
+                        destination.sendall(pending[:end])
+                        del pending[:end]
+                        forwarded = 0
+                        continue
                     # Close with a TCP reset instead of forwarding the held reply.
                     client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     return
@@ -116,7 +171,7 @@ def _relay(client, server, protocol, reset, stop):
 
 
 @contextmanager
-def reset_after_reply(routes, protocol_factory, timeout, *, multi_connection=False):
+def relay_fault(routes, protocol_factory, timeout, *, multi_connection=False):
     """Expose one local listener per (port, upstream, toxic installer) route."""
     stop = Event()
     activated = Event()
@@ -176,4 +231,4 @@ def reset_after_reply(routes, protocol_factory, timeout, *, multi_connection=Fal
     if errors:
         raise errors[0]
     if not activated.is_set():
-        raise OSError("session ended before the requested reply could be withheld")
+        raise OSError("session ended before the requested wire fault could be triggered")

@@ -16,7 +16,7 @@ from unittest.mock import patch
 from tck.diff import compare
 from tck.models import ROOT, Scenario, _semantic_check
 from tck.runner_bridge import InfraError, Suite, _sweep_offsets, check_twin_metadata, compose_action, write_json
-from tck.step_fault import KafkaProduce, MySQLCommit, PostgresCommit, _relay
+from tck.step_fault import KafkaProduce, MySQLCommit, PostgresCommit, RedisBLPop, _relay
 from tck.validator import SchemaError, validate
 
 from test_tck_core import observation
@@ -194,6 +194,36 @@ class SchemaV2Tests(unittest.TestCase):
 
 
 class StepFaultTests(unittest.TestCase):
+    def test_redis_latency_is_installed_before_blpop_and_after_auth(self):
+        auth = b"*2\r\n$4\r\nAUTH\r\n$5\r\nBLPOP\r\n"
+        pop = b"*3\r\n$5\r\nBLPOP\r\n$3\r\nkey\r\n$1\r\n1\r\n"
+        client, proxy_client = socket.socketpair()
+        server, proxy_server = socket.socketpair()
+        activated = Event()
+        stop = Event()
+        thread = Thread(target=_relay, args=(proxy_client, proxy_server, RedisBLPop(1), activated.set, stop))
+        thread.start()
+        try:
+            with client, server, client.makefile("rb") as replies, server.makefile("rb") as requests:
+                client.settimeout(2)
+                server.settimeout(2)
+                client.sendall(auth)
+                self.assertEqual(requests.read(len(auth)), auth)
+                server.sendall(b"+OK\r\n")
+                self.assertEqual(replies.read(5), b"+OK\r\n")
+                self.assertFalse(activated.is_set())
+                client.sendall(pop[:-1])
+                self.assertFalse(activated.is_set())
+                client.sendall(pop[-1:])
+                self.assertEqual(requests.read(len(pop)), pop)
+                self.assertTrue(activated.is_set())
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            proxy_client.close()
+            proxy_server.close()
+        self.assertFalse(thread.is_alive())
+
     def test_relay_forwards_prior_reply_and_withholds_fragmented_target_reply(self):
         def pg(tag, body):
             return tag + (len(body) + 4).to_bytes(4, "big") + body

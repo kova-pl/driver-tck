@@ -13,7 +13,7 @@ fixture:
     attributes:
       latency: 3000
       jitter: 0
-  fault_after_step: after 350ms
+  fault_after_step: stalled
 runners:
 - keel
 - go

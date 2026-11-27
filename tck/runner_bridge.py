@@ -27,7 +27,7 @@ from xml.etree import ElementTree as ET
 
 from .diff import FIELDS, Failure, check_audit, compact_json, compare, failure_packet
 from .models import ROOT
-from .step_fault import KafkaProduce, MySQLCommit, PostgresCommit, reset_after_reply
+from .step_fault import KafkaProduce, MySQLCommit, PostgresCommit, RedisBLPop, relay_fault
 from .validator import SchemaError, require_json, validate
 
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker/docker-compose.yml")]
@@ -674,13 +674,15 @@ class Suite:
 
     @contextmanager
     def _step_fault(self, scenario, workers, listener, direct, fault, trigger):
-        operations = {"pg": "pg.commit", "mysql": "mysql.commit", "kafka": "kafka.produce"}
+        operations = {"pg": "pg.commit", "mysql": "mysql.commit", "kafka": "kafka.produce", "redis": "redis.blpop"}
         matching = [step["id"] for step in workers[0][0].steps if step["op"] == operations.get(listener)]
-        if (len(workers) != 1 or direct["tls"] or fault["type"] != "reset_peer"
+        fault_type = "latency" if listener == "redis" else "reset_peer"
+        if (len(workers) != 1 or direct["tls"] or fault["type"] != fault_type
                 or fault["stream"] != "downstream" or trigger not in matching
                 or listener == "kafka" and len(matching) != 1):
             raise InfraError(f"unsupported fault_after_step {trigger!r}; use a downstream reset on a "
-                             "plaintext commit or a single produce, or a delay such as 'after 150ms'")
+                             "plaintext commit or a single produce, downstream latency on Redis BLPOP, "
+                             "or a delay such as 'after 150ms'")
         timeout = scenario.data.get("target", {}).get("timeout_ms", 5000) / 1000
         with ExitStack() as stack:
             if listener == "kafka":
@@ -690,12 +692,12 @@ class Suite:
                     (port, *stack.enter_context(_proxy_toxic(proxy, fault)))
                     for port, proxy in ((29192, "kafka_fault"), (29193, "kafka2_fault"))
                 ]
-                endpoint = stack.enter_context(reset_after_reply(routes, KafkaProduce, timeout, multi_connection=True))
+                endpoint = stack.enter_context(relay_fault(routes, KafkaProduce, timeout, multi_connection=True))
             else:
-                protocol = {"pg": PostgresCommit, "mysql": MySQLCommit}[listener]
-                commit_index = matching.index(trigger) + 1
+                protocol = {"pg": PostgresCommit, "mysql": MySQLCommit, "redis": RedisBLPop}[listener]
+                step_index = matching.index(trigger) + 1
                 routes = [(0, *stack.enter_context(_proxy_toxic(listener, fault)))]
-                endpoint = stack.enter_context(reset_after_reply(routes, lambda: protocol(commit_index), timeout))
+                endpoint = stack.enter_context(relay_fault(routes, lambda: protocol(step_index), timeout))
             yield endpoint
 
     def _run_compose_group(self, scenario, runner, namespace, directory, workers):
