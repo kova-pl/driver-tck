@@ -4,6 +4,7 @@ import base64
 import codecs
 import hashlib
 import re
+import select
 import struct
 
 from . import Twin
@@ -257,6 +258,8 @@ def expect_100_continue(peer):
         not encodings and len(lengths) == 1 and 0 < len(lengths[0]) <= 7 and lengths[0].isdigit()
         and 0 < int(lengths[0]) <= 1024 * 1024
     ))
+    readable, _, _ = select.select([peer.sock], [], [], 0.025)
+    peer.check("http.expect_no_early_body", not peer.buffer and not readable)
     peer.send(CONTINUE, "HTTP interim response")
     body = read_chunks(peer) if chunked else peer.read_exact(int(lengths[0]), "HTTP POST body")
     peer.check("http.expect_body_received", bool(body), f"{len(body)} bytes")

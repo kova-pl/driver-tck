@@ -1,7 +1,7 @@
 """Exercise the public CLI with raw protocol clients on loopback."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import hmac
 import http.client
@@ -451,6 +451,17 @@ class TwinTests(unittest.TestCase):
                     headers = self.http_head(stream, b"HTTP/1.1 200 OK")
                     self.assertEqual(exact(stream, int(headers[b"content-length"])), b"ok")
                     self.http_sentinel(client, stream)
+
+    def test_http_expect_rejects_body_sent_with_headers(self):
+        with self.start("http.expect_100_continue", success=False) as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"POST /echo-body HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n"
+                               b"Content-Length: 6\r\n\r\nonetwo")
+                with suppress(ConnectionResetError):
+                    self.assertEqual(stream.read(), b"")
+        self.assertEqual(trace["bytes_tx"], 0)
+        self.assertTrue(any(item["name"] == "http.expect_no_early_body" and not item["ok"]
+                            for item in trace["assertions"]))
 
     @staticmethod
     def pg_message(tag, data=b""):

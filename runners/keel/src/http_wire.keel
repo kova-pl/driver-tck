@@ -7,7 +7,7 @@ import http_ws
 import std.fmt.{StringWriter, FormatWriter, fmt_hex_lower}
 import std.json.{JsonCursor}
 import std.net.{TcpStream}
-import std.text.{byte_len}
+import std.text.{byte_len, find_byte_offset, to_lower, trim}
 import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream}
 
 pub struct TckHttpClient {
@@ -49,13 +49,18 @@ pub fn tck_http_alive(client: HttpClientConn) -> bool {
     return client.socket.is_open()
 }
 
-fn tck_http_receive(client: HttpClientConn, method: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+fn tck_http_receive(client: HttpClientConn, method: String, pending_body: String) -> Result[HttpResponseWithHeaders, HttpErr] {
     let head_only = method == "HEAD"
+    let mut body_to_send = pending_body
     while true {
         let raw = try client.socket.receive(if head_only { 2 } else { 1 })
         if raw == "" { return Err(HttpErr.Incomplete) }
         let head = try split_head(raw)
         let status = try status_from_line(head.line)
+        if status == 100 && body_to_send != "" {
+            try client.socket.send(body_to_send)
+            body_to_send = ""
+        }
         let mut body = try response_body(raw, head, status, head_only)
         if status >= 200 || status == 101 {
             if !head_only && !no_content(status) && !head.fields.chunked && head.fields.content_length < 0 {
@@ -121,9 +126,13 @@ pub fn tck_http_request(client: HttpClientConn, input: HttpInput, capture_header
         try tck_http_chunks(http_slice(raw, 0, byte_len(raw) - 5), input.chunks)
     } else { raw }
     let fields = try inspect_headers(headers)
-    let response = if capture_headers {
-        try client.socket.send(wire)
-        tck_http_receive(client, input.method) catch |error| {
+    let expect = to_lower(trim(header_value(headers, "Expect") orelse "")) == "100-continue"
+    let response = if capture_headers || expect {
+        let head_end = if expect {
+            (find_byte_offset(wire, "\r\n\r\n", 0) orelse { return Err(HttpErr.Malformed) }) + 4
+        } else { byte_len(wire) }
+        try client.socket.send(http_slice(wire, 0, head_end))
+        tck_http_receive(client, input.method, http_slice(wire, head_end, byte_len(wire))) catch |error| {
             client.socket.disconnect()
             return Err(error)
         }
@@ -131,6 +140,9 @@ pub fn tck_http_request(client: HttpClientConn, input: HttpInput, capture_header
         HttpResponseWithHeaders { response: try client.exchange(wire, input.method), extra_headers: "" }
     }
     if !input.keep || fields.close_connection { client.socket.disconnect() }
+    if !capture_headers {
+        return Ok(HttpResponseWithHeaders { response: response.response, extra_headers: "" })
+    }
     return Ok(response)
 }
 
