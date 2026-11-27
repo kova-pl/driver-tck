@@ -37,7 +37,7 @@ func describe() capabilities {
 		SchemaVersion: contract.SchemaVersion, Runner: "go", Version: "0.1.0",
 		Protocols: map[string]capability{
 			"http":  {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk", "ws", "sse", "tls_server"}},
-			"pg":    {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel"}},
+			"pg":    {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel", "savepoint", "pipeline", "listen_notify"}},
 			"redis": {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel"}},
 			"mysql": {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel"}},
 			"kafka": {"active", []string{"produce", "consume", "commit", "idempotent", "tls", "sentinel"}},

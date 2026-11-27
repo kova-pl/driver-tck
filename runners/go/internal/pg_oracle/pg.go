@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,6 +17,8 @@ type Session struct {
 	target contract.Target
 	conn   *pgx.Conn
 	socket *contract.Socket
+	pushMu sync.Mutex
+	pushes []contract.Value
 }
 
 func New(target contract.Target) *Session { return &Session{target: target} }
@@ -25,9 +28,22 @@ func (s *Session) Connect(ctx context.Context) error {
 		return contract.Failure(contract.ProtocolViolation, "connection is already open")
 	}
 	_ = s.Close(ctx)
-	tlsConfig, err := s.target.TLSConfig()
+	target := s.target
+	switch target.SSLMode {
+	case "":
+	case "require", "verify-full":
+		target.TLS = true
+	default:
+		return contract.Failure(contract.ProtocolViolation, "invalid PostgreSQL sslmode")
+	}
+	tlsConfig, err := target.TLSConfig()
 	if err != nil {
 		return err
+	}
+	if target.SSLMode == "require" && target.CAFile == "" && target.Hostname == "" {
+		// PostgreSQL require mode encrypts without authenticating the peer
+		// unless verification settings were supplied.
+		tlsConfig.InsecureSkipVerify = true
 	}
 	dsn := url.URL{
 		Scheme: "postgres", Host: s.target.Address(), Path: "/" + s.target.Database,
@@ -41,7 +57,16 @@ func (s *Session) Connect(ctx context.Context) error {
 	cfg.Password = s.target.Password
 	cfg.TLSConfig, cfg.Fallbacks = tlsConfig, nil
 	cfg.RuntimeParams = nil
-	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	// Batch uses the configured mode. Individual queries explicitly
+	// select their original simple or extended mode.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
+	cfg.OnNotification = func(_ *pgconn.PgConn, notice *pgconn.Notification) {
+		s.pushMu.Lock()
+		defer s.pushMu.Unlock()
+		s.pushes = append(s.pushes, contract.Value{"kind": "array", "items": []contract.Value{
+			contract.Text(notice.Channel), contract.Text(notice.Payload),
+		}})
+	}
 	cfg.StatementCacheCapacity, cfg.DescriptionCacheCapacity = 0, 0
 	socket := new(contract.Socket)
 	cfg.DialFunc = socket.Dial
@@ -65,6 +90,7 @@ func (s *Session) Close(ctx context.Context) error {
 	s.conn, s.socket = nil, nil
 	err := conn.Close(ctx)
 	socket.Close()
+	s.takePushes()
 	return err
 }
 
@@ -86,7 +112,20 @@ func (s *Session) TxStatus() string {
 	}
 }
 
+func (s *Session) takePushes() []contract.Value {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	pushes := s.pushes
+	s.pushes = nil
+	return pushes
+}
+
 func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Value, []contract.Value, error) {
+	value, err := s.execute(ctx, step)
+	return value, s.takePushes(), err
+}
+
+func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Value, error) {
 	mode := pgx.QueryExecModeSimpleProtocol
 	sql := step.SQL
 	switch step.Op {
@@ -95,7 +134,23 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		mode = pgx.QueryExecModeExec
 	case "pg.begin", "pg.commit", "pg.rollback":
 		_, err := s.conn.Exec(ctx, strings.ToUpper(strings.TrimPrefix(step.Op, "pg.")), mode)
-		return nil, nil, err
+		return nil, err
+	case "pg.savepoint":
+		return nil, s.namedCommand(ctx, "SAVEPOINT ", step.Name, "")
+	case "pg.rollback_to":
+		return nil, s.namedCommand(ctx, "ROLLBACK TO SAVEPOINT ", step.Name, "")
+	case "pg.release_savepoint":
+		return nil, s.namedCommand(ctx, "RELEASE SAVEPOINT ", step.Name, "")
+	case "pg.listen":
+		return nil, s.namedCommand(ctx, "LISTEN ", step.Channel, "")
+	case "pg.notify":
+		if strings.ContainsRune(step.Payload, 0) {
+			return nil, contract.Failure(contract.ProtocolViolation, "invalid PostgreSQL notification payload")
+		}
+		payload := strings.NewReplacer(`\`, `\\`, "'", "''").Replace(step.Payload)
+		return nil, s.namedCommand(ctx, "NOTIFY ", step.Channel, ", E'"+payload+"'")
+	case "pg.pipeline":
+		return s.pipeline(ctx, step.Queries)
 	case "pg.sentinel":
 		token := step.SentinelToken()
 		if s.conn.PgConn().ParameterStatus("standard_conforming_strings") == "off" {
@@ -103,46 +158,112 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 		sql = "SELECT '" + strings.ReplaceAll(token, "'", "''") + "' AS sentinel"
 	default:
-		return nil, nil, contract.UnknownOperation(step.Op)
+		return nil, contract.UnknownOperation(step.Op)
 	}
 
 	args := []any{mode}
 	if mode == pgx.QueryExecModeExec {
-		for _, param := range step.Params {
-			switch param.Kind {
-			case "text":
-				args = append(args, param.Val)
-			case "null":
-				args = append(args, nil)
-			default:
-				return nil, nil, contract.Failure(contract.ProtocolViolation, "invalid PostgreSQL parameter kind")
-			}
+		params, err := decodeParams(step.Params)
+		if err != nil {
+			return nil, err
 		}
+		args = append(args, params...)
 	}
 	if step.Op == "pg.exec" || step.Op == "pg.exec_params" && len(step.Params) > 0 {
 		tag, err := s.conn.Exec(ctx, sql, args...)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), nil, nil
+		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), nil
 	}
 	// pgx.Exec forces simple protocol for zero arguments. Query preserves the
 	// requested extended mode even when a parameterized exec has no parameters.
 	rows, err := s.conn.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 	if step.Op == "pg.exec_params" {
 		rows.Close()
 		tag := rows.CommandTag()
-		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), nil, rows.Err()
+		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), rows.Err()
 	}
 	value := encodeRows(rows)
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return value, nil, nil
+	return value, nil
+}
+
+func (s *Session) namedCommand(ctx context.Context, prefix, name, suffix string) error {
+	if name == "" || strings.ContainsRune(name, 0) {
+		return contract.Failure(contract.ProtocolViolation, "invalid PostgreSQL identifier")
+	}
+	_, err := s.conn.Exec(ctx, prefix+pgx.Identifier{name}.Sanitize()+suffix, pgx.QueryExecModeSimpleProtocol)
+	return err
+}
+
+func decodeParams(inputs []contract.Input) ([]any, error) {
+	params := make([]any, 0, len(inputs))
+	for _, input := range inputs {
+		switch input.Kind {
+		case "text":
+			params = append(params, input.Val)
+		case "null":
+			params = append(params, nil)
+		default:
+			return nil, contract.Failure(contract.ProtocolViolation, "invalid PostgreSQL parameter kind")
+		}
+	}
+	return params, nil
+}
+
+func (s *Session) pipeline(ctx context.Context, queries []contract.Query) (contract.Value, error) {
+	batch := new(pgx.Batch)
+	for _, query := range queries {
+		params, err := decodeParams(query.Params)
+		if err != nil {
+			return nil, err
+		}
+		batch.Queue(query.SQL, params...)
+	}
+	results := s.conn.SendBatch(ctx, batch)
+	items := make([]contract.PipelineItem, 0, len(queries))
+	var queryFailure error
+	for range queries {
+		if queryFailure != nil {
+			items = append(items, contract.PipelineItem{
+				Outcome: "err", ErrorCategory: contract.ServerRejected,
+				Value: contract.Scalar("error", "pipeline query skipped after previous error"),
+			})
+			continue
+		}
+		rows, err := results.Query()
+		var value contract.Value
+		if err == nil {
+			value = encodeRows(rows)
+			rows.Close()
+			err = rows.Err()
+		}
+		if err == nil {
+			items = append(items, contract.PipelineItem{Outcome: "ok", ErrorCategory: contract.None, Value: value})
+			continue
+		}
+		var server *pgconn.PgError
+		if !errors.As(err, &server) {
+			_ = results.Close()
+			return nil, err
+		}
+		queryFailure = err
+		category, _ := s.Classify(err)
+		items = append(items, contract.PipelineItem{
+			Outcome: "err", ErrorCategory: category, Value: contract.Scalar("error", server.Message),
+		})
+	}
+	if err := results.Close(); err != nil && !errors.Is(err, queryFailure) {
+		return nil, err
+	}
+	return contract.Value{"kind": "pipeline", "items": items}, nil
 }
 
 func affectedRows(tag pgconn.CommandTag) int64 {
@@ -202,6 +323,8 @@ func (s *Session) Classify(err error) (string, string) {
 		return category, server.Code
 	case errors.As(err, &size):
 		return contract.FrameTooLarge, ""
+	case errors.Is(err, context.Canceled):
+		return contract.Cancelled, ""
 	case pgconn.Timeout(err):
 		return contract.Timeout, ""
 	case err != nil:
