@@ -48,7 +48,8 @@ pub fn pg_failure(error: PgError) -> Observation {
         PgErrorKind.OutOfMemory => "oom",
         PgErrorKind.Closed => "closed",
     }
-    let mut obs = failed(category, error.message)
+    let message = if error.kind == PgErrorKind.TlsRefused { "PostgreSQL server refused TLS" } else { error.message }
+    let mut obs = failed(category, message)
     obs.code = error.sqlstate
     return obs
 }
@@ -146,13 +147,57 @@ fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit
     if op == "pg.begin" { try client.begin() }
     else if op == "pg.commit" { try client.commit() }
     else if op == "pg.rollback" { try client.rollback() }
-    else { return run_sql(client, op, step, resources) }
+    else if op == "pg.pipeline" { return pg_pipeline(client, step, resources) }
+    else {
+        let prefix = if op == "pg.savepoint" { "SAVEPOINT " }
+            else if op == "pg.rollback_to" { "ROLLBACK TO SAVEPOINT " }
+            else if op == "pg.release_savepoint" { "RELEASE SAVEPOINT " }
+            else if op == "pg.listen" { "LISTEN " }
+            else if op == "pg.notify" { "NOTIFY " }
+            else { return run_sql(client, op, step, resources) }
+        let channel_op = op == "pg.listen" || op == "pg.notify"
+        let name = get_text(step, if channel_op { "channel" } else { "name" }) orelse ""
+        if name == "" {
+            return Err(PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "missing PostgreSQL identifier" })
+        }
+        let identifier = "\"" ++ replace_all(name, "\"", "\"\"") ++ "\""
+        let suffix = if op == "pg.notify" {
+            // Escape strings remain independent of standard_conforming_strings.
+            let payload = get_text(step, "payload") orelse ""
+            ", E'" ++ replace_all(replace_all(payload, "\\", "\\\\"), "'", "''") ++ "'"
+        } else { "" }
+        let _tag = try client.exec(prefix ++ identifier ++ suffix)
+    }
     return Ok(void_value())
+}
+
+fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    let queries = get_raw(step, "queries") orelse "[]"
+    let invalid = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL queries" }
+    let cursor = open_json_array(queries) catch |_| { return Err(invalid) }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    while true {
+        let query = (next_json_array_elem(cursor, queries) catch |_| { return Err(invalid) }) orelse { break }
+        let mut category = "none"
+        // query_params sends Sync and reads ReadyForQuery even after ErrorResponse.
+        let value = run_sql(client, "pg.query_params", query, resources) catch |error| {
+            if error.kind != PgErrorKind.Server || !tck_pg_alive(client) { return Err(error) }
+            category = pg_failure(error).category
+            scalar("error", error.message)
+        }
+        json.elem_raw(pipeline_item_value(category, value))
+    }
+    json.end_array()
+    return Ok("{\"kind\":\"pipeline\",\"items\":" ++ json.finish() ++ "}")
 }
 
 pub fn pg_step(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Observation {
     if op != "pg.query" && op != "pg.exec" && op != "pg.query_params" && op != "pg.exec_params" &&
-        op != "pg.begin" && op != "pg.commit" && op != "pg.rollback" && op != "pg.sentinel" {
+        op != "pg.begin" && op != "pg.commit" && op != "pg.rollback" && op != "pg.sentinel" &&
+        op != "pg.savepoint" && op != "pg.rollback_to" && op != "pg.release_savepoint" &&
+        op != "pg.listen" && op != "pg.notify" && op != "pg.pipeline" {
         let mut obs = pg_observed(client, void_value())
         obs.category = "not_implemented"
         obs.message = "unknown PostgreSQL operation"

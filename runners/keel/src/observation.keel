@@ -23,6 +23,17 @@ pub fn observed(value: String) -> Observation {
 
 pub fn void_value() -> String { return "{\"kind\":\"void\"}" }
 
+pub fn pipeline_item_value(category: String, value: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("outcome", if category == "none" { "ok" } else { "err" })
+    json.field_str("error_category", category)
+    json.field_raw("value", value)
+    json.end_object()
+    return json.finish()
+}
+
 pub fn failed(category: String, message: String) -> Observation {
     let mut result = observed(void_value())
     result.category = category
