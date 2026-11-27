@@ -181,14 +181,17 @@ def sentinel(peer):
 
 
 def handshake_and_query(peer):
+    peer.response_step = 0
     login(peer)
     select_one_and_sentinel(peer)
 
 
 def select_one_and_sentinel(peer):
+    peer.response_step = 1
     sql, sequence = query(peer)
     peer.check("mysql.select_query", sql.upper().startswith(b"SELECT "), repr(sql[:128]))
     resultset(peer, sequence, [column(b"n", 3, 11)], [b"1"])
+    peer.response_step = 2
     sentinel(peer)
 
 

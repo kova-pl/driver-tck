@@ -31,18 +31,20 @@ class Trace:
     frames: list = field(default_factory=list)
     bytes_rx: int = 0
     bytes_tx: int = 0
+    truncation: dict | None = None
 
     def check(self, name, ok, detail=""):
         self.assertions.append({"name": name, "ok": bool(ok), "detail": detail})
         if not ok:
             raise WireError(f"{name}: {detail}")
 
-    def frame(self, direction, name, data):
+    def frame(self, direction, name, data, **metadata):
         self.frames.append({
             "direction": direction,
             "name": name,
             "bytes": len(data),
             "head_hex": data[:64].hex(),
+            **metadata,
         })
 
     def result(self):
@@ -53,12 +55,13 @@ class Trace:
             "bytes_rx": self.bytes_rx,
             "bytes_tx": self.bytes_tx,
             "frames": self.frames,
+            "truncation": self.truncation,
         }
 
 
 class Peer:
     def __init__(self, sock, trace, fragment_pattern, deadline, *, listener=None,
-                 tls_context=None, bad_cert=False, truncate_at=None):
+                 tls_context=None, bad_cert=False, truncate_at=None, truncate_step=None):
         self.sock = sock
         self.trace = trace
         self.check = trace.check
@@ -70,7 +73,9 @@ class Peer:
         self.tls_context = tls_context
         self.bad_cert = bad_cert
         self.truncate_at = truncate_at
+        self.truncate_step = truncate_step
         self.sockets = None
+        self.response_step = None
 
     def next_request(self, *, eof_ok):
         if self.sockets is None:
@@ -152,6 +157,7 @@ class Peer:
             self.check(name, False, f"delimiter missing within {limit} bytes")
 
     def send(self, data, name, *, bulk=False):
+        start = self.trace.bytes_tx
         view = memoryview(data)
         if self.truncate_at is not None:
             view = view[:self.truncate_at - self.trace.bytes_tx]
@@ -168,8 +174,12 @@ class Peer:
                     self.trace.bytes_tx += count
                     sent += count
         finally:
-            self.trace.frame("tx", name, view[:sent])
-        if self.trace.bytes_tx == self.truncate_at:
+            self.trace.frame("tx", name, view[:sent], start_offset=start,
+                             end_offset=self.trace.bytes_tx, step_index=self.response_step)
+        # At a frame boundary, the next send identifies the affected step.
+        if self.truncate_at == self.trace.bytes_tx and (
+            sent < len(data) or self.truncate_step in (None, self.response_step)
+        ):
             self.truncate_response()
 
     def truncate_response(self):
@@ -195,6 +205,7 @@ class Peer:
             self.trace.frame("event", "TLS close_notify", b"")
         socket.socket.shutdown(self.sock, socket.SHUT_WR)
         self.sock.close()
+        self.trace.truncation = {"offset": self.trace.bytes_tx, "step_index": self.response_step}
         self.check("prefix_truncated", True, f"{self.trace.bytes_tx} response bytes")
         raise FaultComplete
 
@@ -297,7 +308,7 @@ def accept(listener, deadline):
 
 
 def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
-          tls_dir=None, truncate_at=None, bad_cert=False, go_oracle=False):
+          tls_dir=None, truncate_at=None, truncate_step=None, bad_cert=False, go_oracle=False):
     trace = Trace(twin.twin_id)
     try:
         with ExitStack() as resources:
@@ -327,7 +338,7 @@ def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
             if not twin.reconnect and not go_script:
                 listener.close()
             peer = Peer(conn, trace, fragment_pattern, deadline, listener=listener if twin.reconnect or go_script else None,
-                        tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at)
+                        tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at, truncate_step=truncate_step)
             if go_script:
                 peer.sockets = [conn]
             try:

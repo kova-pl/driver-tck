@@ -96,6 +96,7 @@ def sentinel(peer):
 
 
 def chunked_keepalive_fragmented(peer):
+    peer.response_step = 1
     request(peer, b"POST", b"/echo-body", chunked_body=b"onetwo")
     peer.send(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"
@@ -105,6 +106,7 @@ def chunked_keepalive_fragmented(peer):
     peer.send(b'5;tag="a b"\r\nalpha\r\n', "HTTP chunk with quoted extension")
     peer.send(b"4;part=2\r\nbeta\r\n5\r\ngamma\r\n", "HTTP response chunks")
     peer.send(b"0\r\nX-TCK-Checksum: demo\r\n\r\n", "HTTP final chunk and trailer")
+    peer.response_step = 2
     sentinel(peer)
 
 

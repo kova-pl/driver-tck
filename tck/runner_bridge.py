@@ -360,6 +360,25 @@ def _sweep_offsets(total, points):
     return sorted(fixed | samples)
 
 
+def _response_ranges(trace, steps):
+    ranges = []
+    end = 0
+    for frame in trace.get("frames", []):
+        if frame.get("direction") != "tx":
+            continue
+        step = frame.get("step_index")
+        stop = frame.get("end_offset")
+        if (frame.get("start_offset") != end or type(stop) is not int or stop <= end
+                or type(step) is not int or not 0 <= step < len(steps) - 1
+                or ranges and step < ranges[-1][2]):
+            raise InfraError("invalid response offsets or step index in wire twin trace")
+        ranges.append((end, stop, step))
+        end = stop
+    if end != trace["bytes_tx"]:
+        raise InfraError("wire twin trace does not assign all response bytes to steps")
+    return ranges
+
+
 def _parallel(items, action):
     if len(items) == 1:
         return [action(*items[0])]
@@ -501,7 +520,7 @@ class Suite:
         _require_success(result, f"{runner} --execute", directory / f"{runner}{suffix}.stderr")
         return _observation(result_file, runner, request)
 
-    def _run_twin(self, scenario, runner, namespace, directory, *, truncate_at=None, oom_after=None):
+    def _run_twin(self, scenario, runner, namespace, directory, *, truncate_at=None, truncate_step=None, oom_after=None):
         fixture = scenario.fixture
         info = self.twins[fixture["twin_id"]]
         ready, trace = directory / "ready.json", directory / "twin.trace.json"
@@ -514,6 +533,8 @@ class Suite:
         ]
         if truncate_at is not None:
             command += ["--truncate-at", str(truncate_at)]
+            if truncate_step is not None:
+                command += ["--truncate-step", str(truncate_step)]
         if runner == "go" and scenario.protocol == "kafka":
             command.append("--go-oracle")
         bad_cert = fixture.get("bad_cert", False)
@@ -871,10 +892,12 @@ class Suite:
         sweep = scenario.fixture["sweep"]
         points = int(scenario.fixture.get("sweep_points", 12))
         if sweep == "prefix_truncation":
-            total = _json_file(directory / "twin.trace.json")["bytes_tx"]
+            trace = _json_file(directory / "twin.trace.json")
+            total = trace["bytes_tx"]
             if total < 2:
                 raise InfraError(f"truncation probe sent only {total} response bytes")
             offsets = _sweep_offsets(total, points)
+            ranges = _response_ranges(trace, baseline["steps"])
             option = "truncate_at"
         else:
             offsets = range(points)
@@ -884,11 +907,20 @@ class Suite:
             trial = directory / f"{sweep}-{offset}"
             trial.mkdir()
             try:
+                affected = None
+                flags = {option: offset}
+                if sweep == "prefix_truncation":
+                    affected = next(step for start, stop, step in ranges if start <= offset < stop)
+                    flags["truncate_step"] = affected
                 request, result, assertion = self._run_twin(
-                    scenario, runner, namespace, trial, **{option: offset},
+                    scenario, runner, namespace, trial, **flags,
                 )
+                if affected is not None and result["status"] == "completed":
+                    cut = _json_file(trial / "twin.trace.json").get("truncation")
+                    if cut != {"offset": offset, "step_index": affected}:
+                        raise InfraError(f"wire twin cut at {offset} did not match baseline exchange {affected}")
                 failure, skipped = self._check_sweep(
-                    scenario, runner, request, result, assertion, baseline,
+                    scenario, runner, request, result, assertion, baseline, affected=affected,
                 )
                 if sweep == "oom_alloc":
                     injected += result["audit"].get("oom_injected", 0)
@@ -905,31 +937,36 @@ class Suite:
             }), None
         return None, None
 
-    def _check_sweep(self, scenario, runner, request, result, assertion, baseline):
+    def _check_sweep(self, scenario, runner, request, result, assertion, baseline, *, affected=None):
         if result["status"] != "completed":
             return self._unsupported(scenario, runner)
         sweep = scenario.fixture["sweep"]
         audit = result["audit"]
-        if runner == "keel" or audit.get("runtime_audit") is True:
-            if failure := check_audit(audit):
-                return failure, None
+        if failure := check_audit(audit, managed_heap=runner == "go"):
+            return failure, None
         categories = [step["error_category"] for step in result["steps"]]
         original = [step["error_category"] for step in baseline["steps"]]
         errors = [category for category, prior in zip(categories, original)
                   if category != "none" and category != prior]
         if sweep == "prefix_truncation":
-            # The Go oracle's GC sample is heap usage, not owned allocations.
-            if runner == "go" and audit.get("runtime_audit") is not True:
-                if failure := check_audit(audit, managed_heap=True):
-                    return failure, None
             if assertion:
                 return self._wire_failure(runner, assertion), None
-            if not errors or errors[0] not in TRUNCATION_ERRORS or (
-                set(errors) - TRUNCATION_ERRORS - {"closed"}
-            ):
+            earlier = [{"id": step["id"], **{field: step[field] for field in FIELDS}}
+                       for step in baseline["steps"][:affected]]
+            if failure := compare(request | {"steps": request["steps"][:affected]}, {runner: result}, earlier):
+                return failure, None
+            step = result["steps"][affected]
+            if step["outcome"] != "err" or step["error_category"] not in TRUNCATION_ERRORS:
                 return Failure("observation_mismatch", scenario.protocol, {
-                    "path": "steps.error_category", "expected": sorted(TRUNCATION_ERRORS), "actual": errors,
+                    "step": step["id"], "path": "error_category", "expected": sorted(TRUNCATION_ERRORS),
+                    "actual": step["error_category"],
                 }), None
+            for step in result["steps"][affected + 1:]:
+                category = step["error_category"]
+                if category not in TRUNCATION_ERRORS | {"closed", "none"}:
+                    return Failure("observation_mismatch", scenario.protocol, {
+                        "step": step["id"], "path": "error_category", "actual": category,
+                    }), None
             return None, None
 
         injected = audit.get("oom_injected")

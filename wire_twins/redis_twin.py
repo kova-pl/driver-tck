@@ -114,8 +114,10 @@ def resp3_pipeline_push_recovery(peer):
 
 
 def server_error_sync(peer):
+    peer.response_step = 1
     next_command(peer)
     peer.send(b"-ERR unknown command\r\n", "RESP server error")
+    peer.response_step = 2
     sentinel(peer)
 
 

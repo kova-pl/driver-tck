@@ -329,13 +329,17 @@ class SuiteV2Tests(unittest.TestCase):
         self.suite.twins = {"http.test": {"status": "active", "protocol": "http", "supports_go_oracle": True}}
         called = []
 
-        def twin(worker, runner, namespace, directory, *, truncate_at=None):
+        def twin(worker, runner, namespace, directory, *, truncate_at=None, truncate_step=None):
             payload = worker.request({}, namespace)
             expected = worker.expectations(namespace)
             if truncate_at is None:
-                write_json(directory / "twin.trace.json", {"bytes_tx": 100})
+                write_json(directory / "twin.trace.json", {"bytes_tx": 100, "frames": [
+                    {"direction": "tx", "start_offset": 0, "end_offset": 100, "step_index": 1},
+                ]})
             else:
                 called.append(truncate_at)
+                self.assertEqual(truncate_step, 1)
+                write_json(directory / "twin.trace.json", {"truncation": {"offset": truncate_at, "step_index": 1}})
                 expected = [{"id": "query", "outcome": "err", "error_category": error}]
             return payload, observation(runner, payload, expected), None
 
@@ -353,6 +357,23 @@ class SuiteV2Tests(unittest.TestCase):
                 else:
                     self.assertEqual(failure.detail["truncate_at"], 1)
         self.assertEqual(_sweep_offsets(5, 12), [1, 2, 3, 4])
+
+    def test_prefix_sweep_rejects_success_at_cut_and_changed_earlier_response(self):
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test", "sweep": "prefix_truncation"},
+                             operations=[step("first", "http.request"), step("cut", "http.request"),
+                                         step("sentinel", "http.sentinel")])
+        request = candidate.request({}, "ns")
+        baseline = observation("go", request, [{"id": "first", "value": http_response("complete")}])
+        result = deepcopy(baseline)
+        result["steps"][3].update(outcome="err", error_category="transport_error")
+        failure, _ = self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2)
+        self.assertEqual(failure.detail["step"], "cut")
+        result["steps"][2].update(outcome="err", error_category="transport_error")
+        self.assertEqual(self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2),
+                         (None, None))
+        result["steps"][1]["value"] = http_response("partial")
+        failure, _ = self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2)
+        self.assertEqual(failure.detail["step"], "first")
 
     def test_twin_command_passes_cut_and_oom_flags(self):
         candidate = scenario()

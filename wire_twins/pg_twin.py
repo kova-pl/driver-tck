@@ -286,10 +286,12 @@ def sentinel(peer, *, sql=None):
 
 
 def scram_auth_and_query(peer):
+    peer.response_step = 0
     startup(peer)
     scram(peer)
     startup_ok(peer)
 
+    peer.response_step = 1
     sql = query(peer)
     peer.check("pg.select_query", sql.upper().startswith(b"SELECT "), repr(sql))
     description(peer, [(b"id", INT8), (b"name", TEXT)])
@@ -297,7 +299,9 @@ def scram_auth_and_query(peer):
     data_row(peer, [b"-9223372036854775808", None])
     complete(peer, b"SELECT 2")
     ready(peer)
+    peer.response_step = 2
     extended(peer, [(b"value", TEXT), (b"optional", TEXT)])
+    peer.response_step = 3
     sentinel(peer)
 
 

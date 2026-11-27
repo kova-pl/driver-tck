@@ -240,6 +240,7 @@ def metadata_response(host, port, topics, version, partition_count=1, leader_epo
 
 
 def api_versions_and_metadata(peer):
+    peer.response_step = 0
     api_versions(peer)
     host, port = peer.sock.getsockname()
     bootstrap = True
@@ -250,6 +251,7 @@ def api_versions_and_metadata(peer):
         peer.check("kafka.metadata_version", version <= VERSIONS[METADATA][1], str(version))
         topics = metadata_topics(peer, request, version)
         if not bootstrap and topics == [b"tck"]:
+            peer.response_step = 1
             sentinel_seen = True
         bootstrap = False
         respond(
