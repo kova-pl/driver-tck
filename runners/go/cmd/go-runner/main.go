@@ -36,7 +36,7 @@ func describe() capabilities {
 	return capabilities{
 		SchemaVersion: contract.SchemaVersion, Runner: "go", Version: "0.1.0",
 		Protocols: map[string]capability{
-			"http":  {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk"}},
+			"http":  {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk", "ws", "sse", "tls_server"}},
 			"pg":    {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel"}},
 			"redis": {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel"}},
 			"mysql": {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel"}},
@@ -65,6 +65,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	readyFile := flags.String("ready-file", "", "path to write the server address")
 	maxRequests := flags.Int("max-requests", 0, "exit after serving this many requests")
 	timeoutMS := flags.Int64("timeout-ms", 0, "maximum server duration in milliseconds")
+	tlsCert := flags.String("tls-cert", "", "HTTPS server certificate PEM")
+	tlsKey := flags.String("tls-key", "", "HTTPS server key PEM")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -102,7 +104,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		if *port < 0 || *port > 65535 || *maxRequests < 0 || *timeoutMS < 0 || *timeoutMS > maxTimeoutMS {
 			return errors.New("invalid HTTP server port, request limit, or timeout")
 		}
-		return http_oracle.Serve(ctx, *port, *readyFile, *maxRequests, time.Duration(*timeoutMS)*time.Millisecond)
+		if (*tlsCert == "") != (*tlsKey == "") {
+			return errors.New("HTTP server TLS requires both --tls-cert and --tls-key")
+		}
+		return http_oracle.Serve(ctx, *port, *readyFile, *maxRequests, time.Duration(*timeoutMS)*time.Millisecond, *tlsCert, *tlsKey)
 	default:
 		return errors.New("use --capabilities, --execute <request.json> --output <result.json>, or --http-server --port <port> --ready-file <ready.json>")
 	}

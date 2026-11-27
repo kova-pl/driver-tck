@@ -2,6 +2,7 @@ package http_oracle
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -20,7 +21,15 @@ type Ready struct {
 	Runner string `json:"runner"`
 }
 
-func Serve(ctx context.Context, port int, readyFile string, maxRequests int, timeout time.Duration) error {
+func Serve(ctx context.Context, port int, readyFile string, maxRequests int, timeout time.Duration, certFile, keyFile string) error {
+	var tlsConfig *tls.Config
+	if certFile != "" || keyFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return err
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return err
@@ -36,10 +45,16 @@ func Serve(ctx context.Context, port int, readyFile string, maxRequests int, tim
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	wsCtx, cancelWS := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWS()
 	stopping := make(chan struct{})
 	stop := sync.OnceFunc(func() { close(stopping) })
 	var accepted atomic.Int64
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	server := &http.Server{
+		Protocols:         protocols,
+		TLSConfig:         tlsConfig,
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			number := accepted.Add(1)
@@ -52,13 +67,19 @@ func Serve(ctx context.Context, port int, readyFile string, maxRequests int, tim
 				w.Header().Set("Connection", "close")
 				defer stop()
 			}
-			if handle(w, req) {
+			if handle(wsCtx, w, req) {
 				stop()
 			}
 		}),
 	}
 	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
+	go func() {
+		if tlsConfig != nil {
+			served <- server.ServeTLS(listener, "", "")
+		} else {
+			served <- server.Serve(listener)
+		}
+	}()
 	select {
 	case err := <-served:
 		return err
@@ -66,6 +87,7 @@ func Serve(ctx context.Context, port int, readyFile string, maxRequests int, tim
 	case <-stopping:
 	}
 
+	cancelWS()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	shutdownErr := server.Shutdown(shutdownCtx)
@@ -78,7 +100,7 @@ func Serve(ctx context.Context, port int, readyFile string, maxRequests int, tim
 	return shutdownErr
 }
 
-func handle(w http.ResponseWriter, req *http.Request) (shutdown bool) {
+func handle(wsCtx context.Context, w http.ResponseWriter, req *http.Request) (shutdown bool) {
 	w.Header().Set("Content-Type", "text/plain")
 	switch {
 	case req.Method == http.MethodGet && req.URL.Path == "/healthz":
@@ -107,6 +129,40 @@ func handle(w http.ResponseWriter, req *http.Request) (shutdown bool) {
 	case req.Method == http.MethodHead && req.URL.Path == "/head-check":
 		w.Header().Set("Content-Length", "2")
 		w.WriteHeader(http.StatusOK)
+	case req.Method == http.MethodGet && req.URL.Path == "/ws":
+		w.Header().Del("Content-Type")
+		serveWebSocket(wsCtx, w, req)
+	case req.Method == http.MethodGet && req.URL.Path == "/sse":
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		events := []string{
+			"id: 1\nevent: greeting\ndata: 你好\nretry: 1000\n\n",
+			"id: 2\nevent: update\ndata: première ligne\ndata: deuxième ligne\n\n",
+			"id: 3\nevent: done\ndata: 完了\n\n",
+		}
+		size := 0
+		for _, event := range events {
+			size += len(event)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		for _, event := range events {
+			if _, err := io.WriteString(w, event); err != nil {
+				break
+			}
+			if http.NewResponseController(w).Flush() != nil {
+				break
+			}
+		}
+	case req.Method == http.MethodGet && req.URL.Path == "/multi-cookie":
+		w.Header().Add("Set-Cookie", "a=1; Path=/")
+		w.Header().Add("Set-Cookie", "b=2; Path=/")
+		_, _ = io.WriteString(w, "cookies")
+	case req.Method == http.MethodGet && req.URL.Path == "/status/304":
+		w.Header().Del("Content-Type")
+		w.WriteHeader(http.StatusNotModified)
+	case req.Method == http.MethodGet && req.URL.Path == "/slow-drain":
+		time.Sleep(150 * time.Millisecond)
+		_, _ = io.WriteString(w, "drained")
 	case req.Method == http.MethodGet && req.URL.Path == "/status/204":
 		w.Header().Del("Content-Type")
 		w.WriteHeader(http.StatusNoContent)

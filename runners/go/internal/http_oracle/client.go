@@ -1,16 +1,14 @@
 package http_oracle
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"unicode/utf8"
+	"time"
 
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 )
@@ -21,6 +19,7 @@ type Session struct {
 	socket    *contract.Socket
 	transport *http.Transport
 	client    *http.Client
+	ordered   *headerCapture
 }
 
 func New(target contract.Target) *Session { return &Session{target: target} }
@@ -51,20 +50,21 @@ func (s *Session) Connect(ctx context.Context) error {
 
 	// Transport claims the already-open socket once. Any replay path in
 	// net/http fails before another request can reach the wire.
+	capture := &headerCapture{Conn: conn}
 	var claimed atomic.Bool
 	claim := func(context.Context, string, string) (net.Conn, error) {
 		if claimed.Swap(true) {
 			return nil, contract.ErrClosed
 		}
-		return conn, nil
+		return capture, nil
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	transport := &http.Transport{
 		DialContext: claim, DialTLSContext: claim, Protocols: protocols,
-		MaxIdleConns: 1, MaxIdleConnsPerHost: 1, MaxConnsPerHost: 1, DisableCompression: true,
+		ExpectContinueTimeout: time.Second, MaxIdleConns: 1, MaxIdleConnsPerHost: 1, MaxConnsPerHost: 1, DisableCompression: true,
 	}
-	s.socket, s.transport = socket, transport
+	s.socket, s.transport, s.ordered = socket, transport, capture
 	s.client = &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -78,7 +78,7 @@ func (s *Session) Close(context.Context) error {
 	if s.transport != nil {
 		s.transport.CloseIdleConnections()
 		s.socket.Close()
-		s.socket, s.transport, s.client = nil, nil, nil
+		s.socket, s.transport, s.client, s.ordered = nil, nil, nil, nil
 	}
 	return nil
 }
@@ -93,11 +93,21 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			step.Path = "/healthz"
 		}
 	case "http.request":
+	case "http.sse_stream":
+		step.Method = http.MethodGet
+		if step.Path == "" {
+			step.Path = "/sse"
+		}
+	case "http.ws_exchange":
+		if step.Path == "" {
+			step.Path = "/ws"
+		}
+		return s.wsExchange(ctx, step)
 	default:
 		return nil, nil, contract.UnknownOperation(step.Op)
 	}
 
-	if !strings.HasPrefix(step.Path, "/") || strings.Contains(step.Path, "#") {
+	if !validPath(step.Path) {
 		return nil, nil, contract.Failure(contract.ProtocolViolation, "HTTP path must be an origin-form request target")
 	}
 	scheme := "http"
@@ -146,6 +156,13 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		req.Header.Del("Connection")
 	}
 
+	if step.Op == "http.sse_stream" {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	if step.HeadersWanted != nil {
+		s.ordered.start()
+		defer s.ordered.stop()
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		category, _ := s.Classify(err)
@@ -153,6 +170,10 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			s.socket.Close()
 		}
 		return nil, nil, err
+	}
+	if step.Op == "http.sse_stream" {
+		defer resp.Body.Close()
+		return readSSE(resp, step.MaxEvents)
 	}
 	data, err := io.ReadAll(resp.Body)
 	closeErr := resp.Body.Close()
@@ -167,18 +188,15 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	if req.Close || resp.Close {
 		s.socket.Close()
 	}
-	return responseValue(resp.StatusCode, resp.Header.Get("Content-Type"), data), nil, nil
+	var headers []contract.Header
+	if step.HeadersWanted != nil {
+		headers = s.ordered.headers(step.HeadersWanted)
+	}
+	return contract.HTTPResponse(resp.StatusCode, resp.Header.Get("Content-Type"), data, headers), nil, nil
 }
 
-func responseValue(status int, contentType string, body []byte) contract.Value {
-	text := ""
-	if utf8.Valid(body) && !bytes.ContainsRune(body, 0) {
-		text = string(body)
-	}
-	return contract.Value{
-		"kind": "http_response", "status": status, "content_type": contentType,
-		"body": text, "body_b64": base64.StdEncoding.EncodeToString(body),
-	}
+func validPath(path string) bool {
+	return strings.HasPrefix(path, "/") && !strings.Contains(path, "#")
 }
 
 func (s *Session) Classify(err error) (string, string) {

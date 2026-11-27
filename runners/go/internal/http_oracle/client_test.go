@@ -16,7 +16,7 @@ import (
 )
 
 func TestResponseEncoding(t *testing.T) {
-	got := responseValue(200, "application/octet-stream", []byte{0xff, 0})
+	got := contract.HTTPResponse(200, "application/octet-stream", []byte{0xff, 0}, nil)
 	want := contract.Value{"kind": "http_response", "status": 200, "content_type": "application/octet-stream", "body": "", "body_b64": "/wA="}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)

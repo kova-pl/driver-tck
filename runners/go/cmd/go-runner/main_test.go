@@ -229,3 +229,62 @@ func waitServer(t *testing.T, done <-chan error) {
 		t.Fatal("server did not exit gracefully")
 	}
 }
+
+func TestCrossTalkV2(t *testing.T) {
+	ready, done := startServer(t, "--timeout-ms", "5000")
+	req := contract.Request{
+		SchemaVersion: "1.0", ScenarioID: "http.crosstalk.v2", Protocol: "http",
+		Target: contract.Target{Host: ready.Host, Port: ready.Port, TimeoutMS: 1000},
+		Steps: []contract.Step{
+			{ID: "connect", Op: "connect"},
+			{ID: "continue", Op: "http.request", Method: "POST", Path: "/echo-body", Body: "hello",
+				Headers: []contract.Header{{Name: "Expect", Value: "100-continue"}}},
+			{ID: "cookies", Op: "http.request", Method: "GET", Path: "/multi-cookie", HeadersWanted: []string{"set-cookie"}},
+			{ID: "304", Op: "http.request", Method: "GET", Path: "/status/304"},
+			{ID: "sse", Op: "http.sse_stream", MaxEvents: 3},
+			{ID: "ws", Op: "http.ws_exchange", ExpectPing: true, CloseCode: 1000, Messages: []contract.WSMessage{
+				{Kind: "text", Fragments: []string{"你", "好"}},
+				{Kind: "binary", Val: "/wA="},
+			}},
+		},
+	}
+	result := executeRequest(t, req)
+	for _, step := range result.Steps {
+		if step.Outcome != "ok" {
+			t.Fatalf("unexpected v2 observation: %+v", step)
+		}
+	}
+	steps := result.Steps
+	if steps[1].Value["body"] != "hello" || steps[3].Value["status"] != float64(304) || steps[3].Value["body"] != "" {
+		t.Fatalf("HTTP responses: %v, %v", steps[1].Value, steps[3].Value)
+	}
+	cookies := []any{
+		map[string]any{"name": "set-cookie", "value": "a=1; Path=/"},
+		map[string]any{"name": "set-cookie", "value": "b=2; Path=/"},
+	}
+	if !reflect.DeepEqual(steps[2].Value["headers"], cookies) {
+		t.Fatalf("cookie headers: %v", steps[2].Value)
+	}
+	events := steps[4].Value["events"].([]any)
+	if len(events) != 3 || events[1].(map[string]any)["data"] != "première ligne\ndeuxième ligne" {
+		t.Fatalf("SSE events: %v", events)
+	}
+	ws := steps[5].Value
+	replies := []any{
+		map[string]any{"kind": "text", "val": "你好"},
+		map[string]any{"kind": "binary", "val": "/wA="},
+	}
+	if ws["pongs"] != float64(1) || ws["close_code"] != float64(1000) || !reflect.DeepEqual(ws["messages"], replies) {
+		t.Fatalf("WebSocket response: %v", ws)
+	}
+
+	req.Steps = []contract.Step{
+		{ID: "connect", Op: "connect"},
+		{ID: "cancel", Op: "http.request", Method: "GET", Path: "/slow-drain", CancelAfterMS: 25},
+	}
+	if step := executeRequest(t, req).Steps[1]; step.ErrorCategory != contract.Cancelled {
+		t.Fatalf("cancelled response: %+v", step)
+	}
+	exchange(t, &http.Client{Timeout: time.Second}, "POST", ready, "/shutdown")
+	waitServer(t, done)
+}
