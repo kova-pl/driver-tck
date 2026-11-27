@@ -3,6 +3,7 @@ package pg_oracle
 import (
 	"context"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -327,6 +328,9 @@ func (s *Session) Classify(err error) (string, string) {
 		return contract.Cancelled, ""
 	case pgconn.Timeout(err):
 		return contract.Timeout, ""
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		// pgx wraps a truncated authentication response as a SASL error.
+		return contract.TransportError, ""
 	case err != nil:
 		message := err.Error()
 		switch {

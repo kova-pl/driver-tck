@@ -2,6 +2,8 @@ package pg_oracle
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"reflect"
 	"testing"
 
@@ -42,6 +44,7 @@ func TestClassification(t *testing.T) {
 		{&pgconn.PgError{Code: "28P01"}, "auth_failed", "28P01"},
 		{&pgproto3.ExceededMaxBodyLenErr{}, "frame_too_large", ""},
 		{errors.New("failed SASL auth"), "auth_failed", ""},
+		{fmt.Errorf("failed SASL auth: %w", io.ErrUnexpectedEOF), "transport_error", ""},
 		{errors.New("server refused TLS connection"), "tls_error", ""},
 		{errors.New("unknown message type"), "protocol_violation", ""},
 	} {
