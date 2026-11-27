@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "default": "keel-stdlib-compat",
+  "default": "keel-x",
   "targets": {
     "keel-stdlib-compat": {
       "keel_root": "/Users/jihuayu/code/keel",

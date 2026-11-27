@@ -100,14 +100,18 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(compat.keel_runner, ROOT / "runners/keel/src/main.keel")
             self.assertEqual(compat.driver_packages, {"http": "std.http", "pg": "std.pg", "redis": "std.redis"})
 
-    def test_staged_x_binding_rewrites_imports_and_package_extensions(self):
-        with TemporaryDirectory() as directory:
-            staged = resolve_target("keel-x").stage_keel_runner(Path(directory))
-            self.assertIn("import x.pg.", (staged.parent / "pg_runner.keel").read_text())
-            self.assertIn("package x.pg", (staged.parent / "pg_state.keel").read_text())
-            self.assertIn("import x.redis.", (staged.parent / "redis_runner.keel").read_text())
-            self.assertIn("package x.redis", (staged.parent / "redis_state.keel").read_text())
-            self.assertIn("import std.http.", (staged.parent / "http_runner.keel").read_text())
+    def test_default_and_legacy_targets_stage_driver_bindings(self):
+        with patch.dict(os.environ, clear=True):
+            default = resolve_target()
+            legacy = resolve_target("keel-stdlib-compat")
+        self.assertEqual(default.name, "keel-x")
+        for target, namespace in ((default, "x"), (legacy, "std")):
+            with self.subTest(target=target.name), TemporaryDirectory() as directory:
+                sources = target.stage_keel_runner(Path(directory)).parent
+                for protocol in ("pg", "redis"):
+                    self.assertIn(f"import {namespace}.{protocol}.", (sources / f"{protocol}_runner.keel").read_text())
+                    self.assertIn(f"package {namespace}.{protocol}", (sources / f"{protocol}_state.keel").read_text())
+                self.assertIn("import std.http.", (sources / "http_runner.keel").read_text())
 
     def test_bad_scenario_is_schema_error(self):
         with TemporaryDirectory() as directory:
