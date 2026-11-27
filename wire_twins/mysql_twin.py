@@ -314,7 +314,8 @@ def prepared_null_binary_rotation(peer):
         column(b"first", 253, 64), column(b"second", 253, 64),
         column(b"payload", 252, 65535, charset=63), column(b"unsigned_value", 8, 20, flags=0x20),
     ]
-    prepare(peer, None, statement_id, columns, columns)
+    prepare(peer, b"SELECT ? AS first, ? AS second, ? AS payload, ? AS unsigned_value",
+            statement_id, columns, columns)
     types = b""
     for position in (0, 1):
         message, sequence = receive_message(peer, 0)

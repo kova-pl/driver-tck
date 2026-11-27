@@ -23,6 +23,8 @@ type Session struct {
 	socket          *contract.Socket
 	inTx            bool
 	multiStatements bool
+	statement       *sql.Stmt
+	statementSQL    string
 }
 
 var tlsConfigID atomic.Uint64
@@ -83,6 +85,7 @@ func (s *Session) Close(context.Context) error {
 	if s.conn == nil {
 		return nil
 	}
+	statementErr := s.closeStatement()
 	err := s.conn.Close()
 	if errors.Is(err, sql.ErrConnDone) {
 		err = nil
@@ -90,6 +93,15 @@ func (s *Session) Close(context.Context) error {
 	err = errors.Join(err, s.db.Close())
 	s.socket.Close()
 	s.db, s.conn, s.socket, s.inTx = nil, nil, nil, false
+	return errors.Join(statementErr, err)
+}
+
+func (s *Session) closeStatement() error {
+	if s.statement == nil {
+		return nil
+	}
+	err := s.statement.Close()
+	s.statement, s.statementSQL = nil, ""
 	return err
 }
 
@@ -109,6 +121,13 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	query := step.Op == "mysql.query" || step.Op == "mysql.prepare_query" || step.Op == "mysql.sentinel"
 	prepared := step.Op == "mysql.prepare_query" || step.Op == "mysql.prepare_exec"
 	statement := step.SQL
+	reuse := step.Op == "mysql.prepare_query" && step.ReuseStatement
+	if !reuse || s.statementSQL != statement {
+		if err := s.closeStatement(); err != nil {
+			s.trackFailure(err)
+			return nil, nil, err
+		}
+	}
 	switch step.Op {
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":
 	case "mysql.multi_query":
@@ -143,12 +162,19 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		if err != nil {
 			return nil, nil, err
 		}
-		stmt, err := s.conn.PrepareContext(ctx, statement)
-		if err != nil {
-			s.trackFailure(err)
-			return nil, nil, err
+		stmt := s.statement
+		if stmt == nil {
+			stmt, err = s.conn.PrepareContext(ctx, statement)
+			if err != nil {
+				s.trackFailure(err)
+				return nil, nil, err
+			}
+			if reuse {
+				s.statement, s.statementSQL = stmt, statement
+			} else {
+				defer stmt.Close()
+			}
 		}
-		defer stmt.Close()
 		runExec = func() (sql.Result, error) { return stmt.ExecContext(ctx, params...) }
 		runQuery = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, params...) }
 	} else {

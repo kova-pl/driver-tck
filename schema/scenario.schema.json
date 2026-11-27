@@ -962,6 +962,9 @@
             "op": {
               "const": "mysql.prepare_query"
             },
+            "reuse_statement": {
+              "type": "boolean"
+            },
             "sql": {
               "type": "string",
               "minLength": 1

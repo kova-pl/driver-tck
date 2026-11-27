@@ -99,6 +99,7 @@ type Step struct {
 	Script             string      `json:"script"`
 	TimeoutSec         int         `json:"timeout_sec"`
 	Iterations         int         `json:"iterations"`
+	ReuseStatement     bool        `json:"reuse_statement"`
 	Role               string      `json:"role"`
 	BarrierFile        string      `json:"barrier_file"`
 	ExpectedMinRecords int         `json:"expected_min_records"`
