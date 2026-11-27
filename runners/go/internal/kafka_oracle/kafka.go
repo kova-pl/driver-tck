@@ -21,13 +21,15 @@ import (
 
 type Session struct {
 	contract.NoTransaction
-	target       contract.Target
-	client       *kgo.Client
-	group        string
-	idempotent   bool
-	setupErr     error
-	compressions map[string]bool
-	compressor   *batchCompressor
+	target           contract.Target
+	client           *kgo.Client
+	group            string
+	idempotent       bool
+	setupErr         error
+	compressions     map[string]bool
+	compressor       *batchCompressor
+	rebalanceEnabled bool
+	assignments      *assignmentTracker
 
 	sockets     *socketHooks
 	buffered    map[string][]*kgo.Record
@@ -45,7 +47,8 @@ func New(req contract.Request) *Session {
 				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different idempotence settings")
 			}
 			s.idempotent, idempotenceSet = step.Idempotent, true
-		case "kafka.consume", "kafka.commit":
+		case "kafka.consume", "kafka.commit", "kafka.rebalance_sync":
+			s.rebalanceEnabled = s.rebalanceEnabled || step.Op == "kafka.rebalance_sync"
 			group := s.groupFor(step)
 			if groupSet && s.group != group {
 				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different consumer groups")
@@ -122,6 +125,13 @@ func (s *Session) Connect(ctx context.Context) error {
 	if s.group != "" {
 		opts = append(opts, kgo.ConsumerGroup(s.group), kgo.DisableAutoCommit())
 	}
+	if s.rebalanceEnabled && s.group != "" {
+		s.assignments = new(assignmentTracker)
+		opts = append(opts, kgo.Balancers(kgo.CooperativeStickyBalancer()),
+			kgo.OnPartitionsAssigned(s.assignments.assigned),
+			kgo.OnPartitionsRevoked(s.assignments.revoked),
+			kgo.OnPartitionsLost(s.assignments.revoked))
+	}
 	if tlsConfig != nil {
 		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
 	}
@@ -152,7 +162,7 @@ func (s *Session) Close(ctx context.Context) error {
 	}
 	s.client.Close()
 	s.client, s.sockets, s.buffered, s.uncommitted = nil, nil, nil, nil
-	s.compressor = nil
+	s.compressor, s.assignments = nil, nil
 	return err
 }
 
@@ -177,7 +187,7 @@ func (s *Session) groupFor(step contract.Step) string {
 func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Value, []contract.Value, error) {
 	topic := s.topicFor(step)
 	switch step.Op {
-	case "kafka.produce", "kafka.consume", "kafka.commit", "kafka.sentinel":
+	case "kafka.produce", "kafka.consume", "kafka.commit", "kafka.sentinel", "kafka.rebalance_sync":
 	default:
 		return nil, nil, contract.UnknownOperation(step.Op)
 	}
@@ -198,6 +208,9 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		return s.dataResult(value, err)
 	case "kafka.commit":
 		return nil, nil, s.commit(ctx, topic)
+	case "kafka.rebalance_sync":
+		value, err := s.rebalance(ctx, topic, step)
+		return value, nil, err
 	default:
 		return nil, nil, s.probe(ctx, topic)
 	}
@@ -216,6 +229,11 @@ func (s *Session) dataResult(value contract.Value, err error) (contract.Value, [
 }
 
 func (s *Session) probe(ctx context.Context, topic string) error {
+	_, err := s.topicPartitions(ctx, topic)
+	return err
+}
+
+func (s *Session) topicPartitions(ctx context.Context, topic string) ([]int32, error) {
 	req := kmsg.NewPtrMetadataRequest()
 	req.Topics = []kmsg.MetadataRequestTopic{}
 	if topic != "" {
@@ -223,27 +241,30 @@ func (s *Session) probe(ctx context.Context, topic string) error {
 	}
 	response, err := s.client.SeedBrokers()[0].Request(ctx, req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	metadata := response.(*kmsg.MetadataResponse)
 	if topic == "" {
-		return nil
+		return nil, nil
 	}
 	for _, t := range metadata.Topics {
 		if t.Topic == nil || *t.Topic != topic {
 			continue
 		}
 		if err := kerr.ErrorForCode(t.ErrorCode); err != nil {
-			return err
+			return nil, err
 		}
+		partitions := make([]int32, 0, len(t.Partitions))
 		for _, partition := range t.Partitions {
 			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
-				return err
+				return nil, err
 			}
+			partitions = append(partitions, partition.Partition)
 		}
-		return nil
+		slices.Sort(partitions)
+		return partitions, nil
 	}
-	return contract.Failure(contract.ProtocolViolation, "Kafka metadata omitted the requested topic")
+	return nil, contract.Failure(contract.ProtocolViolation, "Kafka metadata omitted the requested topic")
 }
 
 func (s *Session) produce(ctx context.Context, topic string, input []contract.Record, compression string) (contract.Value, error) {
@@ -284,7 +305,7 @@ func (s *Session) consume(ctx context.Context, topic string, limit int) (contrac
 			s.buffered[record.Topic] = append(s.buffered[record.Topic], record)
 		})
 		if fetchErr != nil {
-			if errors.Is(fetchErr, context.DeadlineExceeded) && len(s.buffered[topic]) > 0 {
+			if errors.Is(fetchErr, context.DeadlineExceeded) && !errors.Is(context.Cause(ctx), context.Canceled) && len(s.buffered[topic]) > 0 {
 				break
 			}
 			return nil, fetchErr

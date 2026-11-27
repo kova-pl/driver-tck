@@ -101,3 +101,25 @@ func TestTombstoneIsDistinctFromEmptyValue(t *testing.T) {
 		}
 	}
 }
+
+func TestExclusiveAssignment(t *testing.T) {
+	all := []int32{0, 1}
+	first := groupAssignment{Member: "member-a", Generation: 3, Partitions: []int32{0}}
+	for _, tc := range []struct {
+		name   string
+		second groupAssignment
+		want   bool
+	}{
+		{"complete", groupAssignment{"member-b", 3, []int32{1}}, true},
+		{"overlap", groupAssignment{"member-b", 3, []int32{0, 1}}, false},
+		{"omitted", groupAssignment{"member-b", 3, nil}, false},
+		{"different generation", groupAssignment{"member-b", 4, []int32{1}}, false},
+		{"same member", groupAssignment{"member-a", 3, []int32{1}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := exclusiveAssignment(all, first, tc.second); got != tc.want {
+				t.Fatalf("exclusive assignment = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
