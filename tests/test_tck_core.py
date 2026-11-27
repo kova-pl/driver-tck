@@ -16,7 +16,7 @@ from xml.etree import ElementTree as ET
 
 from tck.cli import main
 from tck.diff import Failure, PACKET_LIMIT, compact_json, compare, failure_packet
-from tck.models import ROOT, load_scenarios
+from tck.models import ROOT, Scenario, load_scenarios
 from tck.runner_bridge import InfraError, Suite, _fault, _trace, write_json
 from tck.targets import resolve_target
 from tck.validator import SchemaError, validate
@@ -343,6 +343,25 @@ class ExitCodeTests(unittest.TestCase):
                 result = cli(*arguments, "--format", "json")
                 self.assertEqual(result.returncode, 3)
                 self.assertEqual(json.loads(result.stdout)["error_kind"], "schema_or_cli")
+
+    def test_single_runner_requires_assertions_or_a_sentinel_only_session(self):
+        sample = next(item for item in load_scenarios() if item.id == "pg.real_simple_extended.01")
+        data = deepcopy(sample.data)
+        del data["expected"]
+        scenario = Scenario(sample.path, data)
+        with patch("tck.cli.load_scenarios", return_value=[scenario]), patch("tck.cli.Suite") as suite:
+            code, report = invoke("run", "--scenario", scenario.id, "--runner", "go")
+            self.assertEqual(code, 3)
+            self.assertEqual(report["error_kind"], "schema_or_cli")
+            self.assertIn(f"{scenario.id}: single-runner mode has no oracle", report["error"])
+            suite.assert_not_called()
+
+            data["steps"] = [data["steps"][0], {"id": "probe", "op": "pg.sentinel"}, data["steps"][-1]]
+            suite.return_value.run.return_value = {"exit_code": 0, "summary": {}, "scenarios": [],
+                                                   "artifacts_dir": "unused"}
+            code, _ = invoke("run", "--scenario", scenario.id, "--runner", "go")
+            self.assertEqual(code, 0)
+            suite.return_value.run.assert_called_once_with([(scenario, ["go"])])
 
     def test_missing_compiler_is_infrastructure(self):
         with TemporaryDirectory() as directory:

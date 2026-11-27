@@ -121,6 +121,13 @@ def _dispatch(args):
     for scenario in _selected(scenarios, args, args.tier):
         runners = [runner for runner in scenario.runners if args.runner in ("both", runner)]
         if runners:
+            if len(runners) == 1 and not scenario.data.get("expected"):
+                probes = scenario.steps[1:-1]
+                if not probes or not all(step["op"] == f"{scenario.protocol}.sentinel" for step in probes):
+                    raise SchemaError(
+                        f"{scenario.id}: single-runner mode has no oracle. "
+                        "Use --runner both or add expected step assertions."
+                    )
             selections.append((scenario, runners))
     if not selections:
         raise SchemaError("no scenarios match the requested filters and runner")
