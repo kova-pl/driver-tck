@@ -19,12 +19,16 @@ struct ExecuteOptions {
     input: String,
     output: String,
     oom: i64,
+    rounds: i64,
+    controlled: bool,
 }
 
 fn execute_options(argv: Vec[String]) -> Option[ExecuteOptions] {
     let input = argv.get(2) orelse ""
     let mut output = ""
     let mut oom = -2
+    let mut rounds = 0
+    let mut controlled = false
     let mut i = 3
     while i < argv.len() {
         let flag = argv.get(i) orelse { return None }
@@ -34,13 +38,19 @@ fn execute_options(argv: Vec[String]) -> Option[ExecuteOptions] {
         } else if flag == "--oom-fail-after" && oom == -2 {
             oom = parse_i64(value) orelse { return None }
             if oom < -1 { return None }
+        } else if flag == "--soak-rounds" && rounds == 0 {
+            rounds = parse_i64(value) orelse { return None }
+            if rounds < 1 { return None }
+        } else if flag == "--soak-control" && value == "stdin" && !controlled {
+            controlled = true
         } else {
             return None
         }
         i += 2
     }
-    if input == "" || output == "" { return None }
-    return Some(ExecuteOptions { input: input, output: output, oom: if oom == -2 { -1 } else { oom } })
+    if input == "" || output == "" || (controlled && rounds == 0) { return None }
+    return Some(ExecuteOptions { input: input, output: output, oom: if oom == -2 { -1 } else { oom },
+        rounds: if rounds == 0 { 1 } else { rounds }, controlled: controlled })
 }
 
 fn main() -> i64 {
@@ -53,11 +63,11 @@ fn main() -> i64 {
     }
     if mode == "--execute" {
         if let Some(options) = execute_options(argv) {
-            return execute_cli(options.input, options.output, options.oom)
+            return execute_rounds(options.input, options.output, options.oom, options.rounds, options.controlled)
         }
     }
     if mode == "--http-server" { return http_server_cli(argv) }
-    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] | " ++
+    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] [--soak-rounds N] | " ++
         "--http-server --port PORT --ready-file FILE [--max-requests N] [--timeout-ms MS] [--tls-cert PATH --tls-key PATH]")
     return 2
 }

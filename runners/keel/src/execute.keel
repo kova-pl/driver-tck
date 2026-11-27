@@ -9,6 +9,7 @@ import redis_runner
 import request
 import session_storage
 import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_bytes_data}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
@@ -22,6 +23,7 @@ extern "c" fn keel_cancel_init(token: *mut u8, parent: i64, deadline_ns: i64) ->
 // the 64-bit targets, its deadline_ns is the second aligned word. Access
 // only that field so cancellation flags and subscriptions are preserved.
 extern "c" fn keel_cancel_current() -> i64
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
 
 fn set_deadline(deadline: i64) -> i64 {
     let token = unsafe { keel_cancel_current() }
@@ -241,4 +243,25 @@ pub fn execute_cli(request_path: String, output_path: String, oom: i64) -> i64 {
     let memory = ArenaMgr.create(268435456)
     defer memory.destroy()
     return with (mem: memory) { execute_request(request_path, output_path, oom) }
+}
+
+fn wait_for_round() -> i64 {
+    let buffer = Bytes.with_capacity(1) catch |_| { return -1 }
+    defer buffer.destroy()
+    return unsafe { read(0, keel_bytes_data(buffer.runtime_handle()), 1) }
+}
+
+pub fn execute_rounds(request_path: String, output_path: String, oom: i64, rounds: i64, controlled: bool) -> i64 {
+    let mut index = 0
+    while index < rounds {
+        if controlled {
+            let signal = wait_for_round()
+            if signal <= 0 { return if signal == 0 { 0 } else { 1 } }
+        }
+        index += 1
+        let path = if !controlled && index < rounds { output_path ++ ".round-" ++ fmt_i64(index) ++ ".json" } else { output_path }
+        let status = execute_cli(request_path, path, oom)
+        if status != 0 { return status }
+    }
+    return 0
 }

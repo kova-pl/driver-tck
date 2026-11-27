@@ -59,6 +59,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	flags.SetOutput(io.Discard)
 	executeFile := flags.String("execute", "", "path to the request JSON")
 	outputFile := flags.String("output", "", "path to write the observation JSON")
+	soakRounds := flags.Int("soak-rounds", 1, "sessions to execute in this process")
+	soakControl := flags.String("soak-control", "", "wait for one stdin byte before each harness-controlled round")
 	caps := flags.Bool("capabilities", false, "write runner capabilities")
 	server := flags.Bool("http-server", false, "serve the HTTP Cross-Talk routes")
 	port := flags.Int("port", 0, "listen port")
@@ -75,31 +77,23 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	set := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	executeFlags := 2
+	if set["soak-rounds"] {
+		executeFlags++
+	}
+	if set["soak-control"] {
+		executeFlags++
+	}
 	switch {
 	case *caps && len(set) == 1:
 		return json.NewEncoder(stdout).Encode(describe())
-	case *executeFile != "" && *outputFile != "" && len(set) == 2:
-		req, err := contract.ReadRequest(*executeFile)
-		if err != nil {
-			return fmt.Errorf("read request: %w", err)
+	case *executeFile != "" && *outputFile != "" && len(set) == executeFlags:
+		if *soakRounds < 1 || set["soak-control"] && (*soakControl != "stdin" || !set["soak-rounds"]) {
+			return errors.New("invalid soak options")
 		}
-		var session contract.Session
-		switch req.Protocol {
-		case "http":
-			session = http_oracle.New(req.Target)
-		case "pg":
-			session = pg_oracle.New(req.Target)
-		case "redis":
-			session = redis_oracle.New(req.Target)
-		case "mysql":
-			session = mysql_oracle.New(req.Target, req.Steps...)
-		case "kafka":
-			session = kafka_oracle.New(req)
-		default:
-			return fmt.Errorf("invalid request protocol %q", req.Protocol)
-		}
-		return contract.WriteJSON(*outputFile, contract.Execute(ctx, req, session))
-	case *server && !set["execute"] && !set["output"] && !set["capabilities"] && *readyFile != "" && set["port"]:
+		return executeRounds(ctx, *executeFile, *outputFile, *soakRounds, *soakControl == "stdin")
+	case *server && !set["execute"] && !set["output"] && !set["capabilities"] &&
+		!set["soak-rounds"] && !set["soak-control"] && *readyFile != "" && set["port"]:
 		const maxTimeoutMS = int64((1<<63 - 1) / time.Millisecond)
 		if *port < 0 || *port > 65535 || *maxRequests < 0 || *timeoutMS < 0 || *timeoutMS > maxTimeoutMS {
 			return errors.New("invalid HTTP server port, request limit, or timeout")
@@ -109,6 +103,51 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		return http_oracle.Serve(ctx, *port, *readyFile, *maxRequests, time.Duration(*timeoutMS)*time.Millisecond, *tlsCert, *tlsKey)
 	default:
-		return errors.New("use --capabilities, --execute <request.json> --output <result.json>, or --http-server --port <port> --ready-file <ready.json>")
+		return errors.New("use --capabilities, --execute <request.json> --output <result.json> [--soak-rounds N], or --http-server --port <port> --ready-file <ready.json>")
 	}
+}
+
+func executeRounds(ctx context.Context, requestPath, outputPath string, rounds int, controlled bool) error {
+	for index := range rounds {
+		if controlled {
+			var signal [1]byte
+			if _, err := io.ReadFull(os.Stdin, signal[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+		}
+		path := outputPath
+		if !controlled && index+1 < rounds {
+			path = fmt.Sprintf("%s.round-%d.json", outputPath, index+1)
+		}
+		if err := executeSession(ctx, requestPath, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func executeSession(ctx context.Context, requestPath, outputPath string) error {
+	req, err := contract.ReadRequest(requestPath)
+	if err != nil {
+		return fmt.Errorf("read request: %w", err)
+	}
+	var session contract.Session
+	switch req.Protocol {
+	case "http":
+		session = http_oracle.New(req.Target)
+	case "pg":
+		session = pg_oracle.New(req.Target)
+	case "redis":
+		session = redis_oracle.New(req.Target)
+	case "mysql":
+		session = mysql_oracle.New(req.Target, req.Steps...)
+	case "kafka":
+		session = kafka_oracle.New(req)
+	default:
+		return fmt.Errorf("invalid request protocol %q", req.Protocol)
+	}
+	return contract.WriteJSON(outputPath, contract.Execute(ctx, req, session))
 }
