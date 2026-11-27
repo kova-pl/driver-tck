@@ -1,12 +1,12 @@
 schema_version: '1.0'
 id: kafka.ordered_headers.01
-description: Verify partition order, relative offsets, and header bytes at the wire boundary.
+description: Verify partition order, duplicate headers, binary header values, and a tombstone at the wire boundary.
 protocol: kafka
 tier: l1
 driver_maturity: spec_ready
 fixture:
   kind: twin
-  twin_id: kafka.ordered_headers
+  twin_id: kafka.ordered_headers_wire
 runners:
 - keel
 - go
@@ -16,6 +16,7 @@ steps:
 - id: produce
   op: kafka.produce
   idempotent: true
+  compression: none
   records:
   - key_b64: a2V5
     val_b64: Zmlyc3Q=
@@ -30,11 +31,18 @@ steps:
   - key_b64: a2V5
     val_b64: dGhpcmQ=
     headers: &id003
-    - k: source
-      v_b64: dGNr
+    - k: duplicate
+      v_b64: Zmlyc3Q=
+    - k: binary
+      v_b64: AP8=
+    - k: duplicate
+      v_b64: bGFzdA==
+  - key_b64: a2V5
+    val_b64: null
+    headers: *id003
 - id: consume
   op: kafka.consume
-  max_records: 3
+  max_records: 4
   timeout_ms: 3500
 - id: sentinel
   op: kafka.sentinel
@@ -65,6 +73,11 @@ expected:
       headers: *id003
       partition: 0
       offset_rel: 2
+    - key_b64: a2V5
+      val_b64: null
+      headers: *id003
+      partition: 0
+      offset_rel: 3
 - id: sentinel
   outcome: ok
   conn_alive_after: true
