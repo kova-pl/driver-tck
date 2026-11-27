@@ -1,0 +1,498 @@
+package keel_tck_runner
+
+import audit
+import driver_ffi
+import observation
+import request
+import sqlite_state
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.internal.rt.{keel_bytes_data, string_base}
+import std.json.{JsonBuilder}
+import std.mem.{UnsafeCell}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, repeat, replace_all, starts_with, to_lower}
+import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteRows, SqliteStmt, SqliteValue,
+    tck_sqlite_changes, tck_sqlite_run_stmt, tck_sqlite_stmt_has_columns, tck_sqlite_total_changes}
+
+extern "c" fn strtod(text: String, end: *mut *mut u8) -> f64
+extern "c" fn fopen(path: String, mode: String) -> i64
+extern "c" fn fclose(file: i64) -> i32
+
+struct SqlitePrepared {
+    sql: String,
+    stmt: SqliteStmt,
+}
+
+pub struct SqliteSession {
+    db: SqliteDb,
+    cached: UnsafeCell[Option[SqlitePrepared]],
+    explicit_stmt: UnsafeCell[Option[SqlitePrepared]],
+    sync_dir: String,
+    timeout_ns: i64,
+}
+
+fn sqlite_failure(error: SqliteError) -> Observation {
+    if error.kind == SqliteErrorKind.Closed {
+        return failed("closed", "connection is closed")
+    }
+    // Match sqlite_oracle.Classify. The category uses the primary code, while
+    // the observation retains the extended code (e.g. SQLITE_CONSTRAINT_UNIQUE).
+    let category = match error.code {
+        -1 => "not_implemented",
+        0 => "transport_error",
+        5 => "timeout",
+        6 => "timeout",
+        7 => "oom",
+        10 => "transport_error",
+        14 => "transport_error",
+        18 => "frame_too_large",
+        20 => "protocol_violation",
+        21 => "protocol_violation",
+        25 => "protocol_violation",
+        _ => "server_rejected",
+    }
+    let mut obs = failed(category, error.message)
+    if error.extended_code > 0 { obs.code = fmt_i64(error.extended_code as i64) }
+    return obs
+}
+
+fn sqlite_oom() -> Observation {
+    let mut obs = failed("oom", "SQLite buffer allocation failed")
+    obs.code = "7"
+    return obs
+}
+
+fn sqlite_configure(db: SqliteDb, target_doc: String, read_only: bool, memory: bool) -> Result[void, Observation] {
+    if read_only && memory {
+        let _result = db.exec("PRAGMA query_only = ON") catch |error| { return Err(sqlite_failure(error)) }
+    }
+    if get_bool(target_doc, "wal") orelse false {
+        let rows = db.pragma("PRAGMA journal_mode") catch |error| { return Err(sqlite_failure(error)) }
+        defer rows.destroy()
+        if rows.get_str(0, 0) != Some("wal") {
+            if !read_only {
+                let changed = db.pragma("PRAGMA journal_mode = WAL") catch |error| { return Err(sqlite_failure(error)) }
+                defer changed.destroy()
+                if changed.get_str(0, 0) == Some("wal") { return Ok(void) }
+            }
+            return Err(failed("server_rejected", "SQLite fixture did not enter WAL mode"))
+        }
+    }
+    return Ok(void)
+}
+
+pub fn sqlite_features() -> Option[String] {
+    return Some("[\"memory\",\"file\",\"wal\",\"prepared\",\"tx\",\"savepoint\",\"sentinel\"]")
+}
+
+pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, Observation] {
+    let memory = target.database == ":memory:"
+    let read_only = get_bool(target_doc, "read_only") orelse false
+    let timeout = get_int(target_doc, "busy_timeout_ms") orelse 0
+    if target.database == "" || timeout < 0 || timeout > 2147483647 {
+        return Err(failed("protocol_violation", "SQLite requires a database and a valid busy_timeout_ms"))
+    }
+    // The request identifies a filesystem path. Prevent a relative path
+    // beginning with file: from becoming a SQLite URI.
+    let path = if starts_with(target.database, "file:") { "./" ++ target.database } else { target.database }
+    let db = SqliteDb.open_with_config(SqliteConfig {
+        path: path, read_only: read_only && !memory, create: true, wal: false,
+        busy_timeout_ms: timeout, foreign_keys: get_bool(target_doc, "foreign_keys") orelse false,
+    }) catch |error| { return Err(sqlite_failure(error)) }
+    sqlite_configure(db, target_doc, read_only, memory) catch |error| {
+        db.close() catch |_| {}
+        return Err(error)
+    }
+    return Ok(SqliteSession {
+        db: db,
+        cached: UnsafeCell[Option[SqlitePrepared]].create(None),
+        explicit_stmt: UnsafeCell[Option[SqlitePrepared]].create(None),
+        sync_dir: get_text(target_doc, "sqlite_sync_dir") orelse "",
+        timeout_ns: target.timeout_ns,
+    })
+}
+
+fn sqlite_close_stmt(slot: UnsafeCell[Option[SqlitePrepared]], resources: ResourceAudit) -> Result[void, SqliteError] {
+    let prepared = slot.get() orelse { return Ok(void) }
+    slot.set(None)
+    defer resources.release()
+    return prepared.stmt.close()
+}
+
+pub fn sqlite_close(session: SqliteSession, resources: ResourceAudit) -> Observation {
+    let mut obs = observed(void_value())
+    sqlite_close_stmt(session.cached, resources) catch |error| { obs = sqlite_failure(error) }
+    sqlite_close_stmt(session.explicit_stmt, resources) catch |error| {
+        if obs.category == "none" { obs = sqlite_failure(error) }
+    }
+    session.db.close() catch |error| {
+        if obs.category == "none" { obs = sqlite_failure(error) }
+    }
+    return obs
+}
+
+fn sqlite_exec_value(affected: i64) -> String {
+    return "{\"kind\":\"rows\",\"command_tag\":\"\",\"affected_rows\":" ++ fmt_i64(affected) ++
+        ",\"columns\":[],\"rows\":[]}"
+}
+
+fn sqlite_parse_float(text: String, invalid: Observation) -> Result[f64, Observation] {
+    // Go accepts the non-finite spellings by name, but range overflow in an
+    // otherwise numeric input is an error.
+    let lower = to_lower(text)
+    let special = lower == "nan" || lower == "inf" || lower == "+inf" || lower == "-inf" ||
+        lower == "infinity" || lower == "+infinity" || lower == "-infinity"
+    let first = ByteString.from_str(text).at(0) orelse { return Err(invalid) }
+    if !special && !(first >= 48 && first <= 57) && first != 43 && first != 45 && first != 46 { return Err(invalid) }
+    let end = Bytes.with_capacity(sizeof[i64]()) catch |_| { return Err(sqlite_oom()) }
+    defer end.destroy()
+    let slot = unsafe { keel_bytes_data(end.runtime_handle()) }
+    let value = unsafe { strtod(text, slot as *mut *mut u8) }
+    let address = unsafe { *(slot as *mut i64) }
+    if address == string_base(text) { return Err(invalid) }
+    let remaining = unsafe { ptr_load[u8](address, 0) }
+    if remaining != 0 || (!special && (value - value) != 0.0) { return Err(invalid) }
+    return Ok(value)
+}
+
+// Go uses shortest round-trip digits and switches to scientific notation
+// below 1e-4 and at 1e6. gcvt supplies the digits at a given precision.
+fn sqlite_float_text(value: f64) -> Result[String, Observation] {
+    if (value - value) != 0.0 { return Ok(if value < 0.0 { "-Inf" } else { "+Inf" }) }
+    let buffer = Bytes.owned_with_capacity(64) catch |_| { return Err(sqlite_oom()) }
+    defer buffer.destroy()
+    let data = unsafe { keel_bytes_data(buffer.runtime_handle()) }
+    let mut digits: i32 = 1
+    let mut text = unsafe { gcvt(value, digits, data) }
+    while digits < 17 && unsafe { keel_json_parse_f64(text) } != value {
+        digits += 1
+        text = unsafe { gcvt(value, digits, data) }
+    }
+    let sign = if starts_with(text, "-") { "-" } else { "" }
+    let start = byte_len(sign)
+    let length = byte_len(text)
+    let e = find_byte_offset(text, "e", start) orelse length
+    let point = find_byte_offset(text, ".", start) orelse e
+    let exponent = if e < length { parse_i64(byte_slice(text, e + 1, length)) orelse 0 } else { 0 }
+    let mut significant = replace_all(byte_slice(text, start, e), ".", "")
+    let mut decimal = point - start + exponent
+    while starts_with(significant, "0") {
+        significant = byte_slice(significant, 1, byte_len(significant))
+        decimal -= 1
+    }
+    if significant == "" { return Ok(sign ++ "0") }
+    let mut end = byte_len(significant)
+    let bytes = ByteString.from_str(significant)
+    while end > 1 && bytes.at(end - 1) == Some(48 as u8) { end -= 1 }
+    significant = byte_slice(significant, 0, end)
+    if decimal <= -4 || decimal > 6 {
+        let mantissa = byte_slice(significant, 0, 1) ++
+            (if end > 1 { "." ++ byte_slice(significant, 1, end) } else { "" })
+        let power = decimal - 1
+        let magnitude = fmt_i64(if power < 0 { -power } else { power })
+        return Ok(sign ++ mantissa ++ "e" ++ (if power < 0 { "-" } else { "+" }) ++
+            (if byte_len(magnitude) < 2 { "0" } else { "" }) ++ magnitude)
+    }
+    if decimal <= 0 { return Ok(sign ++ "0." ++ repeat("0", -decimal) ++ significant) }
+    if decimal >= end { return Ok(sign ++ significant ++ repeat("0", decimal - end)) }
+    return Ok(sign ++ byte_slice(significant, 0, decimal) ++ "." ++ byte_slice(significant, decimal, end))
+}
+
+fn sqlite_cell(value: SqliteValue) -> Result[String, Observation] {
+    return match value {
+        SqliteValue.Null => Ok("{\"kind\":\"null\"}"),
+        SqliteValue.Int(value) => Ok(int_value(value)),
+        SqliteValue.Float(value) => Ok(scalar("double", try sqlite_float_text(value))),
+        SqliteValue.Text(value) => Ok(scalar("text", value)),
+        SqliteValue.Blob(value) => Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(value)))),
+    }
+}
+
+fn sqlite_rows_value(rows: SqliteRows) -> Result[String, Observation] {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "rows")
+    json.field_str("command_tag", "")
+    json.field_i64("affected_rows", 0)
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    let mut col = 0
+    while col < rows.col_count() {
+        columns.elem_str(rows.col_name(col) orelse "")
+        col += 1
+    }
+    columns.end_array()
+    json.field_raw("columns", columns.finish())
+    let mut values = JsonBuilder.create()
+    defer values.close()
+    values.begin_array()
+    let mut row = 0
+    while row < rows.row_count() {
+        values.begin_array()
+        col = 0
+        while col < rows.col_count() {
+            values.elem_raw(try sqlite_cell(rows.get(row, col) orelse SqliteValue.Null))
+            col += 1
+        }
+        values.end_array()
+        row += 1
+    }
+    values.end_array()
+    json.field_raw("rows", values.finish())
+    json.end_object()
+    return Ok(json.finish())
+}
+
+fn sqlite_drop_params(params: Vec[SqliteValue]) -> void {
+    while true {
+        let param = params.pop() orelse { break }
+        if let SqliteValue.Blob(blob) = param { blob.destroy() }
+    }
+    params.destroy()
+}
+
+fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Observation] {
+    let raw = get_raw(step, "params") orelse "[]"
+    if raw == "null" { return Ok(void) }
+    let invalid = failed("protocol_violation", "invalid SQLite parameter")
+    let cursor = open_json_array(raw) catch |_| { return Err(invalid) }
+    while true {
+        let param = (next_json_array_elem(cursor, raw) catch |_| { return Err(invalid) }) orelse { break }
+        let kind = get_text(param, "kind") orelse ""
+        let text = get_text(param, "val") orelse ""
+        if !params.try_reserve(params.len() + 1) { return Err(sqlite_oom()) }
+        let value = if kind == "null" { SqliteValue.Null }
+        else if kind == "int" { SqliteValue.Int(parse_i64(text) orelse { return Err(invalid) }) }
+        else if kind == "float" { SqliteValue.Float(try sqlite_parse_float(text, invalid)) }
+        else if kind == "text" { SqliteValue.Text(text) }
+        else if kind == "bytes_b64" {
+            let encoded = replace_all(replace_all(text, "\r", ""), "\n", "")
+            let bytes = base64_decode(encoded) catch |_| { return Err(invalid) }
+            let blob = Bytes.owned_with_capacity(bytes.len()) catch |_| { return Err(sqlite_oom()) }
+            let mut index = 0
+            while index < bytes.len() {
+                blob.push_byte(bytes.at(index) orelse 0) catch |_| {
+                    blob.destroy()
+                    return Err(sqlite_oom())
+                }
+                index += 1
+            }
+            SqliteValue.Blob(blob)
+        } else {
+            return Err(invalid)
+        }
+        params.push(value)
+    }
+    return Ok(void)
+}
+
+fn sqlite_prepared_value(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) -> Result[String, Observation] {
+    let rows = tck_sqlite_run_stmt(stmt, params, query) catch |error| { return Err(sqlite_failure(error)) }
+    defer rows.destroy()
+    if query { return sqlite_rows_value(rows) }
+    return Ok(sqlite_exec_value(rows.affected_rows()))
+}
+
+fn sqlite_prepare_loop(db: SqliteDb, sql: String, params: Vec[SqliteValue],
+    iterations: i64, resources: ResourceAudit) -> Result[String, Observation] {
+    if iterations < 1 { return Err(failed("protocol_violation", "SQLite prepare_loop requires positive iterations")) }
+    let mut value = void_value()
+    let mut query = false
+    let mut i = 0
+    while i < iterations {
+        let stmt = db.prepare(sql) catch |error| { return Err(sqlite_failure(error)) }
+        resources.acquire()
+        defer {
+            stmt.close() catch |_| {}
+            resources.release()
+        }
+        if i == 0 {
+            query = tck_sqlite_stmt_has_columns(stmt) catch |error| { return Err(sqlite_failure(error)) }
+        }
+        value = try sqlite_prepared_value(stmt, params, query)
+        i += 1
+    }
+    return Ok(value)
+}
+
+fn sqlite_parameterized(session: SqliteSession, op: String, sql: String,
+    step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    let params = Vec[SqliteValue].try_owned_with_capacity(0) orelse { return Err(sqlite_oom()) }
+    defer sqlite_drop_params(params)
+    if op == "sqlite.sentinel" {
+        if !params.try_reserve(1) { return Err(sqlite_oom()) }
+        params.push(SqliteValue.Text(get_text(step, "token") orelse "keel_sync_ok"))
+        let rows = session.db.query_params("SELECT ? AS sentinel", params) catch |error| { return Err(sqlite_failure(error)) }
+        defer rows.destroy()
+        return sqlite_rows_value(rows)
+    }
+    try sqlite_read_params(step, params)
+    if op == "sqlite.prepare_loop" {
+        return sqlite_prepare_loop(session.db, sql, params, get_int(step, "iterations") orelse 0, resources)
+    }
+    if op == "sqlite.stmt_exec" || op == "sqlite.stmt_query" {
+        let prepared = session.explicit_stmt.get() orelse {
+            return Err(failed("protocol_violation", "SQLite statement is not prepared"))
+        }
+        return sqlite_prepared_value(prepared.stmt, params, op == "sqlite.stmt_query")
+    }
+    let prepared = session.cached.get() orelse {
+        let stmt = session.db.prepare(sql) catch |error| { return Err(sqlite_failure(error)) }
+        let entry = SqlitePrepared { sql: sql, stmt: stmt }
+        resources.acquire()
+        session.cached.set(Some(entry))
+        entry
+    }
+    return sqlite_prepared_value(prepared.stmt, params, op == "sqlite.query_params")
+}
+
+fn sqlite_command(db: SqliteDb, op: String, step: String) -> Result[void, Observation] {
+    let sql = if op == "sqlite.begin" { "BEGIN" }
+    else if op == "sqlite.begin_immediate" { "BEGIN IMMEDIATE" }
+    else if op == "sqlite.commit" { "COMMIT" }
+    else if op == "sqlite.rollback" { "ROLLBACK" }
+    else { try sqlite_savepoint_sql(op, step) }
+    let _result = db.exec(sql) catch |error| { return Err(sqlite_failure(error)) }
+    return Ok(void)
+}
+
+fn sqlite_savepoint_sql(op: String, step: String) -> Result[String, Observation] {
+    let prefix = if op == "sqlite.savepoint" { "SAVEPOINT " }
+    else if op == "sqlite.rollback_to" { "ROLLBACK TO " }
+    else if op == "sqlite.release_savepoint" { "RELEASE " }
+    else { return Err(failed("not_implemented", "unsupported operation \"" ++ op ++ "\"")) }
+    let name = get_text(step, "name") orelse ""
+    if name == "" {
+        return Err(failed("protocol_violation", "invalid SQLite savepoint name"))
+    }
+    return Ok(prefix ++ "\"" ++ replace_all(name, "\"", "\"\"") ++ "\"")
+}
+
+fn sqlite_value(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    let sql = get_text(step, "sql") orelse ""
+    let use_cache = op == "sqlite.exec_params" || op == "sqlite.query_params"
+    if let Some(prepared) = session.cached.get() {
+        if !use_cache || prepared.sql != sql {
+            sqlite_close_stmt(session.cached, resources) catch |error| { return Err(sqlite_failure(error)) }
+        }
+    }
+    let db = session.db
+    if op == "sqlite.exec" {
+        let before = tck_sqlite_total_changes(db)
+        let _result = db.exec(sql) catch |error| { return Err(sqlite_failure(error)) }
+        let affected = if tck_sqlite_total_changes(db) == before { 0 } else { tck_sqlite_changes(db) }
+        return Ok(sqlite_exec_value(affected))
+    }
+    if op == "sqlite.query" || op == "sqlite.pragma" {
+        let rows = db.query(sql) catch |error| { return Err(sqlite_failure(error)) }
+        defer rows.destroy()
+        return sqlite_rows_value(rows)
+    }
+    if op == "sqlite.prepare" || op == "sqlite.stmt_close" {
+        sqlite_close_stmt(session.explicit_stmt, resources) catch |error| { return Err(sqlite_failure(error)) }
+        if op == "sqlite.prepare" {
+            let stmt = db.prepare(sql) catch |error| { return Err(sqlite_failure(error)) }
+            resources.acquire()
+            session.explicit_stmt.set(Some(SqlitePrepared { sql: sql, stmt: stmt }))
+        }
+        return Ok(void_value())
+    }
+    if use_cache || op == "sqlite.sentinel" || op == "sqlite.prepare_loop" ||
+        op == "sqlite.stmt_exec" || op == "sqlite.stmt_query" {
+        return sqlite_parameterized(session, op, sql, step, resources)
+    }
+    try sqlite_command(db, op, step)
+    return Ok(void_value())
+}
+
+fn sqlite_marker(dir: String, name: String) -> Result[String, Observation] {
+    let bytes = ByteString.from_str(name)
+    let mut i = 0
+    while i < bytes.len() {
+        let ch = bytes.at(i) orelse 0
+        let letter = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        if !letter && (i == 0 || !((ch >= 48 && ch <= 57) || ch == 45 || ch == 95)) { break }
+        i += 1
+    }
+    if i != bytes.len() || name == "" || !starts_with(dir, "/") {
+        return Err(failed("protocol_violation", "invalid SQLite synchronization directory or marker name"))
+    }
+    return Ok("signal-" ++ name)
+}
+
+fn sqlite_wait(session: SqliteSession, name: String) -> Result[void, Observation] {
+    let marker = try sqlite_marker(session.sync_dir, name)
+    let fs = OsFs.open(session.sync_dir) catch |_| {
+        return Err(failed("transport_error", "cannot open SQLite synchronization directory"))
+    }
+    defer fs.destroy()
+    let deadline = monotonic_now_ns() + session.timeout_ns
+    while !fs.exists(marker) {
+        if monotonic_now_ns() >= deadline {
+            return Err(failed("timeout", "timed out waiting for SQLite marker " ++ name))
+        }
+        unsafe { usleep(5000) }
+    }
+    return Ok(void)
+}
+
+fn sqlite_signal(session: SqliteSession, name: String) -> Result[void, Observation] {
+    let marker = try sqlite_marker(session.sync_dir, name)
+    // Exclusive creation publishes the empty marker atomically.
+    let file = unsafe { fopen(session.sync_dir ++ "/" ++ marker, "wx") }
+    if file == 0 {
+        return Err(failed("transport_error", "cannot publish SQLite marker " ++ name))
+    }
+    if unsafe { fclose(file) } != 0 {
+        return Err(failed("transport_error", "cannot close SQLite marker " ++ name))
+    }
+    return Ok(void)
+}
+
+pub fn sqlite_session_observation(session: SqliteSession, mut obs: Observation) -> Observation {
+    if session.db.is_open() {
+        let autocommit = session.db.autocommit() catch |error| { return sqlite_failure(error) }
+        obs.alive = true
+        obs.tx = if autocommit { "idle" } else { "in_tx" }
+    }
+    return obs
+}
+
+pub fn sqlite_step(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Observation {
+    if !session.db.is_open() { return failed("closed", "connection is closed") }
+    let wait_for = get_text(step, "wait_for") orelse ""
+    let signal = get_text(step, "signal") orelse ""
+    if wait_for != "" {
+        sqlite_wait(session, wait_for) catch |error| {
+            sqlite_close(session, resources)
+            return error
+        }
+    }
+    let value = sqlite_value(session, op, step, resources)
+    let mut obs = match value {
+        Ok(result) => observed(result),
+        Err(error) => error,
+    }
+    if obs.category == "oom" || obs.category == "closed" {
+        sqlite_close(session, resources)
+    } else {
+        obs = sqlite_session_observation(session, obs)
+    }
+    if signal != "" {
+        sqlite_signal(session, signal) catch |error| {
+            if obs.category == "none" {
+                obs.category = error.category
+                obs.code = error.code
+                obs.message = error.message
+                obs.value = error.value
+            }
+        }
+    }
+    return obs
+}

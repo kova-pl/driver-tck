@@ -1,0 +1,258 @@
+package keel_tck_runner
+
+import audit
+import mysql_state
+import observation
+import request
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_encode}
+import std.mem.{UnsafeCell}
+import std.text.{byte_slice, find_byte_offset, replace_all, starts_with, to_upper, trim_start}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlParam, MysqlStmt}
+
+struct MysqlPrepared {
+    statement: MysqlStmt,
+    sql: String,
+}
+
+struct MysqlSessionState {
+    prepared: Option[MysqlPrepared],
+    in_tx: bool,
+}
+
+// Stage-1 also registers the private x.mysql.MysqlSession type by its bare name.
+pub struct TckMysqlSession {
+    client: MysqlClient,
+    state: UnsafeCell[MysqlSessionState],
+}
+
+pub fn mysql_features() -> Option[String] {
+    return Some("[\"text_protocol\",\"prepared_statements\",\"tx\",\"tls\",\"sentinel\",\"caching_sha2\",\"multi_result_set\",\"prepare_loop\"]")
+}
+
+fn mysql_multi_statements(steps: String) -> bool {
+    let cursor = open_json_array(steps) catch |_| { return false }
+    while true {
+        let step = (next_json_array_elem(cursor, steps) catch |_| { return false }) orelse { return false }
+        if get_text(step, "op") == Some("mysql.multi_query") { return true }
+    }
+    return false
+}
+
+pub fn open_mysql(target: Target, steps: String) -> Result[TckMysqlSession, Observation] {
+    let mut config = MysqlConfig.create(target.user, target.database, target.password)
+    config.multi_statements = mysql_multi_statements(steps)
+    let opened = if target.tls { MysqlClient.connect_tls(target.host, target.port, config, tls_config(target)) }
+        else { MysqlClient.connect(target.host, target.port, config) }
+    let client = opened catch |error| { return Err(mysql_failure(error)) }
+    let state = UnsafeCell[MysqlSessionState].create(MysqlSessionState { prepared: None, in_tx: false })
+    return Ok(TckMysqlSession { client: client, state: state })
+}
+
+fn mysql_close_statement(client: MysqlClient, mut stmt: MysqlStmt, resources: ResourceAudit) -> Result[void, MysqlError] {
+    defer resources.release()
+    // Disconnect invalidates all server statement IDs for this client.
+    if client.is_open() { return stmt.close() }
+    return Ok(void)
+}
+
+fn mysql_clear_prepared(session: TckMysqlSession, resources: ResourceAudit) -> Result[void, MysqlError] {
+    let mut state = session.state.get()
+    let prepared = state.prepared orelse { return Ok(void) }
+    state.prepared = None
+    session.state.set(state)
+    return mysql_close_statement(session.client, prepared.statement, resources)
+}
+
+pub fn mysql_close(session: TckMysqlSession, resources: ResourceAudit) -> Observation {
+    let statement_close = mysql_clear_prepared(session, resources)
+    let mut client = session.client
+    let connection_close = client.close()
+    if let Err(error) = statement_close {
+        if let Err(secondary) = connection_close { secondary.destroy() }
+        return mysql_failure(error)
+    }
+    if let Err(error) = connection_close { return mysql_failure(error) }
+    return observed(void_value())
+}
+
+fn mysql_command(mut sql: String) -> String {
+    sql = trim_start(sql)
+    while starts_with(sql, "/*") || starts_with(sql, "-- ") || starts_with(sql, "#") {
+        let comment = starts_with(sql, "/*")
+        let end = find_byte_offset(sql, if comment { "*/" } else { "\n" }, if comment { 2 } else { 0 })
+            orelse { return "" }
+        sql = trim_start(byte_slice(sql, end + (if comment { 2 } else { 1 }), sql.len))
+    }
+    return sql
+}
+
+fn mysql_command_word(command: String) -> String {
+    let bytes = ByteString.from_str(command)
+    let mut end = 0
+    while end < bytes.len() {
+        let ch = bytes.at(end) orelse 0
+        if ch == 32 || (ch >= 9 && ch <= 13) { break }
+        end += 1
+    }
+    while end > 0 && bytes.at(end - 1) == Some(59 as u8) { end -= 1 }
+    return to_upper(byte_slice(command, 0, end))
+}
+
+fn mysql_track_exec(session: TckMysqlSession, sql: String) -> void {
+    let command = mysql_command(sql)
+    let word = mysql_command_word(command)
+    let mut state = session.state.get()
+    if word == "START" || word == "BEGIN" {
+        state.in_tx = word == "BEGIN" || starts_with(to_upper(command), "START TRANSACTION")
+    } else if word == "COMMIT" || word == "ROLLBACK" {
+        if !starts_with(to_upper(command), "ROLLBACK TO ") { state.in_tx = false }
+    }
+    session.state.set(state)
+}
+
+fn mysql_sentinel_sql(step: String) -> String {
+    let token = get_text(step, "token") orelse "keel_sync_ok"
+    if find_byte_offset(token, "\\", 0) != None || find_byte_offset(token, "\x1a", 0) != None {
+        return "SELECT CONVERT(X'" ++ hex_encode(token) ++ "' USING utf8mb4) AS sentinel"
+    }
+    return "SELECT '" ++ replace_all(token, "'", "''") ++ "' AS sentinel"
+}
+
+fn mysql_statement_value(session: TckMysqlSession, stmt: MysqlStmt, sql: String, params: Vec[MysqlParam],
+    query: bool, resources: ResourceAudit) -> Result[String, MysqlError] {
+    if query {
+        let rows = try stmt.query(params)
+        resources.acquire()
+        defer { rows.destroy(); resources.release() }
+        return mysql_rows_value(rows)
+    }
+    let result = try stmt.exec(params)
+    mysql_track_exec(session, sql)
+    return Ok(mysql_affected_rows(result))
+}
+
+fn mysql_prepare_once(session: TckMysqlSession, sql: String, params: Vec[MysqlParam], query: bool,
+    resources: ResourceAudit) -> Result[String, MysqlError] {
+    let stmt = try session.client.prepare(sql)
+    resources.acquire()
+    let value = mysql_statement_value(session, stmt, sql, params, query, resources)
+    let closed = mysql_close_statement(session.client, stmt, resources)
+    if let Err(error) = value {
+        if let Err(secondary) = closed {
+            // Closing a rejected statement can itself fail under allocation injection.
+            if mysql_error_category(secondary) == "oom" {
+                error.destroy()
+                return Err(secondary)
+            }
+            secondary.destroy()
+        }
+        return Err(error)
+    }
+    try closed
+    return value
+}
+
+fn mysql_prepared_value(session: TckMysqlSession, op: String, sql: String, step: String, reuse: bool,
+    resources: ResourceAudit) -> Result[String, MysqlError] {
+    let iterations = if op == "mysql.prepare_loop" { get_int(step, "iterations") orelse 0 } else { 1 }
+    if iterations <= 0 { return Err(mysql_invalid("MySQL prepare_loop requires positive iterations")) }
+    let params = Vec[MysqlParam].try_owned_with_capacity(0) orelse { return Err(mysql_allocation()) }
+    resources.acquire()
+    defer mysql_destroy_params(params, resources)
+    try mysql_read_params(step, params, resources)
+
+    if reuse {
+        let mut state = session.state.get()
+        let prepared = state.prepared orelse {
+            let stmt = try session.client.prepare(sql)
+            resources.acquire()
+            let cached = MysqlPrepared { statement: stmt, sql: sql }
+            state.prepared = Some(cached)
+            session.state.set(state)
+            cached
+        }
+        return mysql_statement_value(session, prepared.statement, sql, params, true, resources)
+    }
+
+    let query = if op == "mysql.prepare_loop" {
+        let command = mysql_command_word(mysql_command(sql))
+        command == "SELECT" || command == "SHOW" || command == "EXPLAIN" || command == "DESCRIBE" ||
+            command == "DESC" || command == "TABLE" || command == "VALUES" || command == "WITH" || command == "CALL"
+    } else { op == "mysql.prepare_query" }
+    let mut value = void_value()
+    let mut iteration = 0
+    while iteration < iterations {
+        value = try mysql_prepare_once(session, sql, params, query, resources)
+        iteration += 1
+    }
+    return Ok(value)
+}
+
+fn mysql_step_value(session: TckMysqlSession, op: String, step: String, resources: ResourceAudit) -> Result[String, MysqlError] {
+    let mut sql = get_text(step, "sql") orelse ""
+    let reuse = op == "mysql.prepare_query" && get_bool(step, "reuse_statement") == Some(true)
+    if let Some(prepared) = session.state.get().prepared {
+        if !reuse || prepared.sql != sql { try mysql_clear_prepared(session, resources) }
+    }
+    if op == "mysql.prepare_query" || op == "mysql.prepare_exec" || op == "mysql.prepare_loop" {
+        return mysql_prepared_value(session, op, sql, step, reuse, resources)
+    }
+    if op == "mysql.multi_query" {
+        let sets = try session.client.multi_query(sql)
+        resources.acquire()
+        defer { sets.destroy(); resources.release() }
+        return mysql_sets_value(sets)
+    }
+    if op == "mysql.sentinel" { sql = mysql_sentinel_sql(step) }
+    if op == "mysql.query" || op == "mysql.sentinel" {
+        let rows = try session.client.query(sql)
+        resources.acquire()
+        defer { rows.destroy(); resources.release() }
+        return mysql_rows_value(rows)
+    }
+
+    if op == "mysql.begin" { sql = "START TRANSACTION" }
+    if op == "mysql.commit" { sql = "COMMIT" }
+    if op == "mysql.rollback" { sql = "ROLLBACK" }
+    let result = try session.client.exec(sql)
+    mysql_track_exec(session, sql)
+    return Ok(if op == "mysql.exec" { mysql_affected_rows(result) } else { void_value() })
+}
+
+pub fn mysql_session_observation(session: TckMysqlSession, mut obs: Observation) -> Observation {
+    obs.alive = session.client.is_open()
+    if obs.alive { obs.tx = if session.state.get().in_tx { "in_tx" } else { "idle" } }
+    return obs
+}
+
+pub fn mysql_step(session: TckMysqlSession, op: String, step: String, resources: ResourceAudit) -> Observation {
+    if !session.client.is_open() { return failed("closed", "connection is closed") }
+    let supported = op == "mysql.query" || op == "mysql.exec" || op == "mysql.multi_query" ||
+        op == "mysql.prepare_query" || op == "mysql.prepare_exec" || op == "mysql.prepare_loop" ||
+        op == "mysql.begin" || op == "mysql.commit" || op == "mysql.rollback" || op == "mysql.sentinel"
+    let obs = if supported {
+        match mysql_step_value(session, op, step, resources) {
+            Ok(value) => observed(value),
+            Err(error) => mysql_step_failure(session, error, resources),
+        }
+    } else {
+        match mysql_clear_prepared(session, resources) {
+            Ok(_) => failed("not_implemented", "unsupported operation \"" ++ op ++ "\""),
+            Err(error) => mysql_step_failure(session, error, resources),
+        }
+    }
+    return mysql_session_observation(session, obs)
+}
+
+fn mysql_step_failure(session: TckMysqlSession, error: MysqlError, resources: ResourceAudit) -> Observation {
+    if error.kind == MysqlErrorKind.Server && error.code == 1213 {
+        let mut state = session.state.get()
+        state.in_tx = false
+        session.state.set(state)
+    }
+    let local_oom = error.kind != MysqlErrorKind.Server && mysql_error_category(error) == "oom"
+    let result = mysql_failure(error)
+    if local_oom { mysql_close(session, resources) }
+    return result
+}

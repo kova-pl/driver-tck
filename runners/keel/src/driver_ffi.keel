@@ -1,0 +1,5 @@
+package keel_tck_runner
+
+pub extern "c" fn gcvt(value: f64, digits: i32, output: *mut u8) -> String
+pub extern "c" fn keel_json_parse_f64(text: String) -> f64
+pub extern "c" fn usleep(microseconds: u32) -> i32

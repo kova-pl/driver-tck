@@ -1,0 +1,304 @@
+package keel_tck_runner
+
+import audit
+import driver_ffi
+import observation
+import request
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{keel_bytes_data}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.net.{NetErr}
+import std.text.{byte_slice, find_byte_offset, parse_i64, repeat, replace_all, starts_with}
+import std.tls.{TlsErr}
+import x.mysql.{MysqlError, MysqlErrorKind, MysqlExecResult, MysqlMultiResult, MysqlParam, MysqlRows}
+
+pub fn mysql_invalid(message: String) -> MysqlError {
+    return MysqlError.create(MysqlErrorKind.Protocol, message)
+}
+
+pub fn mysql_allocation() -> MysqlError {
+    return MysqlError.create(MysqlErrorKind.OutOfMemory, "MySQL runner allocation failed")
+}
+
+pub fn mysql_error_category(error: MysqlError) -> String {
+    return match error.kind {
+        MysqlErrorKind.Network(NetErr.OutOfMemory) | MysqlErrorKind.Tls(TlsErr.OutOfMemory) |
+        MysqlErrorKind.OutOfMemory => "oom",
+        MysqlErrorKind.Network(net) => net_category(net),
+        MysqlErrorKind.Tls(TlsErr.IoFailed) => "transport_error",
+        MysqlErrorKind.Tls(tls) => tls_category(tls),
+        MysqlErrorKind.TlsRefused => "tls_error",
+        MysqlErrorKind.Authentication => "auth_failed",
+        MysqlErrorKind.Protocol | MysqlErrorKind.Busy => "protocol_violation",
+        MysqlErrorKind.FrameTooLarge => "frame_too_large",
+        MysqlErrorKind.Closed => "closed",
+        MysqlErrorKind.Server => match error.code {
+            1044 | 1045 | 1251 | 1698 | 2059 => "auth_failed",
+            1041 | 1037 | 1038 => "oom",
+            1153 | 2020 => "frame_too_large",
+            1156 | 1835 => "protocol_violation",
+            2026 | 3159 => "tls_error",
+            _ => "server_rejected",
+        },
+    }
+}
+
+pub fn mysql_failure(error: MysqlError) -> Observation {
+    defer error.destroy()
+    let category = mysql_error_category(error)
+    if error.kind == MysqlErrorKind.Server {
+        let code = fmt_u64(error.code as u64)
+        let state = if error.sqlstate == "" { "" } else { " (" ++ error.sqlstate ++ ")" }
+        let mut obs = failed(category, "Error " ++ code ++ state ++ ": " ++ error.message)
+        obs.code = code
+        return obs
+    }
+    return failed(category, error.message ++ "")
+}
+
+fn mysql_parse_unsigned(text: String) -> Option[u64] {
+    let bytes = ByteString.from_str(text)
+    if bytes.len() == 0 { return None }
+    let mut index = 0
+    let mut value: u64 = 0
+    while index < bytes.len() {
+        let byte = bytes.at(index) orelse 0
+        if byte < 48 || byte > 57 { return None }
+        let digit = (byte - 48) as u64
+        if value > (18446744073709551615 - digit) / 10 { return None }
+        value = value * 10 + digit
+        index += 1
+    }
+    return Some(value)
+}
+
+pub fn mysql_destroy_params(params: Vec[MysqlParam], resources: ResourceAudit) -> void {
+    while true {
+        let param = params.pop() orelse { break }
+        if let MysqlParam.Blob(bytes) = param { bytes.destroy(); resources.release() }
+    }
+    params.destroy()
+    resources.release()
+}
+
+pub fn mysql_read_params(step: String, params: Vec[MysqlParam], resources: ResourceAudit) -> Result[void, MysqlError] {
+    let values = get_raw(step, "params") orelse "[]"
+    if values == "null" { return Ok(void) }
+    let cursor = open_json_array(values) catch |_| { return Err(mysql_invalid("invalid MySQL parameters")) }
+    while true {
+        let item = (next_json_array_elem(cursor, values) catch |_| {
+            return Err(mysql_invalid("invalid MySQL parameters"))
+        }) orelse { break }
+        if params.len() == params.capacity() && !params.try_reserve(if params.len() == 0 { 8 } else { params.len() * 2 }) {
+            return Err(mysql_allocation())
+        }
+        params.push(try mysql_decode_param(item, resources))
+    }
+    return Ok(void)
+}
+
+fn mysql_decode_param(item: String, resources: ResourceAudit) -> Result[MysqlParam, MysqlError] {
+    let kind = get_text(item, "kind") orelse ""
+    let value = get_text(item, "val") orelse ""
+    if kind == "null" { return Ok(MysqlParam.Null) }
+    if kind == "text" { return Ok(MysqlParam.Text(value)) }
+    if kind == "int" {
+        if let Some(signed) = parse_i64(value) { return Ok(MysqlParam.Int(signed)) }
+        let unsigned = mysql_parse_unsigned(value) orelse { return Err(mysql_invalid("invalid MySQL integer parameter")) }
+        return Ok(MysqlParam.Uint(unsigned))
+    }
+    if kind != "bytes_b64" { return Err(mysql_invalid("invalid MySQL parameter kind")) }
+    let encoded = replace_all(replace_all(value, "\r", ""), "\n", "")
+    let decoded = base64_decode(encoded) catch |_| { return Err(mysql_invalid("invalid MySQL base64 parameter")) }
+    let bytes = Bytes.owned_with_capacity(decoded.len()) catch |_| { return Err(mysql_allocation()) }
+    let mut index = 0
+    while index < decoded.len() {
+        bytes.push_byte(decoded.at(index) orelse 0) catch |_| {
+            bytes.destroy()
+            return Err(mysql_allocation())
+        }
+        index += 1
+    }
+    resources.acquire()
+    return Ok(MysqlParam.Blob(bytes))
+}
+
+extern "c" fn strtof(text: String, end: usize) -> f32
+
+fn mysql_float_digits(text: String) -> String {
+    let digits = replace_all(text, ".", "")
+    let bytes = ByteString.from_str(digits)
+    let mut first = 0
+    let mut end = bytes.len()
+    while first < end && bytes.at(first) == Some(48 as u8) { first += 1 }
+    while end > first && bytes.at(end - 1) == Some(48 as u8) { end -= 1 }
+    return byte_slice(digits, first, end)
+}
+
+fn mysql_canonical_float(text: String) -> String {
+    let sign = if starts_with(text, "-") { "-" } else { "" }
+    let unsigned = byte_slice(text, sign.len, text.len)
+    let e = find_byte_offset(unsigned, "e", 0) orelse unsigned.len
+    let mantissa = byte_slice(unsigned, 0, e)
+    let dot = find_byte_offset(mantissa, ".", 0) orelse mantissa.len
+    let digits = mysql_float_digits(mantissa)
+    if digits == "" { return sign ++ "0" }
+    let exponent = if e < unsigned.len {
+        parse_i64(byte_slice(unsigned, e + 1, unsigned.len)) orelse 0
+    } else if starts_with(mantissa, "0.") {
+        let zeros = find_byte_offset(mantissa, byte_slice(digits, 0, 1), 2) orelse 2
+        1 - zeros
+    } else { dot - 1 }
+    if exponent < -4 || exponent >= 6 {
+        let magnitude = fmt_i64(if exponent < 0 { -exponent } else { exponent })
+        let fraction = if digits.len > 1 { "." ++ byte_slice(digits, 1, digits.len) } else { "" }
+        let direction = if exponent < 0 { "-" } else { "+" }
+        return sign ++ byte_slice(digits, 0, 1) ++ fraction ++ "e" ++ direction ++
+            (if magnitude.len == 1 { "0" } else { "" }) ++ magnitude
+    }
+    let point = exponent + 1
+    if point <= 0 { return sign ++ "0." ++ repeat("0", -point) ++ digits }
+    if point >= digits.len { return sign ++ digits ++ repeat("0", point - digits.len) }
+    return sign ++ byte_slice(digits, 0, point) ++ "." ++ byte_slice(digits, point, digits.len)
+}
+
+fn mysql_float_text(text: String, single: bool) -> Result[String, MysqlError] {
+    // The driver exposes decimal text for binary floats. Find the shortest
+    // round-tripping text at the column's width, as Go does with fmt.Sprint.
+    let value = if single { unsafe { strtof(text, 0) } as f64 } else { unsafe { keel_json_parse_f64(text) } }
+    if value != value { return Ok("NaN") }
+    if value - value != 0.0 { return Ok(if value < 0.0 { "-Inf" } else { "+Inf" }) }
+    let buffer = Bytes.owned_with_capacity(64) catch |_| { return Err(mysql_allocation()) }
+    defer buffer.destroy()
+    let output = unsafe { keel_bytes_data(buffer.runtime_handle()) }
+    let limit = if single { 9 } else { 17 }
+    let mut digits = 1
+    while digits <= limit {
+        let candidate = unsafe { gcvt(value, digits as i32, output) }
+        let parsed = if single { unsafe { strtof(candidate, 0) } as f64 } else { unsafe { keel_json_parse_f64(candidate) } }
+        if parsed == value || digits == limit { return Ok(mysql_canonical_float(candidate)) }
+        digits += 1
+    }
+    return Ok(text ++ "")
+}
+
+fn mysql_cell(rows: MysqlRows, row: i64, col: i64) -> Result[String, MysqlError] {
+    let bytes = rows.get_bytes(row, col) orelse { return Ok("{\"kind\":\"null\"}") }
+    let kind = rows.col_type(col) orelse 0
+    let binary = kind == 16 || kind == 255 || (rows.col_charset(col) == Some(63 as u16) &&
+        (kind == 15 || (kind >= 249 && kind <= 254)))
+    if !binary {
+        if let Some(text) = rows.get_str(row, col) {
+            if kind == 4 || kind == 5 { return Ok(scalar("text", try mysql_float_text(text, kind == 4))) }
+            if kind == 1 || kind == 2 || kind == 3 || kind == 9 || kind == 13 || kind == 8 {
+                if let Some(value) = parse_i64(text) { return Ok(scalar("text", fmt_i64(value))) }
+                if let Some(value) = mysql_parse_unsigned(text) { return Ok(scalar("text", fmt_u64(value))) }
+            }
+            return Ok(scalar("text", text))
+        }
+    }
+    return Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(bytes))))
+}
+
+fn mysql_write_rows(rows: MysqlRows) -> Result[String, MysqlError] {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "rows")
+    json.field_str("command_tag", "")
+    json.field_i64("affected_rows", 0)
+
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    let mut col = 0
+    while col < rows.col_count() {
+        columns.elem_str(rows.col_name(col) orelse "")
+        col += 1
+    }
+    columns.end_array()
+    json.field_raw("columns", columns.finish())
+
+    let mut values = JsonBuilder.create()
+    defer values.close()
+    values.begin_array()
+    let mut row = 0
+    while row < rows.row_count() {
+        values.begin_array()
+        col = 0
+        while col < rows.col_count() {
+            values.elem_raw(try mysql_cell(rows, row, col))
+            col += 1
+        }
+        values.end_array()
+        row += 1
+    }
+    values.end_array()
+    json.field_raw("rows", values.finish())
+    json.end_object()
+    return Ok(json.finish())
+}
+
+pub fn mysql_rows_value(rows: MysqlRows) -> Result[String, MysqlError] {
+    // Keep intermediate JSON allocations out of the execution arena. Packet
+    // boundary scenarios serialize two cells of roughly 16 MiB each.
+    let scratch = ArenaMgr.create(536870912)
+    defer scratch.destroy()
+    let encoded = Bytes.owned_with_capacity(0) catch |_| { return Err(mysql_allocation()) }
+    defer encoded.destroy()
+    let written = with (mem: scratch) {
+        match mysql_write_rows(rows) {
+            Ok(text) => encoded.append_str(text) == Ok(void),
+            Err(error) => { error.destroy(); false },
+        }
+    }
+    if !written { return Err(mysql_allocation()) }
+    return Ok(encoded.to_str() catch |_| { return Err(mysql_allocation()) })
+}
+
+fn mysql_write_sets(sets: MysqlMultiResult) -> Result[String, MysqlError] {
+    let mut values = JsonBuilder.create()
+    defer values.close()
+    values.begin_array()
+    let mut index = 0
+    let mut has_rows = false
+    while index < sets.set_count() {
+        let rows = sets.set(index) orelse { break }
+        if rows.col_count() > 0 {
+            values.elem_raw(try mysql_write_rows(rows))
+            has_rows = true
+        }
+        index += 1
+    }
+    if !has_rows { values.elem_raw(mysql_rows_affected(0)) }
+    values.end_array()
+    return Ok("{\"kind\":\"result_sets\",\"sets\":" ++ values.finish() ++ "}")
+}
+
+pub fn mysql_sets_value(sets: MysqlMultiResult) -> Result[String, MysqlError] {
+    let scratch = ArenaMgr.create(536870912)
+    defer scratch.destroy()
+    let encoded = Bytes.owned_with_capacity(0) catch |_| { return Err(mysql_allocation()) }
+    defer encoded.destroy()
+    let written = with (mem: scratch) {
+        match mysql_write_sets(sets) {
+            Ok(text) => encoded.append_str(text) == Ok(void),
+            Err(error) => { error.destroy(); false },
+        }
+    }
+    if !written { return Err(mysql_allocation()) }
+    return Ok(encoded.to_str() catch |_| { return Err(mysql_allocation()) })
+}
+
+fn mysql_rows_affected(count: i64) -> String {
+    return "{\"kind\":\"rows\",\"command_tag\":\"\",\"affected_rows\":" ++ fmt_i64(count) ++ ",\"columns\":[],\"rows\":[]}"
+}
+
+pub fn mysql_affected_rows(result: MysqlExecResult) -> String {
+    // The Go oracle exposes the affected row count in the exec observation.
+    return mysql_rows_affected(result.affected_rows as i64)
+}

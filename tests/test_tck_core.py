@@ -116,6 +116,10 @@ class CatalogTests(unittest.TestCase):
                     self.assertIn(f"package {namespace}.{protocol}", state)
                     self.assertIn(f"client.state.{accessor}.wire", state)
                 self.assertIn("import std.http.", (sources / "http_runner.keel").read_text())
+                for protocol in ("mysql", "kafka", "sqlite"):
+                    adapter = (sources / f"{protocol}_runner.keel").read_text()
+                    self.assertEqual(f"import x.{protocol}." in adapter, target == default)
+                    self.assertEqual((sources / f"{protocol}_state.keel").exists(), target == default)
 
     def test_bad_scenario_is_schema_error(self):
         with TemporaryDirectory() as directory:

@@ -1,0 +1,32 @@
+// TCK access to the current socket and the producer settings supplied by a step.
+package x.kafka
+
+import std.collections.{Vec}
+
+pub fn tck_kafka_probe(client: KafkaClient, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
+    let session = try client.acquire()
+    defer client.release()
+    return session.guard(session.request_metadata(Some(topics)))
+}
+
+pub fn tck_kafka_topic_metadata(client: KafkaClient, topic: String) -> Result[KafkaMetadata, KafkaError] {
+    let session = try client.acquire()
+    defer client.release()
+    if let Some(metadata) = session.state.get().metadata {
+        for index in 0..metadata.partitions.len() {
+            if metadata.partitions.iter_get(index).topic == topic { return session.guard(copy_metadata(metadata)) }
+        }
+    }
+    try session.guard(session.refresh_topic(topic))
+    let metadata = session.state.get().metadata orelse { return Err(closed()) }
+    return session.guard(copy_metadata(metadata))
+}
+
+pub fn tck_kafka_produce(client: KafkaClient, records: Vec[KafkaProduceRecord], codec: KafkaCompression,
+                        idempotent: bool, retry: bool) -> Result[Vec[KafkaProduceResult], KafkaError] {
+    let mut session = try client.acquire()
+    defer client.release()
+    // The session copy shares the driver's producer identity and sequence state.
+    session.idempotent = idempotent
+    return session.guard(session.produce_impl(records, codec, retry))
+}

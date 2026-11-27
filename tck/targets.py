@@ -11,8 +11,9 @@ from .models import PROTOCOLS, ROOT
 from .validator import SchemaError
 
 BUILTIN_RUNNER = ROOT / "runners/keel/src/main.keel"
-ACTIVE_KEEL_DRIVERS = ("http", "pg", "redis")
-COMPAT_DECLARATION = re.compile(r"^((?:import|package) )std\.(pg|redis)\b", re.MULTILINE)
+ACTIVE_KEEL_DRIVERS = PROTOCOLS
+OPTIONAL_DRIVERS = ("mysql", "kafka", "sqlite")
+DRIVER_DECLARATION = re.compile(r"^((?:import|package) )((?:std|x)\.(pg|redis|mysql|kafka|sqlite))\b", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -41,13 +42,18 @@ class Target:
         shutil.copy2(project / "keel.mod", directory)
         source_dir = directory / "src"
         shutil.copytree(self.keel_runner.parent, source_dir)
+        for protocol in OPTIONAL_DRIVERS:
+            if protocol not in self.driver_packages:
+                adapter = f"{protocol}_runner.keel"
+                shutil.copy2(project / "unbound" / adapter, source_dir / adapter)
+                (source_dir / f"{protocol}_state.keel").unlink()
         for path in source_dir.glob("*.keel"):
             source = path.read_text(encoding="utf-8")
-            bound = COMPAT_DECLARATION.sub(
-                lambda match: match[1] + self.driver_packages.get(match[2], f"std.{match[2]}"), source,
+            bound = DRIVER_DECLARATION.sub(
+                lambda match: match[1] + self.driver_packages.get(match[3], match[2]), source,
             )
             if bound != source:
-                if path.name in ("pg_state.keel", "redis_state.keel"):
+                if path.stem in ("pg_state", "redis_state") and "\npackage x." in bound:
                     # The x drivers store session state in std.mem.UnsafeCell.
                     bound = bound.replace("client.state.value.wire", "client.state.get().wire")
                 path.write_text(bound, encoding="utf-8")

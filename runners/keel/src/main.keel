@@ -2,18 +2,26 @@ package keel_tck_runner
 
 import execute
 import http_server
+import kafka_runner
+import mysql_runner
+import sqlite_runner
 import std.collections.{Vec}
 import std.os.{args}
 import std.text.{parse_i64}
+
+fn protocol_capability(features: Option[String]) -> String {
+    if let Some(list) = features { return "{\"status\":\"active\",\"features\":" ++ list ++ "}" }
+    return "{\"status\":\"not_implemented\",\"features\":[]}"
+}
 
 fn capabilities() -> void {
     println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
         "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\",\"tls_server\"]}," ++
         "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," ++
-        "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\"]}," ++
-        "\"mysql\":{\"status\":\"not_implemented\",\"features\":[]}," ++
-        "\"kafka\":{\"status\":\"not_implemented\",\"features\":[]}," ++
-        "\"sqlite\":{\"status\":\"not_implemented\",\"features\":[]}}}")
+        "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\",\"subscribe\"]}," ++
+        "\"mysql\":" ++ protocol_capability(mysql_features()) ++ "," ++
+        "\"kafka\":" ++ protocol_capability(kafka_features()) ++ "," ++
+        "\"sqlite\":" ++ protocol_capability(sqlite_features()) ++ "}}")
 }
 
 struct ExecuteOptions {

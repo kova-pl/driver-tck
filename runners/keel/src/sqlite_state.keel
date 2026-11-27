@@ -1,0 +1,42 @@
+// Reuse the driver's cursor collection path for a runner-owned statement.
+package x.sqlite
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_sqlite_bind_parameter_count, keel_sqlite_column_count, keel_sqlite_changes,
+    keel_sqlite_total_changes}
+
+pub fn tck_sqlite_run_stmt(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) -> Result[SqliteRows, SqliteError] {
+    let handle = try stmt.require_open()
+    // sqlite3_reset repeats the previous step's error. Preserve the original
+    // error and leave the statement ready for the next call.
+    defer {
+        stmt.reset() catch |_| {}
+        stmt.clear_bindings() catch |_| {}
+    }
+    let cursor = SqliteCursor { db: stmt.db, stmt: handle }
+    let count = unsafe { keel_sqlite_bind_parameter_count(handle) } as i64
+    let mut index = 0
+    while index < count {
+        let value = params.get(index) orelse {
+            // modernc reports a missing positional argument as a Go error
+            // without a SQLite protocol code. Extra arguments are ignored.
+            return Err(sqlite_error(SqliteErrorKind.Io, 0, "missing SQLite argument"))
+        }
+        try cursor.bind(index + 1, value)
+        index += 1
+    }
+    return cursor.run(query)
+}
+
+pub fn tck_sqlite_stmt_has_columns(stmt: SqliteStmt) -> Result[bool, SqliteError] {
+    let handle = try stmt.require_open()
+    return Ok(unsafe { keel_sqlite_column_count(handle) } > 0)
+}
+
+pub fn tck_sqlite_total_changes(db: SqliteDb) -> i64 {
+    return unsafe { keel_sqlite_total_changes(db.handle) }
+}
+
+pub fn tck_sqlite_changes(db: SqliteDb) -> i64 {
+    return unsafe { keel_sqlite_changes(db.handle) }
+}

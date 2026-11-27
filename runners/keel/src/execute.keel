@@ -3,11 +3,14 @@ package keel_tck_runner
 import audit
 import http_runner
 import http_wire
+import kafka_runner
+import mysql_runner
 import observation
 import pg_runner
 import redis_runner
 import request
 import session_storage
+import sqlite_runner
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_bytes_data}
@@ -38,6 +41,9 @@ enum Session {
     Http(TckHttpClient),
     Postgres(SessionSlot),
     Redis(RedisSession),
+    Mysql(TckMysqlSession),
+    Kafka(TckKafkaSession),
+    Sqlite(SqliteSession),
 }
 
 struct Exchange {
@@ -54,12 +60,16 @@ fn close_session(session: Session, resources: ResourceAudit) -> Observation {
             session_load[PgClient](client).close() catch |error| { return pg_failure(error) }
         },
         Session.Redis(session) => { redis_close(session) },
+        Session.Mysql(session) => { return mysql_close(session, resources) },
+        Session.Kafka(session) => { return kafka_close(session, resources) },
+        Session.Sqlite(session) => { return sqlite_close(session, resources) },
         Session.Closed => {},
     }
     return observed(void_value())
 }
 
-fn connect_session(protocol: String, target: Target, resources: ResourceAudit) -> Exchange {
+fn connect_session(protocol: String, target: Target, target_doc: String, steps: String,
+                   resources: ResourceAudit) -> Exchange {
     let mut obs = observed(void_value())
     let session = if protocol == "http" {
         let client = open_http(target) catch |error| {
@@ -72,25 +82,45 @@ fn connect_session(protocol: String, target: Target, resources: ResourceAudit) -
         }
         obs = pg_observed(client, void_value())
         Session.Postgres(session_store[PgClient](client))
-    } else {
+    } else if protocol == "redis" {
         let client = open_redis(target, resources) catch |error| {
             return Exchange { session: Session.Closed, observation: redis_failure(error, false) }
         }
         Session.Redis(client)
+    } else if protocol == "mysql" {
+        let client = open_mysql(target, steps) catch |error| {
+            return Exchange { session: Session.Closed, observation: error }
+        }
+        obs.tx = "idle"
+        Session.Mysql(client)
+    } else if protocol == "kafka" {
+        let client = open_kafka(target, target_doc, resources) catch |error| {
+            return Exchange { session: Session.Closed, observation: error }
+        }
+        Session.Kafka(client)
+    } else {
+        let client = open_sqlite(target, target_doc) catch |error| {
+            return Exchange { session: Session.Closed, observation: error }
+        }
+        obs.tx = "idle"
+        Session.Sqlite(client)
     }
     resources.acquire()
     obs.alive = true
     return Exchange { session: session, observation: obs }
 }
 
-fn run_step(session: Session, protocol: String, target: Target, op: String, step: String, resources: ResourceAudit) -> Exchange {
+fn run_step(session: Session, protocol: String, target: Target, target_doc: String, steps: String,
+            op: String, step: String, resources: ResourceAudit) -> Exchange {
     if op == "close" {
         return Exchange { session: Session.Closed, observation: close_session(session, resources) }
     }
     if op == "connect" {
-        if let Session.Closed = session { return connect_session(protocol, target, resources) }
+        if let Session.Closed = session { return connect_session(protocol, target, target_doc, steps, resources) }
         let mut obs = match session {
             Session.Postgres(client) => pg_observed(session_load[PgClient](client), void_value()),
+            Session.Mysql(client) => mysql_session_observation(client, observed(void_value())),
+            Session.Sqlite(client) => sqlite_session_observation(client, observed(void_value())),
             _ => observed(void_value()),
         }
         obs.category = "protocol_violation"
@@ -103,6 +133,9 @@ fn run_step(session: Session, protocol: String, target: Target, op: String, step
         Session.Http(client) => http_step(client, op, step),
         Session.Postgres(client) => pg_step(session_load[PgClient](client), op, step, resources),
         Session.Redis(client) => redis_step(client, op, step, resources),
+        Session.Mysql(client) => mysql_step(client, op, step, resources),
+        Session.Kafka(client) => kafka_step(client, op, step, resources),
+        Session.Sqlite(client) => sqlite_step(client, op, step, resources),
     }
     if !obs.alive {
         close_session(session, resources)
@@ -130,10 +163,14 @@ fn write_step(mut json: JsonBuilder, id: String, op: String, obs: Observation, e
 fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     let protocol = get_text(doc, "protocol") orelse ""
     let scenario = get_text(doc, "scenario_id") orelse ""
-    let target = read_target(get_raw(doc, "target") orelse "{}")
+    let target_doc = get_raw(doc, "target") orelse "{}"
+    let target = read_target(target_doc)
     let steps = get_raw(doc, "steps") orelse "[]"
     let step_cursor = open_json_array(steps) catch |_| { return 1 }
-    let supported = protocol == "http" || protocol == "pg" || protocol == "redis"
+    let supported = protocol == "http" || protocol == "pg" || protocol == "redis" ||
+        (protocol == "mysql" && mysql_features() != None) ||
+        (protocol == "kafka" && kafka_features() != None) ||
+        (protocol == "sqlite" && sqlite_features() != None)
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
@@ -172,7 +209,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
         let mut obs = if supported {
             let previous = set_deadline(started + step_target.timeout_ns)
             defer { set_deadline(previous) }
-            let exchange = run_step(session, protocol, step_target, op, step, resources)
+            let exchange = run_step(session, protocol, step_target, target_doc, steps, op, step, resources)
             session = exchange.session
             let mut observation = exchange.observation
             // A fault trial stops using the session after the driver reports OOM.

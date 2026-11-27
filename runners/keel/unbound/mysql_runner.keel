@@ -1,0 +1,23 @@
+package keel_tck_runner
+
+import audit
+import observation
+import request
+
+pub struct TckMysqlSession { unused: bool }
+
+pub fn mysql_features() -> Option[String] { return None }
+
+pub fn open_mysql(_target: Target, _steps: String) -> Result[TckMysqlSession, Observation] {
+    return Err(failed("not_implemented", "no MySQL driver binding"))
+}
+
+pub fn mysql_session_observation(_session: TckMysqlSession, obs: Observation) -> Observation { return obs }
+
+pub fn mysql_close(_session: TckMysqlSession, _resources: ResourceAudit) -> Observation {
+    return observed(void_value())
+}
+
+pub fn mysql_step(_session: TckMysqlSession, _op: String, _step: String, _resources: ResourceAudit) -> Observation {
+    return failed("not_implemented", "no MySQL driver binding")
+}
