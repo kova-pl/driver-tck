@@ -3,11 +3,13 @@ name: keel-driver-tck
 services:
   http:
     image: ${TCK_HTTP_IMAGE:-nginx:1.28-alpine}
-    profiles: [core, all]
+    profiles: [core, all, ha]
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./tls:/tck/tls:ro
     ports:
       - "127.0.0.1:18080:8080"
+      - "127.0.0.1:18443:8443"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz | grep -qx ok"]
       interval: 2s
@@ -16,7 +18,17 @@ services:
 
   pg:
     image: ${TCK_PG_IMAGE:-postgres:17-alpine}
-    profiles: [core, all]
+    profiles: [core, all, ha]
+    volumes:
+      - ./tls:/tck/tls:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -o postgres -g postgres -m 600 /tck/tls/server.key /tmp/tck-server.key
+        exec docker-entrypoint.sh "$$@"
+      - tck-pg
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/tck/tls/server.crt", "-c", "ssl_key_file=/tmp/tck-server.key", "-c", "ssl_ca_file=/tck/tls/ca.pem"]
     environment:
       POSTGRES_USER: tck
       POSTGRES_PASSWORD: tck
@@ -33,10 +45,21 @@ services:
 
   redis:
     image: ${TCK_REDIS_IMAGE:-redis:7.4-alpine}
-    profiles: [core, all]
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "tck"]
+    profiles: [core, all, ha]
+    volumes:
+      - ./tls:/tck/tls:ro
+      - ./redis.acl:/tck/redis.acl:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -o redis -g redis -m 600 /tck/tls/server.key /tmp/tck-server.key
+        exec docker-entrypoint.sh "$$@"
+      - tck-redis
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--aclfile", "/tck/redis.acl", "--tls-port", "6380", "--tls-cert-file", "/tck/tls/server.crt", "--tls-key-file", "/tmp/tck-server.key", "--tls-ca-cert-file", "/tck/tls/ca.pem", "--tls-auth-clients", "no"]
     ports:
       - "127.0.0.1:16379:6379"
+      - "127.0.0.1:16380:6380"
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=tck redis-cli ping | grep -qx PONG"]
       interval: 2s
@@ -45,8 +68,17 @@ services:
 
   mysql:
     image: ${TCK_MYSQL_IMAGE:-mysql:8.4}
-    profiles: [all]
-    command: ["--max-allowed-packet=64M"]
+    profiles: [all, ha]
+    volumes:
+      - ./tls:/tck/tls:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -o mysql -g mysql -m 600 /tck/tls/server.key /tmp/tck-server.key
+        exec docker-entrypoint.sh "$$@"
+      - tck-mysql
+    command: ["mysqld", "--max-allowed-packet=64M", "--ssl-ca=/tck/tls/ca.pem", "--ssl-cert=/tck/tls/server.crt", "--ssl-key=/tmp/tck-server.key", "--authentication-policy=caching_sha2_password"]
     environment:
       MYSQL_ROOT_PASSWORD: tck
       MYSQL_USER: tck
@@ -63,7 +95,7 @@ services:
 
   kafka:
     image: ${TCK_KAFKA_IMAGE:-redpandadata/redpanda:v24.3.1}
-    profiles: [all]
+    profiles: [all, ha]
     environment:
       RP_BOOTSTRAP_USER: tck:tck
     command:
@@ -72,8 +104,10 @@ services:
       - --mode=dev-container
       - --smp=1
       - --memory=512M
-      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092,proxy://0.0.0.0:29092
-      - --advertise-kafka-addr=internal://kafka:9092,external://127.0.0.1:19092,proxy://127.0.0.1:29092
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=kafka:33145
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092,proxy://0.0.0.0:29092,fault://0.0.0.0:39192
+      - --advertise-kafka-addr=internal://kafka:9092,external://127.0.0.1:19092,proxy://127.0.0.1:29092,fault://127.0.0.1:29192
     ports:
       - "127.0.0.1:19092:19092"
     healthcheck:
@@ -83,19 +117,50 @@ services:
       retries: 30
       start_period: 5s
 
+  kafka2:
+    image: ${TCK_KAFKA_IMAGE:-redpandadata/redpanda:v24.3.1}
+    profiles: [all, ha]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --seeds=kafka:33145
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=kafka2:33145
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19093,proxy://0.0.0.0:29093,fault://0.0.0.0:39193
+      - --advertise-kafka-addr=internal://kafka2:9092,external://127.0.0.1:19093,proxy://127.0.0.1:29093,fault://127.0.0.1:29193
+    ports:
+      - "127.0.0.1:19093:19093"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=127.0.0.1:9092"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
   toxiproxy:
     image: ${TCK_TOXIPROXY_IMAGE:-ghcr.io/shopify/toxiproxy:2.9.0}
-    profiles: [core, all]
+    profiles: [core, all, ha]
     command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
     volumes:
       - ./toxiproxy.json:/config/toxiproxy.json:ro
     ports:
       - "127.0.0.1:8474:8474"
       - "127.0.0.1:28080:28080"
+      - "127.0.0.1:28443:28443"
       - "127.0.0.1:25432:25432"
       - "127.0.0.1:26379:26379"
+      - "127.0.0.1:26380:26380"
       - "127.0.0.1:23306:23306"
       - "127.0.0.1:29092:29092"
+      - "127.0.0.1:29093:29093"
+      - "127.0.0.1:39192:39192"
+      - "127.0.0.1:39193:39193"
     healthcheck:
       test: ["CMD", "/toxiproxy-cli", "list"]
       interval: 2s

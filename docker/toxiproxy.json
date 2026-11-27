@@ -1,7 +1,12 @@
 [
   {"name": "http", "listen": "0.0.0.0:28080", "upstream": "http:8080", "enabled": true},
+  {"name": "https", "listen": "0.0.0.0:28443", "upstream": "http:8443", "enabled": true},
   {"name": "pg", "listen": "0.0.0.0:25432", "upstream": "pg:5432", "enabled": true},
   {"name": "redis", "listen": "0.0.0.0:26379", "upstream": "redis:6379", "enabled": true},
+  {"name": "redis_tls", "listen": "0.0.0.0:26380", "upstream": "redis:6380", "enabled": true},
   {"name": "mysql", "listen": "0.0.0.0:23306", "upstream": "mysql:3306", "enabled": true},
-  {"name": "kafka", "listen": "0.0.0.0:29092", "upstream": "kafka:29092", "enabled": true}
+  {"name": "kafka", "listen": "0.0.0.0:29092", "upstream": "kafka:29092", "enabled": true},
+  {"name": "kafka2", "listen": "0.0.0.0:29093", "upstream": "kafka2:29093", "enabled": true},
+  {"name": "kafka_fault", "listen": "0.0.0.0:39192", "upstream": "kafka:39192", "enabled": true},
+  {"name": "kafka2_fault", "listen": "0.0.0.0:39193", "upstream": "kafka2:39193", "enabled": true}
 ]

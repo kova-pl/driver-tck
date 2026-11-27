@@ -1,0 +1,3 @@
+user default on >tck ~* &* +@all
+user tck_rw on >tck_rw_pass ~* &* +@all
+user tck_ro on >tck_ro_pass ~* &* +@read +auth +hello +ping +quit +client|setinfo +client|getname
