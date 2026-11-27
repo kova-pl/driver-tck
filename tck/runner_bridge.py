@@ -534,6 +534,11 @@ class Suite:
             if observation["status"] != "completed":
                 return request, observation, None
             if oom_after is not None and any(step["error_category"] == "oom" for step in observation["steps"]):
+                # Let a twin that saw EOF finish writing its trace before teardown.
+                try:
+                    process.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
                 return request, observation, None
             code = _wait(process, "wire twin", seconds + 2)
             document = _trace_document(trace, info["twin_id"], code)
