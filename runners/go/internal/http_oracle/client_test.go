@@ -71,11 +71,14 @@ func TestNoRedirectOrReconnect(t *testing.T) {
 	if err := session.Connect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	result := contract.Execute(t.Context(), contract.Request{Steps: []contract.Step{
+	result, err := contract.Execute(t.Context(), contract.Request{Steps: []contract.Step{
 		{Op: "http.request", Method: "GET", Path: "/redirect"},
 		{Op: "http.request", Method: "GET", Path: "/close"},
 		{Op: "http.sentinel"},
 	}}, session)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if result.Steps[0].Value["status"] != 302 || result.Steps[2].ErrorCategory != "closed" {
 		t.Fatalf("steps: %+v", result.Steps)
 	}

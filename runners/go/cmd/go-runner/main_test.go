@@ -32,10 +32,10 @@ func TestCapabilities(t *testing.T) {
 	if result.SchemaVersion != "1.0" || result.Runner != "go" || result.Version != "0.1.0" {
 		t.Fatalf("unexpected capabilities: %+v", result)
 	}
-	if len(result.Protocols) != 5 {
+	if len(result.Protocols) != 6 {
 		t.Fatalf("protocols: %+v", result.Protocols)
 	}
-	for _, protocol := range []string{"http", "pg", "redis", "mysql", "kafka"} {
+	for _, protocol := range []string{"http", "pg", "redis", "mysql", "kafka", "sqlite"} {
 		p := result.Protocols[protocol]
 		if p.Status != "active" || len(p.Features) == 0 {
 			t.Errorf("%s capability: %+v", protocol, p)

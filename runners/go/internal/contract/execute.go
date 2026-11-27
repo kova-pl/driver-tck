@@ -3,6 +3,7 @@ package contract
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -12,7 +13,7 @@ import (
 	"time"
 )
 
-func Execute(ctx context.Context, req Request, session Session) Result {
+func Execute(ctx context.Context, req Request, session Session) (Result, error) {
 	result := Result{
 		SchemaVersion: SchemaVersion, Runner: "go", ScenarioID: req.ScenarioID,
 		Protocol: req.Protocol, Status: "completed",
@@ -24,9 +25,7 @@ func Execute(ctx context.Context, req Request, session Session) Result {
 	runtime.ReadMemStats(&before)
 	audit := &result.Audit
 	audit.FDBefore = countFDs()
-	for _, step := range req.Steps {
-		result.Steps = append(result.Steps, observe(ctx, req.Target.Timeout(), session, step))
-	}
+	runErr := executeSteps(ctx, req, session, &result)
 	closeCtx, cancel := context.WithTimeout(ctx, req.Target.Timeout())
 	_ = session.Close(closeCtx)
 	cancel()
@@ -43,7 +42,27 @@ func Execute(ctx context.Context, req Request, session Session) Result {
 	runtime.ReadMemStats(&after)
 	audit.LiveAllocDelta = int64(after.Alloc) - int64(before.Alloc)
 	audit.RSSKBAfter = rssKB()
-	return result
+	return result, runErr
+}
+
+func executeSteps(ctx context.Context, req Request, session Session, result *Result) error {
+	for _, step := range req.Steps {
+		if req.Protocol == "sqlite" && step.WaitFor != "" {
+			waitCtx, cancel := context.WithTimeout(ctx, req.Target.Timeout())
+			err := waitForSignal(waitCtx, req.Target.SQLiteSyncDir, step.WaitFor)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("SQLite step %s waiting for %q: %w", step.ID, step.WaitFor, err)
+			}
+		}
+		result.Steps = append(result.Steps, observe(ctx, req.Target.Timeout(), session, step))
+		if req.Protocol == "sqlite" && step.Signal != "" {
+			if err := publishSignal(req.Target.SQLiteSyncDir, step.Signal); err != nil {
+				return fmt.Errorf("SQLite step %s signaling %q: %w", step.ID, step.Signal, err)
+			}
+		}
+	}
+	return nil
 }
 
 func observe(ctx context.Context, timeout time.Duration, session Session, step Step) Observation {

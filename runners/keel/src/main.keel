@@ -12,7 +12,8 @@ fn capabilities() -> void {
         "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," ++
         "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\"]}," ++
         "\"mysql\":{\"status\":\"not_implemented\",\"features\":[]}," ++
-        "\"kafka\":{\"status\":\"not_implemented\",\"features\":[]}}}")
+        "\"kafka\":{\"status\":\"not_implemented\",\"features\":[]}," ++
+        "\"sqlite\":{\"status\":\"not_implemented\",\"features\":[]}}}")
 }
 
 struct ExecuteOptions {

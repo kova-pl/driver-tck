@@ -32,6 +32,10 @@ type Target struct {
 	User            string `json:"user"`
 	Password        string `json:"password"`
 	Database        string `json:"database"`
+	WAL             bool   `json:"wal"`
+	BusyTimeoutMS   int    `json:"busy_timeout_ms"`
+	ReadOnly        bool   `json:"read_only"`
+	SQLiteSyncDir   string `json:"sqlite_sync_dir"`
 	TLS             bool   `json:"tls"`
 	SSLMode         string `json:"sslmode"`
 	CAFile          string `json:"ca_file"`
@@ -103,6 +107,8 @@ type Step struct {
 	Role               string      `json:"role"`
 	BarrierFile        string      `json:"barrier_file"`
 	ExpectedMinRecords int         `json:"expected_min_records"`
+	WaitFor            string      `json:"wait_for"`
+	Signal             string      `json:"signal"`
 }
 
 func (s Step) SentinelToken() string {
@@ -282,7 +288,11 @@ func ReadRequest(path string) (Request, error) {
 	if req.SchemaVersion != SchemaVersion || req.ScenarioID == "" || req.Steps == nil {
 		return req, errors.New("request requires schema_version 1.0, scenario_id and steps")
 	}
-	if req.Target.Host == "" || req.Target.Port < 1 || req.Target.Port > 65535 {
+	if req.Protocol == "sqlite" {
+		if req.Target.Database == "" || req.Target.BusyTimeoutMS < 0 || req.Target.BusyTimeoutMS > 2147483647 {
+			return req, errors.New("SQLite request requires target database and busy_timeout_ms in range 0–2147483647")
+		}
+	} else if req.Target.Host == "" || req.Target.Port < 1 || req.Target.Port > 65535 {
 		return req, errors.New("request requires target host and port in range 1–65535")
 	}
 	for _, step := range req.Steps {

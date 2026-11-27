@@ -18,6 +18,7 @@ import (
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/mysql_oracle"
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/pg_oracle"
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/redis_oracle"
+	"github.com/jihuayu/keel-driver-tck/runners/go/internal/sqlite_oracle"
 )
 
 type capability struct {
@@ -36,11 +37,12 @@ func describe() capabilities {
 	return capabilities{
 		SchemaVersion: contract.SchemaVersion, Runner: "go", Version: "0.1.0",
 		Protocols: map[string]capability{
-			"http":  {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk", "ws", "sse", "tls_server"}},
-			"pg":    {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel", "savepoint", "pipeline", "listen_notify"}},
-			"redis": {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel", "multi_exec", "blpop", "eval", "subscribe"}},
-			"mysql": {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel", "caching_sha2", "multi_result_set", "prepare_loop"}},
-			"kafka": {"active", []string{"produce", "consume", "commit", "idempotent", "tls", "sentinel", "compression", "tombstone", "rebalance"}},
+			"http":   {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk", "ws", "sse", "tls_server"}},
+			"pg":     {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel", "savepoint", "pipeline", "listen_notify"}},
+			"redis":  {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel", "multi_exec", "blpop", "eval", "subscribe"}},
+			"mysql":  {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel", "caching_sha2", "multi_result_set", "prepare_loop"}},
+			"kafka":  {"active", []string{"produce", "consume", "commit", "idempotent", "tls", "sentinel", "compression", "tombstone", "rebalance"}},
+			"sqlite": {"active", []string{"memory", "file", "wal", "prepared", "tx", "savepoint", "sentinel"}},
 		},
 	}
 }
@@ -146,8 +148,14 @@ func executeSession(ctx context.Context, requestPath, outputPath string) error {
 		session = mysql_oracle.New(req.Target, req.Steps...)
 	case "kafka":
 		session = kafka_oracle.New(req)
+	case "sqlite":
+		session = sqlite_oracle.New(req.Target)
 	default:
 		return fmt.Errorf("invalid request protocol %q", req.Protocol)
 	}
-	return contract.WriteJSON(outputPath, contract.Execute(ctx, req, session))
+	result, err := contract.Execute(ctx, req, session)
+	if err != nil {
+		return err
+	}
+	return contract.WriteJSON(outputPath, result)
 }
