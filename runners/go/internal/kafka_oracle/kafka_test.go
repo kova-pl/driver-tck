@@ -57,7 +57,7 @@ func TestRecordEncoding(t *testing.T) {
 	}
 	record.Partition, record.Offset = 1, 15
 	got, err := json.Marshal(encodeRecords([]*kgo.Record{
-		{Partition: 1, Offset: 17}, record, {Partition: 0, Offset: 3},
+		{Partition: 1, Offset: 17, Value: []byte{}}, record, {Partition: 0, Offset: 3, Value: []byte{}},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +84,20 @@ func TestClassification(t *testing.T) {
 	} {
 		if category, code := New(contract.Request{}).Classify(tc.err); category != tc.category || code != tc.code {
 			t.Errorf("Classify(%v) = %q, %q, want %q, %q", tc.err, category, code, tc.category, tc.code)
+		}
+	}
+}
+
+func TestTombstoneIsDistinctFromEmptyValue(t *testing.T) {
+	empty := ""
+	for _, input := range []*string{nil, &empty} {
+		record, err := decodeRecord("topic", contract.Record{ValB64: input})
+		if err != nil || (record.Value == nil) != (input == nil) {
+			t.Fatalf("decodeRecord: value=%#v, error=%v", record.Value, err)
+		}
+		encoded := encodeRecords([]*kgo.Record{record})["records"].([]recordObservation)[0]
+		if (encoded.ValueB64 == nil) != (input == nil) || encoded.ValueB64 != nil && *encoded.ValueB64 != "" {
+			t.Fatalf("encoded value: %#v", encoded.ValueB64)
 		}
 	}
 }

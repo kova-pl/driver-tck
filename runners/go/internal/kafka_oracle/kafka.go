@@ -21,11 +21,13 @@ import (
 
 type Session struct {
 	contract.NoTransaction
-	target     contract.Target
-	client     *kgo.Client
-	group      string
-	idempotent bool
-	setupErr   error
+	target       contract.Target
+	client       *kgo.Client
+	group        string
+	idempotent   bool
+	setupErr     error
+	compressions map[string]bool
+	compressor   *batchCompressor
 
 	sockets     *socketHooks
 	buffered    map[string][]*kgo.Record
@@ -33,11 +35,12 @@ type Session struct {
 }
 
 func New(req contract.Request) *Session {
-	s := &Session{target: req.Target}
+	s := &Session{target: req.Target, compressions: make(map[string]bool)}
 	var groupSet, idempotenceSet bool
 	for _, step := range req.Steps {
 		switch step.Op {
 		case "kafka.produce":
+			s.compressions[step.Compression] = true
 			if idempotenceSet && s.idempotent != step.Idempotent {
 				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different idempotence settings")
 			}
@@ -106,6 +109,13 @@ func (s *Session) Connect(ctx context.Context) error {
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.WithHooks(sockets),
 	}
+	compression, err := s.compressionOption()
+	if err != nil {
+		return err
+	}
+	if compression != nil {
+		opts = append(opts, compression)
+	}
 	if !s.idempotent {
 		opts = append(opts, kgo.DisableIdempotentWrite())
 	}
@@ -142,6 +152,7 @@ func (s *Session) Close(ctx context.Context) error {
 	}
 	s.client.Close()
 	s.client, s.sockets, s.buffered, s.uncommitted = nil, nil, nil, nil
+	s.compressor = nil
 	return err
 }
 
@@ -175,7 +186,7 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	}
 	switch step.Op {
 	case "kafka.produce":
-		value, err := s.produce(ctx, topic, step.Records)
+		value, err := s.produce(ctx, topic, step.Records, step.Compression)
 		return s.dataResult(value, err)
 	case "kafka.consume":
 		if step.TimeoutMS > 0 {
@@ -235,7 +246,7 @@ func (s *Session) probe(ctx context.Context, topic string) error {
 	return contract.Failure(contract.ProtocolViolation, "Kafka metadata omitted the requested topic")
 }
 
-func (s *Session) produce(ctx context.Context, topic string, input []contract.Record) (contract.Value, error) {
+func (s *Session) produce(ctx context.Context, topic string, input []contract.Record, compression string) (contract.Value, error) {
 	records := make([]*kgo.Record, 0, len(input))
 	for _, record := range input {
 		decoded, err := decodeRecord(topic, record)
@@ -243,6 +254,9 @@ func (s *Session) produce(ctx context.Context, topic string, input []contract.Re
 			return nil, err
 		}
 		records = append(records, decoded)
+	}
+	if s.compressor != nil {
+		s.compressor.current.Store(&compression)
 	}
 	if err := s.client.ProduceSync(ctx, records...).FirstErr(); err != nil {
 		return nil, err
@@ -355,7 +369,7 @@ type recordObservation struct {
 	Partition int32                   `json:"partition"`
 	OffsetRel int64                   `json:"offset_rel"`
 	KeyB64    string                  `json:"key_b64"`
-	ValueB64  string                  `json:"val_b64"`
+	ValueB64  *string                 `json:"val_b64"`
 	Headers   []contract.RecordHeader `json:"headers"`
 }
 
@@ -381,9 +395,14 @@ func encodeRecords(records []*kgo.Record) contract.Value {
 		for _, h := range record.Headers {
 			headers = append(headers, contract.RecordHeader{Key: h.Key, Value: base64.StdEncoding.EncodeToString(h.Value)})
 		}
+		var valueB64 *string
+		if record.Value != nil {
+			value := base64.StdEncoding.EncodeToString(record.Value)
+			valueB64 = &value
+		}
 		result = append(result, recordObservation{
 			Partition: record.Partition, OffsetRel: record.Offset - start, Headers: headers,
-			KeyB64: base64.StdEncoding.EncodeToString(record.Key), ValueB64: base64.StdEncoding.EncodeToString(record.Value),
+			KeyB64: base64.StdEncoding.EncodeToString(record.Key), ValueB64: valueB64,
 		})
 	}
 	return contract.Value{"kind": "kafka_records", "records": result}

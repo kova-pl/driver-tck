@@ -40,7 +40,7 @@ func describe() capabilities {
 			"pg":    {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel", "savepoint", "pipeline", "listen_notify"}},
 			"redis": {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel", "multi_exec", "blpop", "eval", "subscribe"}},
 			"mysql": {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel", "caching_sha2", "multi_result_set", "prepare_loop"}},
-			"kafka": {"active", []string{"produce", "consume", "commit", "idempotent", "tls", "sentinel"}},
+			"kafka": {"active", []string{"produce", "consume", "commit", "idempotent", "tls", "sentinel", "compression", "tombstone"}},
 		},
 	}
 }
