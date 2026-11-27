@@ -1,0 +1,191 @@
+schema_version: '1.0'
+id: pg.real_concurrent_deadlock.01
+description: Form a real PostgreSQL lock cycle and recover both sessions after the selected victim receives SQLSTATE
+  40P01.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+target:
+  timeout_ms: 7500
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+  - name: victim
+    steps:
+    - id: victim_connect
+      op: connect
+    - id: victim_name
+      op: pg.exec
+      sql: SET application_name = '${namespace}_victim'
+    - id: victim_deadline
+      op: pg.exec
+      sql: SET deadlock_timeout = '100ms'
+    - id: victim_begin
+      op: pg.begin
+    - id: victim_first
+      op: pg.query
+      sql: SELECT pg_advisory_xact_lock(hashtext('${namespace}'), 1)
+    - id: victim_wait
+      op: pg.exec
+      sql: |-
+        DO $$
+        DECLARE expires timestamptz := clock_timestamp() + interval '5 seconds';
+        BEGIN
+          LOOP
+            PERFORM pg_stat_clear_snapshot();
+            EXIT WHEN EXISTS (
+              SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid
+              WHERE a.application_name = '${namespace}_survivor' AND l.locktype = 'advisory' AND l.granted IS FALSE
+            );
+            IF clock_timestamp() >= expires THEN
+              RAISE EXCEPTION 'peer advisory lock did not reach the required state';
+            END IF;
+            PERFORM pg_sleep(0.01);
+          END LOOP;
+        END $$
+    - id: victim_cycle
+      op: pg.query
+      sql: SELECT pg_advisory_xact_lock(hashtext('${namespace}'), 2)
+    - id: victim_rollback
+      op: pg.rollback
+    - id: victim_sentinel
+      op: pg.sentinel
+      token: keel_sync_ok
+    - id: victim_close
+      op: close
+    expected:
+    - id: victim_name
+      outcome: ok
+      conn_alive_after: true
+    - id: victim_deadline
+      outcome: ok
+      conn_alive_after: true
+    - id: victim_begin
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: victim_first
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: victim_wait
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: victim_cycle
+      outcome: err
+      error_category: server_rejected
+      conn_alive_after: true
+      protocol_code: 40P01
+      tx_status: failed_tx
+    - id: victim_rollback
+      outcome: ok
+      conn_alive_after: true
+      tx_status: idle
+    - id: victim_sentinel
+      outcome: ok
+      conn_alive_after: true
+      tx_status: idle
+  - name: survivor
+    steps:
+    - id: survivor_connect
+      op: connect
+    - id: survivor_name
+      op: pg.exec
+      sql: SET application_name = '${namespace}_survivor'
+    - id: survivor_deadline
+      op: pg.exec
+      sql: SET deadlock_timeout = '10s'
+    - id: survivor_begin
+      op: pg.begin
+    - id: survivor_first
+      op: pg.query
+      sql: SELECT pg_advisory_xact_lock(hashtext('${namespace}'), 2)
+    - id: survivor_wait
+      op: pg.exec
+      sql: |-
+        DO $$
+        DECLARE expires timestamptz := clock_timestamp() + interval '5 seconds';
+        BEGIN
+          LOOP
+            PERFORM pg_stat_clear_snapshot();
+            EXIT WHEN EXISTS (
+              SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid
+              WHERE a.application_name = '${namespace}_victim' AND l.locktype = 'advisory' AND l.granted IS TRUE
+            );
+            IF clock_timestamp() >= expires THEN
+              RAISE EXCEPTION 'peer advisory lock did not reach the required state';
+            END IF;
+            PERFORM pg_sleep(0.01);
+          END LOOP;
+        END $$
+    - id: survivor_cycle
+      op: pg.query
+      sql: SELECT pg_advisory_xact_lock(hashtext('${namespace}'), 1)
+    - id: survivor_commit
+      op: pg.commit
+    - id: survivor_sentinel
+      op: pg.sentinel
+      token: keel_sync_ok
+    - id: survivor_close
+      op: close
+    expected:
+    - id: survivor_name
+      outcome: ok
+      conn_alive_after: true
+    - id: survivor_deadline
+      outcome: ok
+      conn_alive_after: true
+    - id: survivor_begin
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_first
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_wait
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_cycle
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_commit
+      outcome: ok
+      conn_alive_after: true
+      tx_status: idle
+    - id: survivor_sentinel
+      outcome: ok
+      conn_alive_after: true
+      tx_status: idle
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

@@ -1,0 +1,55 @@
+schema_version: '1.0'
+id: pg.real_tls_scram.01
+description: Require TLS and SCRAM against PostgreSQL 17 and verify encryption from the current backend.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+  tls: true
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: ssl_status
+  op: pg.query
+  sql: SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: ssl_status
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - ssl
+    rows:
+    - - kind: text
+        val: t
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

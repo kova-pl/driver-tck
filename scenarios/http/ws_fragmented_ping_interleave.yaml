@@ -1,0 +1,35 @@
+schema_version: '1.0'
+id: http.ws_fragmented_ping_interleave.01
+description: Reassemble fragmented WebSocket replies while answering an interleaved Ping.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.ws_fragmented_ping_interleave
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: exchange
+  op: http.ws_exchange
+  path: /ws
+  expect_ping: true
+  close_code: 1000
+  messages:
+  - kind: text
+    val: echo 世界
+- id: close
+  op: close
+expected:
+- id: exchange
+  outcome: ok
+  value:
+    kind: ws_messages
+    messages:
+    - kind: text
+      val: fragmented 猫🚀
+    pongs: 1
+    close_code: 1000

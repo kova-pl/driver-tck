@@ -1,0 +1,46 @@
+schema_version: '1.0'
+id: http.https_go_client_keel_server.01
+description: Keep one verified TLS connection across requests from the Go client to the Keel server.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: keel
+  tls: true
+runners:
+- go
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: echo
+  op: http.request
+  method: GET
+  path: /echo?k=v
+  headers:
+  - name: X-TCK-Echo
+    value: tls
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=
+- id: echo
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: GET /echo?k=v|tls
+    body_b64: R0VUIC9lY2hvP2s9dnx0bHM=

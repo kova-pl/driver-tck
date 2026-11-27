@@ -1,0 +1,214 @@
+schema_version: '1.0'
+id: redis.real_resp3_tracking_push.01
+description: Collect the exact RESP3 tracking invalidation caused by a second Redis connection.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+  setup:
+  - id: seed_tracking
+    op: redis.set
+    key: ${namespace}:tracking
+    value: initial
+runners:
+- keel
+- go
+target:
+  protocol_version: 3
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+  - name: tracker
+    steps:
+    - id: tracker_connect
+      op: connect
+    - id: enable_tracking
+      op: redis.command
+      args:
+      - kind: text
+        val: CLIENT
+      - kind: text
+        val: TRACKING
+      - kind: text
+        val: 'ON'
+    - id: read_tracked
+      op: redis.get
+      key: ${namespace}:tracking
+    - id: tracker_ready
+      op: redis.command
+      args:
+      - kind: text
+        val: LPUSH
+      - kind: text
+        val: ${namespace}:tracking_ready
+      - kind: text
+        val: ready
+    - id: wait_invalidation
+      op: redis.blpop
+      keys:
+      - ${namespace}:tracking_changed
+      timeout_sec: 3
+    - id: drain_push
+      op: redis.take_pushes
+    - id: drain_empty
+      op: redis.take_pushes
+    - id: disable_tracking
+      op: redis.command
+      args:
+      - kind: text
+        val: CLIENT
+      - kind: text
+        val: TRACKING
+      - kind: text
+        val: 'OFF'
+    - id: read_changed
+      op: redis.get
+      key: ${namespace}:tracking
+    - id: cleanup_tracking
+      op: redis.del
+      key: ${namespace}:tracking
+    - id: tracker_sentinel
+      op: redis.sentinel
+      token: keel_sync_ok
+    - id: tracker_close
+      op: close
+    expected:
+    - id: enable_tracking
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: OK
+    - id: read_tracked
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: initial
+    - id: tracker_ready
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: wait_invalidation
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: array
+        items:
+        - kind: text
+          val: ${namespace}:tracking_changed
+        - kind: text
+          val: changed
+    - id: drain_push
+      outcome: ok
+      conn_alive_after: true
+      pushes:
+      - kind: array
+        items:
+        - kind: text
+          val: invalidate
+        - kind: array
+          items:
+          - kind: text
+            val: ${namespace}:tracking
+    - id: drain_empty
+      outcome: ok
+      conn_alive_after: true
+      pushes: []
+    - id: disable_tracking
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: OK
+    - id: read_changed
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: changed
+    - id: cleanup_tracking
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: tracker_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: keel_sync_ok
+  - name: changer
+    steps:
+    - id: changer_connect
+      op: connect
+    - id: wait_for_read
+      op: redis.blpop
+      keys:
+      - ${namespace}:tracking_ready
+      timeout_sec: 3
+    - id: invalidate
+      op: redis.set
+      key: ${namespace}:tracking
+      value: changed
+    - id: release_tracker
+      op: redis.command
+      args:
+      - kind: text
+        val: LPUSH
+      - kind: text
+        val: ${namespace}:tracking_changed
+      - kind: text
+        val: changed
+    - id: changer_sentinel
+      op: redis.sentinel
+      token: keel_sync_ok
+    - id: changer_close
+      op: close
+    expected:
+    - id: wait_for_read
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: array
+        items:
+        - kind: text
+          val: ${namespace}:tracking_ready
+        - kind: text
+          val: ready
+    - id: invalidate
+      outcome: ok
+      conn_alive_after: true
+    - id: release_tracker
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: changer_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: keel_sync_ok
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

@@ -1,0 +1,103 @@
+schema_version: '1.0'
+id: pg.real_type_matrix.01
+description: Preserve PostgreSQL 17 numeric extremes, binary values, structured data, and UTF-8 text.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: utc
+  op: pg.exec
+  sql: SET TIME ZONE 'UTC'
+- id: hex_mode
+  op: pg.exec
+  sql: SET bytea_output = 'hex'
+- id: matrix
+  op: pg.query
+  sql: |-
+    SELECT '-9223372036854775808'::int8 AS min_i8, '9223372036854775807'::int8 AS max_i8,
+           12345678901234567890.0123456789::numeric AS precise, 'NaN'::float8 AS nan,
+           'Infinity'::float8 AS pos_inf, '-Infinity'::float8 AS neg_inf,
+           decode('610062ff', 'hex') AS binary,
+           '2026-01-02 03:04:05.123456+00'::timestamptz AS instant,
+           '{"city":"東京","ok":true}'::jsonb AS document,
+           '12345678-90ab-cdef-1234-567890abcdef'::uuid AS identifier,
+           ARRAY[1, NULL, -3]::int[] AS numbers, 'naïve 東京 🙂'::text AS utf8
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: utc
+  outcome: ok
+  conn_alive_after: true
+- id: hex_mode
+  outcome: ok
+  conn_alive_after: true
+- id: matrix
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - min_i8
+    - max_i8
+    - precise
+    - nan
+    - pos_inf
+    - neg_inf
+    - binary
+    - instant
+    - document
+    - identifier
+    - numbers
+    - utf8
+    rows:
+    - - kind: text
+        val: '-9223372036854775808'
+      - kind: text
+        val: '9223372036854775807'
+      - kind: text
+        val: '12345678901234567890.0123456789'
+      - kind: text
+        val: NaN
+      - kind: text
+        val: Infinity
+      - kind: text
+        val: -Infinity
+      - kind: text
+        val: \x610062ff
+      - kind: text
+        val: '2026-01-02 03:04:05.123456+00'
+      - kind: text
+        val: '{"ok": true, "city": "東京"}'
+      - kind: text
+        val: 12345678-90ab-cdef-1234-567890abcdef
+      - kind: text
+        val: '{1,NULL,-3}'
+      - kind: text
+        val: naïve 東京 🙂
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

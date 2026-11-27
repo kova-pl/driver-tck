@@ -1,0 +1,129 @@
+schema_version: '1.0'
+id: redis.real_eval_lua_and_large_bulk.01
+description: Run Lua with a binary argument, verify a large bulk reply, and recover from NOSCRIPT before reading
+  a ZSet infinity.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+target:
+  protocol_version: 3
+steps:
+- id: connect
+  op: connect
+- id: noscript
+  op: redis.command
+  args:
+  - kind: text
+    val: EVALSHA
+  - kind: text
+    val: '0000000000000000000000000000000000000000'
+  - kind: text
+    val: '0'
+- id: store
+  op: redis.eval
+  keys:
+  - ${namespace}:large_blob
+  args:
+  - kind: bytes_b64
+    val: YQBiDQpj/w==
+  script: |-
+    local payload = string.rep(ARGV[1], 8192)
+    redis.call('SET', KEYS[1], payload)
+    return redis.sha1hex(payload)
+- id: read
+  op: redis.get_bytes
+  key: ${namespace}:large_blob
+- id: length
+  op: redis.command
+  args:
+  - kind: text
+    val: STRLEN
+  - kind: text
+    val: ${namespace}:large_blob
+- id: add_infinity
+  op: redis.command
+  args:
+  - kind: text
+    val: ZADD
+  - kind: text
+    val: ${namespace}:scores
+  - kind: text
+    val: +inf
+  - kind: text
+    val: edge
+- id: get_infinity
+  op: redis.command
+  args:
+  - kind: text
+    val: ZSCORE
+  - kind: text
+    val: ${namespace}:scores
+  - kind: text
+    val: edge
+- id: del_blob
+  op: redis.del
+  key: ${namespace}:large_blob
+- id: del_scores
+  op: redis.del
+  key: ${namespace}:scores
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: noscript
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+- id: store
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: feffdd749942235843fe6878fd1393554a4f7720
+- id: read
+  outcome: ok
+  conn_alive_after: true
+- id: length
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: int
+    val: 57344
+- id: add_infinity
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: int
+    val: 1
+- id: get_infinity
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: double
+    val: inf
+- id: del_blob
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: int
+    val: 1
+- id: del_scores
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: int
+    val: 1
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

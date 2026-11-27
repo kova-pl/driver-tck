@@ -1,0 +1,48 @@
+schema_version: '1.0'
+id: http.expect_100_continue.01
+description: Wait for 100 Continue before sending the request body and read the final response.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.expect_100_continue
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: upload
+  op: http.request
+  method: POST
+  path: /echo-body
+  content_type: text/plain
+  headers:
+  - name: Expect
+    value: 100-continue
+  body: continue-body
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: close
+  op: close
+expected:
+- id: upload
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=

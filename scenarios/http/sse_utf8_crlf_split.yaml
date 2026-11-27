@@ -1,0 +1,39 @@
+schema_version: '1.0'
+id: http.sse_utf8_crlf_split.01
+description: Read UTF-8 Server-Sent Events when code points and CRLF pairs span response fragments.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.sse_utf8_crlf_split
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: events
+  op: http.sse_stream
+  path: /sse
+  max_events: 3
+- id: close
+  op: close
+expected:
+- id: events
+  outcome: ok
+  value:
+    kind: sse_events
+    events:
+    - event: greeting
+      id: '1'
+      data: "Keel 猫\nlaunch 🚀"
+      retry: 1500
+    - event: message
+      id: '2'
+      data: second
+      retry: -1
+    - event: done
+      id: '3'
+      data: third
+      retry: -1

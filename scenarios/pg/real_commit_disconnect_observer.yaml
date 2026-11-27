@@ -1,0 +1,72 @@
+schema_version: '1.0'
+id: pg.real_commit_disconnect_observer.01
+description: Lose the COMMIT reply to a downstream TCP reset and verify the durable row from a fresh connection.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+  setup:
+  - id: setup_table
+    op: pg.exec
+    sql: CREATE TABLE ${namespace}_pg_commit (id integer PRIMARY KEY)
+  fault:
+    type: reset_peer
+    stream: downstream
+    attributes:
+      timeout: 0
+  fault_after_step: commit
+  post_check:
+  - id: observe
+    op: pg.query
+    sql: SELECT id FROM ${namespace}_pg_commit ORDER BY id
+  - id: cleanup
+    op: pg.exec
+    sql: DROP TABLE ${namespace}_pg_commit
+  post_check_expected:
+  - id: observe
+    outcome: ok
+    conn_alive_after: true
+    tx_status: idle
+    value:
+      kind: rows
+      command_tag: SELECT 1
+      affected_rows: 0
+      columns:
+      - id
+      rows:
+      - - kind: text
+          val: '1'
+  - id: cleanup
+    outcome: ok
+    conn_alive_after: true
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: begin
+  op: pg.begin
+- id: insert
+  op: pg.exec
+  sql: INSERT INTO ${namespace}_pg_commit VALUES (1)
+- id: commit
+  op: pg.commit
+- id: close
+  op: close
+expected:
+- id: begin
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: insert
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: commit
+  outcome: err
+  error_category: transport_error
+  conn_alive_after: false
+  tx_status: none

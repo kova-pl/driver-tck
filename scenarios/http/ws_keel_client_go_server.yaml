@@ -1,0 +1,38 @@
+schema_version: '1.0'
+id: http.ws_keel_client_go_server.01
+description: Round-trip WebSocket text and binary data from the Keel client through the Go server.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: go
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: exchange
+  op: http.ws_exchange
+  path: /ws
+  expect_ping: true
+  close_code: 1000
+  messages:
+  - kind: text
+    val: echo 世界
+  - kind: binary
+    val: YQBi/w==
+- id: close
+  op: close
+expected:
+- id: exchange
+  outcome: ok
+  value:
+    kind: ws_messages
+    messages:
+    - kind: text
+      val: echo 世界
+    - kind: binary
+      val: YQBi/w==
+    pongs: 1
+    close_code: 1000

@@ -1,0 +1,25 @@
+schema_version: '1.0'
+id: pg.real_auth_failures.01
+description: Reject an invalid password during PostgreSQL SCRAM authentication.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+target:
+  password: wrong-tck-password
+steps:
+- id: connect
+  op: connect
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: err
+  error_category: auth_failed
+  conn_alive_after: false
+  protocol_code: 28P01

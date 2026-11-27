@@ -1,0 +1,84 @@
+schema_version: '1.0'
+id: pg.real_listen_notify_interleave.01
+description: Deliver a self-notification at commit while also handling a NoticeResponse and a following query.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: listen
+  op: pg.listen
+  channel: ${namespace}_events
+- id: begin
+  op: pg.begin
+- id: notify
+  op: pg.notify
+  channel: ${namespace}_events
+  payload: notice payload 東京
+- id: notice
+  op: pg.exec
+  sql: DO $$ BEGIN RAISE NOTICE 'tck notice'; END $$
+- id: commit
+  op: pg.commit
+- id: query
+  op: pg.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: listen
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: begin
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: notify
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: notice
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: commit
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: query
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - n
+    rows:
+    - - kind: text
+        val: '1'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

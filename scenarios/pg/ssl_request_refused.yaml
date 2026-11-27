@@ -1,0 +1,25 @@
+schema_version: '1.0'
+id: pg.ssl_request_refused.01
+description: Require SSL and reject an SSLRequest refusal without falling back to plaintext.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.ssl_request_refused
+  tls: true
+runners:
+- keel
+- go
+target:
+  tls: true
+steps:
+- id: connect
+  op: connect
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: err
+  error_category: tls_error
+  conn_alive_after: false

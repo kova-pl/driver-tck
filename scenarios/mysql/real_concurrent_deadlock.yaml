@@ -1,0 +1,255 @@
+schema_version: '1.0'
+id: mysql.real_concurrent_deadlock.01
+description: Force an InnoDB lock cycle and verify the smaller transaction gets error 1213 while the survivor
+  commits.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+  setup:
+  - id: setup_table
+    op: mysql.exec
+    sql: CREATE TABLE ${namespace}_mysql_deadlock (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB
+  - id: seed
+    op: mysql.exec
+    sql: INSERT INTO ${namespace}_mysql_deadlock VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)
+  post_check:
+  - id: observe
+    op: mysql.query
+    sql: SELECT id, v FROM ${namespace}_mysql_deadlock ORDER BY id
+  - id: cleanup
+    op: mysql.exec
+    sql: DROP TABLE ${namespace}_mysql_deadlock
+  post_check_expected:
+  - id: observe
+    outcome: ok
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns:
+      - id
+      - v
+      rows:
+      - - kind: text
+          val: '1'
+        - kind: text
+          val: '2'
+      - - kind: text
+          val: '2'
+        - kind: text
+          val: '2'
+      - - kind: text
+          val: '3'
+        - kind: text
+          val: '2'
+      - - kind: text
+          val: '4'
+        - kind: text
+          val: '2'
+      - - kind: text
+          val: '5'
+        - kind: text
+          val: '2'
+  - id: cleanup
+    outcome: ok
+    conn_alive_after: true
+runners:
+- keel
+- go
+target:
+  timeout_ms: 8000
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+  - name: victim
+    steps:
+    - id: victim_connect
+      op: connect
+    - id: victim_begin
+      op: mysql.begin
+    - id: victim_first
+      op: mysql.exec
+      sql: UPDATE ${namespace}_mysql_deadlock SET v = v + 1 WHERE id = 1
+    - id: victim_ready
+      op: mysql.query
+      sql: SELECT GET_LOCK('${namespace}_victim', 0) AS ready
+    - id: victim_wait
+      op: mysql.query
+      sql: |-
+        WITH RECURSIVE barrier AS (
+          SELECT 0 AS attempt, IS_USED_LOCK('${namespace}_survivor') IS NOT NULL AS ready
+          UNION ALL
+          SELECT attempt + 1, IF(SLEEP(0.01) = 0, IS_USED_LOCK('${namespace}_survivor') IS NOT NULL, 0)
+          FROM barrier WHERE ready = 0 AND attempt < 500
+        )
+        SELECT MAX(ready) AS ready FROM barrier
+    - id: victim_cycle
+      op: mysql.exec
+      sql: UPDATE ${namespace}_mysql_deadlock SET v = v + 1 WHERE id = 2
+    - id: victim_sentinel
+      op: mysql.sentinel
+      token: keel_sync_ok
+    - id: victim_close
+      op: close
+    expected:
+    - id: victim_begin
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: victim_first
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: victim_ready
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - ready
+        rows:
+        - - kind: text
+            val: '1'
+    - id: victim_wait
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - ready
+        rows:
+        - - kind: text
+            val: '1'
+    - id: victim_cycle
+      outcome: err
+      error_category: server_rejected
+      conn_alive_after: true
+      protocol_code: '1213'
+      tx_status: idle
+    - id: victim_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - sentinel
+        rows:
+        - - kind: text
+            val: keel_sync_ok
+  - name: survivor
+    steps:
+    - id: survivor_connect
+      op: connect
+    - id: survivor_begin
+      op: mysql.begin
+    - id: survivor_first
+      op: mysql.exec
+      sql: UPDATE ${namespace}_mysql_deadlock SET v = v + 2 WHERE id BETWEEN 2 AND 5
+    - id: survivor_ready
+      op: mysql.query
+      sql: SELECT GET_LOCK('${namespace}_survivor', 0) AS ready
+    - id: survivor_wait
+      op: mysql.query
+      sql: |-
+        WITH RECURSIVE barrier AS (
+          SELECT 0 AS attempt, IS_USED_LOCK('${namespace}_victim') IS NOT NULL AS ready
+          UNION ALL
+          SELECT attempt + 1, IF(SLEEP(0.01) = 0, IS_USED_LOCK('${namespace}_victim') IS NOT NULL, 0)
+          FROM barrier WHERE ready = 0 AND attempt < 500
+        )
+        SELECT MAX(ready) AS ready FROM barrier
+    - id: survivor_cycle
+      op: mysql.exec
+      sql: UPDATE ${namespace}_mysql_deadlock SET v = v + 2 WHERE id = 1
+    - id: survivor_commit
+      op: mysql.commit
+    - id: survivor_sentinel
+      op: mysql.sentinel
+      token: keel_sync_ok
+    - id: survivor_close
+      op: close
+    expected:
+    - id: survivor_begin
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_first
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_ready
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - ready
+        rows:
+        - - kind: text
+            val: '1'
+    - id: survivor_wait
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - ready
+        rows:
+        - - kind: text
+            val: '1'
+    - id: survivor_cycle
+      outcome: ok
+      conn_alive_after: true
+      tx_status: in_tx
+    - id: survivor_commit
+      outcome: ok
+      conn_alive_after: true
+      tx_status: idle
+    - id: survivor_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns:
+        - sentinel
+        rows:
+        - - kind: text
+            val: keel_sync_ok
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

@@ -1,0 +1,52 @@
+schema_version: '1.0'
+id: mysql.real_caching_sha2_tls.01
+description: Authenticate MySQL 8.4 with caching_sha2_password over verified TLS and run a query.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+  tls: true
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: mysql.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+- id: query
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - n
+    rows:
+    - - kind: text
+        val: '1'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

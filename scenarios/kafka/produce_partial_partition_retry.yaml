@@ -1,0 +1,46 @@
+schema_version: '1.0'
+id: kafka.produce_partial_partition_retry.01
+description: Retry the failed Kafka partition after a partial Produce response without duplicating the accepted
+  partition.
+protocol: kafka
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: kafka.produce_partial_partition_retry
+runners:
+- keel
+- go
+target:
+  timeout_ms: 10000
+steps:
+- id: connect
+  op: connect
+- id: produce
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: YQ==
+    val_b64: Zmlyc3Q=
+    headers: []
+  - key_b64: Yg==
+    val_b64: c2Vjb25k
+    headers: []
+- id: verify
+  op: kafka.consume
+  max_records: 3
+  timeout_ms: 3500
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: produce
+  outcome: ok
+  conn_alive_after: true
+- id: verify
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

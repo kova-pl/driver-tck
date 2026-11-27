@@ -1,0 +1,25 @@
+schema_version: '1.0'
+id: kafka.prefix_truncation_sweep.01
+description: Cut twelve prefixes across ApiVersions and Metadata responses and check Kafka connection cleanup.
+protocol: kafka
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: kafka.api_versions_and_metadata
+  sweep: prefix_truncation
+  sweep_points: 12
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

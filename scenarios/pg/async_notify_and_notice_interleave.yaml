@@ -1,0 +1,64 @@
+schema_version: '1.0'
+id: pg.async_notify_and_notice_interleave.01
+description: Keep query results and ReadyForQuery synchronized when an asynchronous notice and notification arrive.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.async_notify_and_notice_interleave
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: listen
+  op: pg.listen
+  channel: tck_events
+- id: query
+  op: pg.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: listen
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: query
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - n
+    rows:
+    - - kind: text
+        val: '1'
+  pushes:
+  - kind: array
+    items:
+    - kind: text
+      val: tck_events
+    - kind: text
+      val: wire notification
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

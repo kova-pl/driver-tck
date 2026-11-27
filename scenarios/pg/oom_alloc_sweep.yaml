@@ -1,0 +1,82 @@
+schema_version: '1.0'
+id: pg.oom_alloc_sweep.01
+description: Sweep twelve allocation failure points across PostgreSQL SCRAM startup and row decoding.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.scram_auth_and_query
+  sweep: oom_alloc
+  sweep_points: 12
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: simple
+  op: pg.query
+  sql: SELECT 7::bigint AS id, 'Keel 猫' AS name
+- id: extended
+  op: pg.query_params
+  sql: SELECT $1::text AS value, $2::text AS optional
+  params:
+  - kind: text
+    val: ''
+  - &id001
+    kind: 'null'
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: simple
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 2
+    affected_rows: 0
+    columns:
+    - id
+    - name
+    rows:
+    - - kind: text
+        val: '7'
+      - kind: text
+        val: Keel 猫
+    - - kind: text
+        val: '-9223372036854775808'
+      - *id001
+- id: extended
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - value
+    - optional
+    rows:
+    - - kind: text
+        val: ''
+      - *id001
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

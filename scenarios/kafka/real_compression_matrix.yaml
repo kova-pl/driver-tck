@@ -1,0 +1,107 @@
+schema_version: '1.0'
+id: kafka.real_compression_matrix.01
+description: Produce and fetch Redpanda batches encoded with gzip, Snappy, LZ4, and Zstandard.
+protocol: kafka
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: kafka
+runners:
+- keel
+- go
+target:
+  timeout_ms: 10000
+steps:
+- id: connect
+  op: connect
+- id: gzip
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: Y29kZWMta2V5
+    val_b64: Y29kZWM9Z3ppcCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCDmnbHkuqw=
+    headers: &id001
+    - k: codec
+      v_b64: Z3ppcA==
+  compression: gzip
+- id: snappy
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: Y29kZWMta2V5
+    val_b64: Y29kZWM9c25hcHB5IGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIOadseS6rA==
+    headers: &id002
+    - k: codec
+      v_b64: c25hcHB5
+  compression: snappy
+- id: lz4
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: Y29kZWMta2V5
+    val_b64: Y29kZWM9bHo0IGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIOadseS6rA==
+    headers: &id003
+    - k: codec
+      v_b64: bHo0
+  compression: lz4
+- id: zstd
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: Y29kZWMta2V5
+    val_b64: Y29kZWM9enN0ZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCDmnbHkuqw=
+    headers: &id004
+    - k: codec
+      v_b64: enN0ZA==
+  compression: zstd
+- id: verify
+  op: kafka.consume
+  max_records: 4
+  timeout_ms: 3500
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: gzip
+  outcome: ok
+  conn_alive_after: true
+- id: snappy
+  outcome: ok
+  conn_alive_after: true
+- id: lz4
+  outcome: ok
+  conn_alive_after: true
+- id: zstd
+  outcome: ok
+  conn_alive_after: true
+- id: verify
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: Y29kZWMta2V5
+      val_b64: Y29kZWM9Z3ppcCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCDmnbHkuqw=
+      headers: *id001
+      partition: 0
+      offset_rel: 0
+    - key_b64: Y29kZWMta2V5
+      val_b64: Y29kZWM9c25hcHB5IGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIOadseS6rA==
+      headers: *id002
+      partition: 0
+      offset_rel: 1
+    - key_b64: Y29kZWMta2V5
+      val_b64: Y29kZWM9bHo0IGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIGNvbXByZXNzaWJsZSBwYXlsb2FkIOadseS6rA==
+      headers: *id003
+      partition: 0
+      offset_rel: 2
+    - key_b64: Y29kZWMta2V5
+      val_b64: Y29kZWM9enN0ZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCBjb21wcmVzc2libGUgcGF5bG9hZCDmnbHkuqw=
+      headers: *id004
+      partition: 0
+      offset_rel: 3
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

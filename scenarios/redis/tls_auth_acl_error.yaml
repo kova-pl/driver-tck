@@ -1,0 +1,51 @@
+schema_version: '1.0'
+id: redis.tls_auth_acl_error.01
+description: Negotiate TLS, reject wrong credentials and an ACL-denied write, then reuse the authenticated socket.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.tls_auth_acl_error
+  tls: true
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: wrong
+  op: redis.auth
+  user: tck_ro
+  password: wrong-tck-password
+- id: auth
+  op: redis.auth
+  user: default
+  password: tck
+- id: denied
+  op: redis.set
+  key: acl
+  value: denied
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: wrong
+  outcome: err
+  error_category: auth_failed
+  conn_alive_after: true
+- id: auth
+  outcome: ok
+  conn_alive_after: true
+- id: denied
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

@@ -1,0 +1,58 @@
+schema_version: '1.0'
+id: mysql.real_multi_result_set.01
+description: Collect the ordered result sets of a compound MySQL query and reuse the same session.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: results
+  op: mysql.multi_query
+  sql: SELECT 1 AS n; SELECT 'second' AS value
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: results
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: result_sets
+    sets:
+    - kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns:
+      - n
+      rows:
+      - - kind: text
+          val: '1'
+    - kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns:
+      - value
+      rows:
+      - - kind: text
+          val: second
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

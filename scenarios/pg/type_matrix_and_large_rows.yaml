@@ -1,0 +1,45 @@
+schema_version: '1.0'
+id: pg.type_matrix_and_large_rows.01
+description: Decode 250 PostgreSQL rows with numeric extremes, binary data, UTF-8, and nulls before a sentinel.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.type_matrix_and_large_rows
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: matrix
+  op: pg.query
+  sql: |-
+    SELECT '-9223372036854775808'::int8 AS min_i64, '9223372036854775807'::int8 AS max_i64,
+           1234567890.0123456789::numeric AS decimal, 'NaN'::float8 AS float8,
+           decode('00ff0d0a', 'hex') AS payload, '猫🚀'::text AS utf8,
+           NULL::text AS nullable, row_no::int8
+    FROM generate_series(1, 250) AS row_no
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: matrix
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

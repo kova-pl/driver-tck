@@ -1,0 +1,32 @@
+schema_version: '1.0'
+id: mysql.prefix_truncation_sweep.01
+description: Cut twelve prefixes across MySQL authentication and result packets and check connection cleanup.
+protocol: mysql
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: mysql.handshake_and_query
+  sweep: prefix_truncation
+  sweep_points: 12
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: mysql.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: query
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

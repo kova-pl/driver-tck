@@ -1,0 +1,55 @@
+schema_version: '1.0'
+id: pg.tls_scram_ok.01
+description: Complete the PostgreSQL SSLRequest and SCRAM exchange before querying on the TLS session.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.tls_scram_ok
+  tls: true
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: pg.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+- id: query
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - n
+    rows:
+    - - kind: text
+        val: '1'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

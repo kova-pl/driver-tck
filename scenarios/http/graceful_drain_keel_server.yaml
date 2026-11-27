@@ -1,0 +1,42 @@
+schema_version: '1.0'
+id: http.graceful_drain_keel_server.01
+description: Complete a slow in-flight HTTP request during graceful Keel server shutdown.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: keel
+  graceful_drain: true
+runners:
+- go
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: drain
+  op: http.request
+  method: GET
+  path: /slow-drain
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=
+- id: drain
+  outcome: ok
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: drained
+    body_b64: ZHJhaW5lZA==

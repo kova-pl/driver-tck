@@ -1,0 +1,66 @@
+schema_version: '1.0'
+id: kafka.real_tombstone_null_value.01
+description: Distinguish null Kafka tombstones from zero-length values and preserve partition order.
+protocol: kafka
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: kafka
+runners:
+- keel
+- go
+target:
+  timeout_ms: 10000
+steps:
+- id: connect
+  op: connect
+- id: produce
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: c2FtZS1rZXk=
+    val_b64: cHJlc2VudA==
+    headers: &id001 []
+  - key_b64: c2FtZS1rZXk=
+    val_b64: ''
+    headers: &id002 []
+  - key_b64: c2FtZS1rZXk=
+    val_b64: null
+    headers: &id003 []
+- id: verify
+  op: kafka.consume
+  max_records: 3
+  timeout_ms: 3500
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: produce
+  outcome: ok
+  conn_alive_after: true
+- id: verify
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: c2FtZS1rZXk=
+      val_b64: cHJlc2VudA==
+      headers: *id001
+      partition: 0
+      offset_rel: 0
+    - key_b64: c2FtZS1rZXk=
+      val_b64: ''
+      headers: *id002
+      partition: 0
+      offset_rel: 1
+    - key_b64: c2FtZS1rZXk=
+      val_b64: null
+      headers: *id003
+      partition: 0
+      offset_rel: 2
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

@@ -1,0 +1,66 @@
+schema_version: '1.0'
+id: http.real_multi_cookie_304.01
+description: Read both Nginx Set-Cookie fields in order and keep the session synchronized across 304.
+protocol: http
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: http
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: cookies
+  op: http.request
+  method: GET
+  path: /multi-cookie
+  headers_wanted:
+  - set-cookie
+- id: not_modified
+  op: http.request
+  method: GET
+  path: /status/304
+  headers_wanted:
+  - set-cookie
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: close
+  op: close
+expected:
+- id: cookies
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=
+    headers:
+    - name: set-cookie
+      value: a=1; Path=/
+    - name: set-cookie
+      value: b=2; Path=/
+- id: not_modified
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 304
+    content_type: ''
+    body: ''
+    body_b64: ''
+    headers: []
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=

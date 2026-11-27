@@ -1,0 +1,77 @@
+schema_version: '1.0'
+id: pg.extended_pipeline_batch_error.01
+description: Drain a PostgreSQL pipeline after a mid-batch unique violation and reuse the synchronized session.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.extended_pipeline_batch_error
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: batch
+  op: pg.pipeline
+  queries:
+  - sql: SELECT $1::int8 AS n
+    params:
+    - kind: text
+      val: '1'
+  - sql: INSERT INTO tck_keys VALUES ($1::text)
+    params:
+    - kind: text
+      val: duplicate
+  - sql: SELECT $1::int8 AS n
+    params:
+    - kind: text
+      val: '3'
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: batch
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: pipeline
+    items:
+    - outcome: ok
+      error_category: none
+      value:
+        kind: rows
+        command_tag: SELECT 1
+        affected_rows: 0
+        columns:
+        - n
+        rows:
+        - - kind: text
+            val: '1'
+    - outcome: err
+      error_category: server_rejected
+      value:
+        kind: error
+        val: duplicate key value violates unique constraint
+    - outcome: err
+      error_category: server_rejected
+      value:
+        kind: error
+        val: pipeline query skipped after previous error
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

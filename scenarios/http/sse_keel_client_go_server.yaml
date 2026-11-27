@@ -1,0 +1,38 @@
+schema_version: '1.0'
+id: http.sse_keel_client_go_server.01
+description: Read three Server-Sent Events from the Go server with the Keel client.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: go
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: events
+  op: http.sse_stream
+  path: /sse
+  max_events: 3
+- id: close
+  op: close
+expected:
+- id: events
+  outcome: ok
+  value:
+    kind: sse_events
+    events:
+    - event: greeting
+      id: '1'
+      data: 你好
+      retry: 1000
+    - event: update
+      id: '2'
+      data: "première ligne\ndeuxième ligne"
+      retry: -1
+    - event: done
+      id: '3'
+      data: 完了
+      retry: -1

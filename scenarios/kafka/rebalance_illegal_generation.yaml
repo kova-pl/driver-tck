@@ -1,0 +1,61 @@
+schema_version: '1.0'
+id: kafka.rebalance_illegal_generation.01
+description: Recover group membership after ILLEGAL_GENERATION and commit the consumed offsets on the active generation.
+protocol: kafka
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: kafka.rebalance_illegal_generation
+runners:
+- keel
+- go
+target:
+  timeout_ms: 12000
+steps:
+- id: connect
+  op: connect
+- id: consume
+  op: kafka.consume
+  max_records: 3
+  timeout_ms: 3500
+- id: commit
+  op: kafka.commit
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: consume
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: a2V5
+      val_b64: Zmlyc3Q=
+      headers:
+      - k: source
+        v_b64: dGNr
+      partition: 0
+      offset_rel: 0
+    - key_b64: a2V5
+      val_b64: c2Vjb25k
+      headers:
+      - k: source
+        v_b64: dGNr
+      partition: 0
+      offset_rel: 1
+    - key_b64: a2V5
+      val_b64: dGhpcmQ=
+      headers:
+      - k: source
+        v_b64: dGNr
+      partition: 0
+      offset_rel: 2
+- id: commit
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

@@ -1,0 +1,43 @@
+schema_version: '1.0'
+id: redis.real_toxiproxy_timeout.01
+description: Delay authenticated Redis replies past the command deadline and close the stalled connection.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+  fault:
+    type: latency
+    stream: downstream
+    attributes:
+      latency: 3000
+      jitter: 0
+  fault_after_step: after 350ms
+runners:
+- keel
+- go
+target:
+  timeout_ms: 2200
+steps:
+- id: connect
+  op: connect
+- id: auth
+  op: redis.auth
+  user: default
+  password: tck
+- id: stalled
+  op: redis.blpop
+  keys:
+  - ${namespace}:never-pushed
+  timeout_sec: 1
+- id: close
+  op: close
+expected:
+- id: auth
+  outcome: ok
+  conn_alive_after: true
+- id: stalled
+  outcome: err
+  error_category: timeout
+  conn_alive_after: false

@@ -1,0 +1,88 @@
+schema_version: '1.0'
+id: kafka.real_two_consumer_sticky_rebalance.01
+description: Use two Redpanda consumers to exercise Cooperative Sticky assignment and consume from the shared
+  group after rebalance.
+protocol: kafka
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: kafka
+  profile: ha
+  setup:
+  - id: seed
+    op: kafka.produce
+    idempotent: true
+    records:
+    - key_b64: YQ==
+      val_b64: Zmlyc3QgYQ==
+      headers: []
+    - key_b64: Yg==
+      val_b64: Zmlyc3QgYg==
+      headers: []
+    - key_b64: YQ==
+      val_b64: c2Vjb25kIGE=
+      headers: []
+    - key_b64: Yg==
+      val_b64: c2Vjb25kIGI=
+      headers: []
+runners:
+- keel
+- go
+target:
+  timeout_ms: 20000
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+  - name: first
+    steps:
+    - id: first_connect
+      op: connect
+    - id: first_rebalance
+      op: kafka.rebalance_sync
+      role: first
+      barrier_file: /tmp/${namespace}_sticky_rebalance
+      expected_min_records: 1
+    - id: first_sentinel
+      op: kafka.sentinel
+    - id: first_close
+      op: close
+    expected:
+    - id: first_rebalance
+      outcome: ok
+      conn_alive_after: true
+    - id: first_sentinel
+      outcome: ok
+      conn_alive_after: true
+  - name: second
+    steps:
+    - id: second_connect
+      op: connect
+    - id: second_rebalance
+      op: kafka.rebalance_sync
+      role: second
+      barrier_file: /tmp/${namespace}_sticky_rebalance
+      expected_min_records: 1
+    - id: second_sentinel
+      op: kafka.sentinel
+    - id: second_close
+      op: close
+    expected:
+    - id: second_rebalance
+      outcome: ok
+      conn_alive_after: true
+    - id: second_sentinel
+      outcome: ok
+      conn_alive_after: true
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

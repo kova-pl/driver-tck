@@ -1,0 +1,61 @@
+schema_version: '1.0'
+id: redis.multi_exec_watch_abort.01
+description: Decode a null EXEC after a watched-key conflict and preserve the synchronized Redis connection.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.multi_exec_watch_abort
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: watch
+  op: redis.watch
+  keys:
+  - k
+- id: multi
+  op: redis.multi
+- id: queued
+  op: redis.command
+  args:
+  - kind: text
+    val: SET
+  - kind: text
+    val: k
+  - kind: text
+    val: v
+- id: abort
+  op: redis.exec
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: watch
+  outcome: ok
+  conn_alive_after: true
+- id: multi
+  outcome: ok
+  conn_alive_after: true
+- id: queued
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: QUEUED
+- id: abort
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: 'null'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

@@ -1,0 +1,47 @@
+schema_version: '1.0'
+id: http.oom_alloc_sweep.01
+description: Sweep ten allocation failure points while reading a fragmented chunked response.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.chunked_keepalive_fragmented
+  sweep: oom_alloc
+  sweep_points: 10
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: post
+  op: http.request
+  method: POST
+  path: /echo-body
+  content_type: text/plain
+  chunks:
+  - one
+  - two
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: close
+  op: close
+expected:
+- id: post
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: alphabetagamma
+    body_b64: YWxwaGFiZXRhZ2FtbWE=
+- id: sentinel
+  outcome: ok
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=

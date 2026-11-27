@@ -1,0 +1,207 @@
+schema_version: '1.0'
+id: redis.real_multi_exec_watch.01
+description: Use two Redis connections and list barriers to prove that a competing write aborts EXEC.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+  - name: watcher
+    steps:
+    - id: watcher_connect
+      op: connect
+    - id: watch
+      op: redis.watch
+      keys:
+      - ${namespace}:watched
+    - id: watch_ready
+      op: redis.command
+      args:
+      - kind: text
+        val: LPUSH
+      - kind: text
+        val: ${namespace}:watch_ready
+      - kind: text
+        val: ready
+    - id: change_confirmed
+      op: redis.blpop
+      keys:
+      - ${namespace}:watch_changed
+      timeout_sec: 3
+    - id: begin
+      op: redis.multi
+    - id: queued_write
+      op: redis.command
+      args:
+      - kind: text
+        val: SET
+      - kind: text
+        val: ${namespace}:watched
+      - kind: text
+        val: must-not-commit
+    - id: abort
+      op: redis.exec
+    - id: multi_after_abort
+      op: redis.multi
+    - id: queued_discard
+      op: redis.command
+      args:
+      - kind: text
+        val: SET
+      - kind: text
+        val: ${namespace}:watched
+      - kind: text
+        val: discarded
+    - id: discard
+      op: redis.discard
+    - id: read_writer_value
+      op: redis.get
+      key: ${namespace}:watched
+    - id: cleanup
+      op: redis.del
+      key: ${namespace}:watched
+    - id: watcher_sentinel
+      op: redis.sentinel
+      token: keel_sync_ok
+    - id: watcher_close
+      op: close
+    expected:
+    - id: watch
+      outcome: ok
+      conn_alive_after: true
+    - id: watch_ready
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: change_confirmed
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: array
+        items:
+        - kind: text
+          val: ${namespace}:watch_changed
+        - kind: text
+          val: changed
+    - id: begin
+      outcome: ok
+      conn_alive_after: true
+    - id: queued_write
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: QUEUED
+    - id: abort
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: 'null'
+    - id: multi_after_abort
+      outcome: ok
+      conn_alive_after: true
+    - id: queued_discard
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: QUEUED
+    - id: discard
+      outcome: ok
+      conn_alive_after: true
+    - id: read_writer_value
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: written
+    - id: cleanup
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: watcher_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: keel_sync_ok
+  - name: writer
+    steps:
+    - id: writer_connect
+      op: connect
+    - id: wait_for_watch
+      op: redis.blpop
+      keys:
+      - ${namespace}:watch_ready
+      timeout_sec: 3
+    - id: mutate
+      op: redis.set
+      key: ${namespace}:watched
+      value: written
+    - id: notify_watch
+      op: redis.command
+      args:
+      - kind: text
+        val: LPUSH
+      - kind: text
+        val: ${namespace}:watch_changed
+      - kind: text
+        val: changed
+    - id: writer_sentinel
+      op: redis.sentinel
+      token: keel_sync_ok
+    - id: writer_close
+      op: close
+    expected:
+    - id: wait_for_watch
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: array
+        items:
+        - kind: text
+          val: ${namespace}:watch_ready
+        - kind: text
+          val: ready
+    - id: mutate
+      outcome: ok
+      conn_alive_after: true
+    - id: notify_watch
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: int
+        val: 1
+    - id: writer_sentinel
+      outcome: ok
+      conn_alive_after: true
+      value:
+        kind: text
+        val: keel_sync_ok
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

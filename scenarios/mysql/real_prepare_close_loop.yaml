@@ -1,0 +1,43 @@
+schema_version: '1.0'
+id: mysql.real_prepare_close_loop.01
+description: Prepare, execute, and close fifty server-side MySQL statements on one connection.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: loop
+  op: mysql.prepare_loop
+  sql: SELECT ? AS value
+  iterations: 50
+  params:
+  - kind: text
+    val: prepared 東京
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: loop
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

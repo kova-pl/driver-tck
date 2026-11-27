@@ -1,0 +1,69 @@
+schema_version: '1.0'
+id: redis.real_blpop_timeout.01
+description: Read the null BLPOP timeout reply, then pop a queued element without reconnecting.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+target:
+  timeout_ms: 4000
+steps:
+- id: connect
+  op: connect
+- id: timeout
+  op: redis.blpop
+  keys:
+  - ${namespace}:blocking
+  timeout_sec: 1
+- id: push
+  op: redis.command
+  args:
+  - kind: text
+    val: LPUSH
+  - kind: text
+    val: ${namespace}:blocking
+  - kind: text
+    val: item
+- id: pop
+  op: redis.blpop
+  keys:
+  - ${namespace}:blocking
+  timeout_sec: 1
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: timeout
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: 'null'
+- id: push
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: int
+    val: 1
+- id: pop
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: array
+    items:
+    - kind: text
+      val: ${namespace}:blocking
+    - kind: text
+      val: item
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

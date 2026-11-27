@@ -1,0 +1,72 @@
+schema_version: '1.0'
+id: redis.soak_pipeline_leak.01
+description: Audit twenty Redis pipeline sessions for ordered replies, nulls, and resource cleanup.
+protocol: redis
+tier: soak
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+soak_rounds: 20
+steps:
+- id: connect
+  op: connect
+- id: round_trip
+  op: redis.pipeline
+  commands:
+  - - kind: text
+      val: INCR
+    - kind: text
+      val: ${namespace}:soak_counter
+  - - kind: text
+      val: GET
+    - kind: text
+      val: ${namespace}:soak_counter
+  - - kind: text
+      val: DEL
+    - kind: text
+      val: ${namespace}:soak_counter
+  - - kind: text
+      val: GET
+    - kind: text
+      val: ${namespace}:soak_counter
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: round_trip
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: pipeline
+    items:
+    - outcome: ok
+      error_category: none
+      value:
+        kind: int
+        val: 1
+    - outcome: ok
+      error_category: none
+      value:
+        kind: text
+        val: '1'
+    - outcome: ok
+      error_category: none
+      value:
+        kind: int
+        val: 1
+    - outcome: ok
+      error_category: none
+      value:
+        kind: 'null'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

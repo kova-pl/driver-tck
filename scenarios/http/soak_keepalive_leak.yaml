@@ -1,0 +1,60 @@
+schema_version: '1.0'
+id: http.soak_keepalive_leak.01
+description: Run concurrent keep-alive sessions over twenty-five rounds with resource auditing.
+protocol: http
+tier: soak
+driver_maturity: active
+fixture:
+  kind: compose
+  service: http
+runners:
+- keel
+- go
+concurrency:
+  workers: 4
+  mode: identical
+soak_rounds: 25
+steps:
+- id: connect
+  op: connect
+- id: get
+  op: http.request
+  method: GET
+  path: /healthz
+- id: head
+  op: http.request
+  method: HEAD
+  path: /healthz
+- id: sentinel
+  op: http.sentinel
+  path: /requests
+- id: close
+  op: close
+expected:
+- id: get
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=
+- id: head
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ''
+    body_b64: ''
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: '3'
+    body_b64: Mw==

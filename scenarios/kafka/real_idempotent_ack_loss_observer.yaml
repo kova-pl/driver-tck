@@ -1,0 +1,59 @@
+schema_version: '1.0'
+id: kafka.real_idempotent_ack_loss_observer.01
+description: Drop the Produce acknowledgement after append and independently verify one durable record.
+protocol: kafka
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: kafka
+  fault:
+    type: reset_peer
+    stream: downstream
+    attributes:
+      timeout: 0
+  fault_after_step: produce
+  post_check:
+  - id: observe
+    op: kafka.consume
+    max_records: 2
+    timeout_ms: 3500
+  post_check_expected:
+  - id: observe
+    outcome: ok
+    conn_alive_after: true
+    value:
+      kind: kafka_records
+      records:
+      - key_b64: YWNrLWxvc3M=
+        val_b64: c3RvcmVkIG9uY2U=
+        headers: &id001
+        - k: phase
+          v_b64: ZmF1bHQ=
+        partition: 0
+        offset_rel: 0
+runners:
+- keel
+- go
+target:
+  timeout_ms: 10000
+steps:
+- id: connect
+  op: connect
+- id: produce
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: YWNrLWxvc3M=
+    val_b64: c3RvcmVkIG9uY2U=
+    headers: *id001
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+- id: produce
+  outcome: err
+  error_category: transport_error
+  conn_alive_after: false

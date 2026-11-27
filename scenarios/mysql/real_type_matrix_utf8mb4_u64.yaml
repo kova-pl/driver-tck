@@ -1,0 +1,88 @@
+schema_version: '1.0'
+id: mysql.real_type_matrix_utf8mb4_u64.01
+description: Round-trip MySQL utf8mb4, unsigned 64-bit maximum, decimal, datetime, JSON, and BLOB.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: charset
+  op: mysql.exec
+  sql: SET NAMES utf8mb4
+- id: create
+  op: mysql.exec
+  sql: |-
+    CREATE TEMPORARY TABLE tck_types (
+      utf8 VARCHAR(32) CHARACTER SET utf8mb4, u64 BIGINT UNSIGNED,
+      exact_value DECIMAL(30,10), recorded_at DATETIME(6), document JSON, payload BLOB
+    )
+- id: write
+  op: mysql.exec
+  sql: |-
+    INSERT INTO tck_types VALUES
+    ('MySQL 🐬', 18446744073709551615, 12345678901234567890.1234567890,
+     '2026-01-02 03:04:05.123456', JSON_OBJECT('city', '東京'), X'610062ff')
+- id: read
+  op: mysql.query
+  sql: SELECT utf8, u64, exact_value, recorded_at, document, payload FROM tck_types
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: charset
+  outcome: ok
+  conn_alive_after: true
+- id: create
+  outcome: ok
+  conn_alive_after: true
+- id: write
+  outcome: ok
+  conn_alive_after: true
+- id: read
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - utf8
+    - u64
+    - exact_value
+    - recorded_at
+    - document
+    - payload
+    rows:
+    - - kind: text
+        val: MySQL 🐬
+      - kind: text
+        val: '18446744073709551615'
+      - kind: text
+        val: '12345678901234567890.1234567890'
+      - kind: text
+        val: '2026-01-02 03:04:05.123456'
+      - kind: text
+        val: '{"city": "東京"}'
+      - kind: bytes_b64
+        val: YQBi/w==
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok
