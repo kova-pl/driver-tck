@@ -232,7 +232,7 @@ class TwinTests(unittest.TestCase):
                     b"Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
                 )
                 self.assertEqual(self.http_head(stream, b"HTTP/1.1 100 Continue"), {})
-                client.sendall(b"3;part=1\r\na\x00b\r\n2\r\n\r\n\r\n0\r\nX-Request: done\r\n\r\n")
+                client.sendall(b"2;part=1\r\non\r\n4\r\netwo\r\n0\r\nX-Request: done\r\n\r\n")
                 headers = self.http_head(stream, b"HTTP/1.1 200 OK")
                 self.assertEqual(headers[b"transfer-encoding"], b"chunked")
                 self.assertEqual(headers[b"trailer"], b"X-TCK-Checksum")
@@ -243,6 +243,19 @@ class TwinTests(unittest.TestCase):
                 self.assertEqual(stream.readline(), b"X-TCK-Checksum: demo\r\n")
                 self.assertEqual(stream.readline(), b"\r\n")
                 self.http_sentinel(client, stream)
+
+    def test_http_chunked_rejects_wrong_target_or_body(self):
+        for path, chunks, assertion in (
+            (b"/wrong", b"", "http.request"),
+            (b"/echo-body", b"0\r\n\r\n", "http.chunked_body_received"),
+            (b"/echo-body", b"6\r\ntw oon\r\n0\r\n\r\n", "http.chunked_body_received"),
+        ):
+            with self.subTest(path=path, chunks=chunks):
+                with self.start("http.chunked_keepalive_fragmented", success=False) as (ready, trace):
+                    with self.connect(ready) as (client, _):
+                        client.sendall(b"POST " + path + b" HTTP/1.1\r\nHost: localhost\r\n"
+                                       b"Transfer-Encoding: chunked\r\n\r\n" + chunks)
+                self.assertEqual(trace["assertions"][-1]["name"], assertion)
 
     def test_http_head_and_interim(self):
         with self.start("http.head_and_1xx_boundary") as (ready, _):

@@ -21,7 +21,7 @@ def header_fields(peer, lines):
     return fields
 
 
-def request(peer, expected_method=None, expected_path=None, *, chunked=False):
+def request(peer, expected_method=None, expected_path=None, *, chunked_body=None):
     head = peer.read_until(b"\r\n\r\n", "HTTP request headers")
     request_line, *lines = head[:-4].split(CRLF)
     parts = request_line.split(b" ")
@@ -38,17 +38,19 @@ def request(peer, expected_method=None, expected_path=None, *, chunked=False):
     peer.check("http.host", len(headers.get(b"host", [])) == 1)
     encodings = [value.lower() for value in headers.get(b"transfer-encoding", [])]
     lengths = headers.get(b"content-length", [])
-    if chunked:
+    if chunked_body is not None:
         peer.check("http.chunked_request", encodings == [b"chunked"] and not lengths)
         if b"100-continue" in [value.lower() for value in headers.get(b"expect", [])]:
             peer.send(b"HTTP/1.1 100 Continue\r\n\r\n", "HTTP continue for POST")
-        read_chunks(peer)
+        body = read_chunks(peer)
+        peer.check("http.chunked_body_received", body == chunked_body,
+                   f"expected {chunked_body!r}, received {len(body)} bytes: {bytes(body[:64])!r}")
     else:
         peer.check("http.unframed_request_body", not encodings and lengths in ([], [b"0"]))
 
 
 def read_chunks(peer):
-    total = 0
+    body = bytearray()
     count = 0
     while True:
         line = peer.read_until(CRLF, "HTTP chunk size", limit=4096)
@@ -58,10 +60,10 @@ def read_chunks(peer):
         if size == 0:
             break
         count += 1
-        total += size
-        peer.check("http.chunk_request_limit", total <= 1024 * 1024 and count <= 1024)
+        peer.check("http.chunk_request_limit", len(body) + size <= 1024 * 1024 and count <= 1024)
         data = peer.read_exact(size + 2, "HTTP chunk data and CRLF")
         peer.check("http.chunk_terminator", data[-2:] == CRLF)
+        body.extend(data[:-2])
 
     trailer_size = 0
     while True:
@@ -71,7 +73,7 @@ def read_chunks(peer):
         trailer_size += len(line)
         peer.check("http.trailer_limit", trailer_size <= 65536)
         header_fields(peer, [line[:-2]])
-    peer.check("http.chunked_body_received", True, f"{total} bytes in {count} chunks")
+    return body
 
 
 def sentinel(peer):
@@ -82,7 +84,7 @@ def sentinel(peer):
 
 
 def chunked_keepalive_fragmented(peer):
-    request(peer, b"POST", chunked=True)
+    request(peer, b"POST", b"/echo-body", chunked_body=b"onetwo")
     peer.send(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"
         b"Trailer: X-TCK-Checksum\r\nConnection: keep-alive\r\n\r\n",
