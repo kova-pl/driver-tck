@@ -18,6 +18,7 @@ import time
 import unittest
 
 from wire_twins import Twin
+from wire_twins.cli import registry
 from wire_twins.tcp_fault import Peer, Trace, serve
 
 CLI = [sys.executable, "-m", "wire_twins.cli"]
@@ -59,11 +60,13 @@ TWIN_IDS = {
     "mysql.multi_result_set",
     "mysql.prepared_null_binary_rotation",
     "kafka.api_versions_and_metadata",
-}
-SPEC_TWIN_IDS = {
     "kafka.idempotent_duplicate_suppression",
     "kafka.ordered_headers",
     "kafka.rebalance_offset_commit",
+    "kafka.produce_partial_partition_retry",
+    "kafka.idempotent_ack_loss",
+    "kafka.rebalance_illegal_generation",
+    "kafka.ordered_headers_wire",
 }
 TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.tls_scram_ok", "redis.tls_auth_acl_error"}
 
@@ -142,27 +145,16 @@ class TwinTests(unittest.TestCase):
     def test_cli_list(self):
         result = subprocess.run(CLI + ["list", "--json"], capture_output=True, check=True, timeout=4)
         values = json.loads(result.stdout)
-        self.assertEqual({item["twin_id"] for item in values}, TWIN_IDS | SPEC_TWIN_IDS)
-        self.assertEqual(len(values), len(TWIN_IDS | SPEC_TWIN_IDS))
+        self.assertEqual({item["twin_id"] for item in values}, TWIN_IDS)
+        self.assertEqual(len(values), len(TWIN_IDS))
+        self.assertTrue(all(callable(twin.script) for twin in registry().values()))
         for item in values:
             fields = {"twin_id", "protocol", "description", "supports_go_oracle", "tls"}
-            if item["twin_id"] in SPEC_TWIN_IDS:
-                fields.add("status")
-                self.assertEqual(item["status"], "spec_ready")
-                self.assertFalse(item["supports_go_oracle"])
             self.assertEqual(set(item), fields)
             self.assertEqual(item["protocol"], item["twin_id"].split(".")[0])
             self.assertIs(type(item["supports_go_oracle"]), bool)
             self.assertIs(item["tls"], item["twin_id"] in TLS_TWIN_IDS)
             self.assertTrue(item["description"])
-
-    def test_pending_twin_refuses_to_serve(self):
-        result = subprocess.run(
-            CLI + ["serve", "--twin", "kafka.ordered_headers", "--ready-file", "unused",
-                   "--trace-file", "unused"], capture_output=True, timeout=4,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn(b"spec_ready", result.stderr)
 
     def test_cli_invalid_transport_options(self):
         for arguments in (
@@ -1107,6 +1099,232 @@ class TwinTests(unittest.TestCase):
                     + b"\x80\0\0\0\0\x80\0\0\0\0"
                 )
                 self.assertEqual(self.kafka_read(stream, 103), expected)
+
+    @staticmethod
+    def kafka_string(data):
+        return struct.pack("!h", len(data)) + data
+
+    @staticmethod
+    def kafka_crc32c(data):
+        # Checksum in the normal bit order, reversing the bits of each octet.
+        remainder = 0xFFFFFFFF
+        for octet in data:
+            remainder ^= int(f"{octet:08b}"[::-1], 2) << 24
+            for _ in range(8):
+                high = remainder & 0x80000000
+                remainder = ((remainder << 1) & 0xFFFFFFFF) ^ (0x1EDC6F41 if high else 0)
+        return int(f"{remainder ^ 0xFFFFFFFF:032b}"[::-1], 2)
+
+    def kafka_batch(self, rows, *, pid=-1, sequence=-1):
+        def field(value):
+            return b"\1" if value is None else bytes([len(value) * 2]) + value
+
+        data = struct.pack("!hiqqqhii", 0, len(rows) - 1, 0, 0, pid, -1 if pid < 0 else 0, sequence, len(rows))
+        for offset, (key, value, headers) in enumerate(rows):
+            record = bytes([0, 0, offset * 2]) + field(key) + field(value) + bytes([len(headers) * 2])
+            record += b"".join(field(name) + field(header) for name, header in headers)
+            data += bytes([len(record) * 2]) + record
+        batch = struct.pack("!iBI", -1, 2, self.kafka_crc32c(data)) + data
+        return struct.pack("!qi", 0, len(batch)) + batch
+
+    def kafka_bootstrap(self, client, stream, *, produce=True):
+        self.kafka_send(client, 18, 0, 1, b"")
+        versions = self.kafka_read(stream, 1)
+        error, count = struct.unpack("!hi", versions[:6])
+        self.assertEqual(error, 0)
+        supported = {key: (minimum, maximum) for key, minimum, maximum in struct.iter_unpack("!hhh", versions[6:])}
+        self.assertEqual(count, len(supported))
+        if produce:
+            self.assertEqual(supported[0], (3, 9))
+            self.assertIn(22, supported)
+        self.kafka_send(client, 3, 0, 2, bytes(4))
+        metadata = self.kafka_read(stream, 2)
+        self.assertIn(b"\0\x03tck", metadata)
+        return metadata
+
+    def kafka_produce(self, client, correlation, partitions, *, flexible=False):
+        if flexible:
+            body = b"\0" + struct.pack("!hi", -1, 1000) + b"\2\4tck" + bytes([len(partitions) + 1])
+            for index, batch in partitions.items():
+                size = len(batch) + 1
+                length = bytes([size]) if size < 128 else bytes([(size & 127) | 128, size >> 7])
+                body += struct.pack("!i", index) + length + batch + b"\0"
+            body += bytes(2)
+        else:
+            body = struct.pack("!hhi", -1, -1, 1000) + struct.pack("!i", 1) + self.kafka_string(b"tck")
+            body += struct.pack("!i", len(partitions))
+            for index, batch in partitions.items():
+                body += struct.pack("!ii", index, len(batch)) + batch
+        self.kafka_send(client, 0, 9 if flexible else 3, correlation, body, flexible=flexible)
+
+    def kafka_produce_reply(self, stream, correlation, errors, *, flexible=False):
+        result = self.kafka_read(stream, correlation)
+        if flexible:
+            expected = b"\0\2\4tck" + bytes([len(errors) + 1])
+        else:
+            expected = struct.pack("!i", 1) + self.kafka_string(b"tck") + struct.pack("!i", len(errors))
+        for index, error in errors.items():
+            expected += struct.pack("!ihqq", index, error, -1 if error else 0, -1)
+            if flexible:
+                expected += bytes(8) + b"\1\0\0"
+        self.assertEqual(result, expected + (bytes(6) if flexible else bytes(4)))
+
+    def kafka_fetch(self, client, stream, correlation, high_watermark, *, version=4):
+        body = struct.pack("!iiiiB", -1, 0, 0, 65536, 0)
+        if version == 11:
+            body += struct.pack("!ii", 0, -1)
+        body += struct.pack("!i", 1) + self.kafka_string(b"tck") + struct.pack("!ii", 1, 0)
+        if version == 11:
+            body += struct.pack("!i", -1)
+        body += bytes(8)
+        if version == 11:
+            body += struct.pack("!q", -1)
+        body += struct.pack("!i", 65536)
+        if version == 11:
+            body += bytes(6)
+        self.kafka_send(client, 1, version, correlation, body)
+        result = self.kafka_read(stream, correlation)
+        expected = bytes(10 if version == 11 else 4)
+        expected += struct.pack("!i", 1) + self.kafka_string(b"tck")
+        expected += struct.pack("!iihqq", 1, 0, 0, high_watermark, high_watermark)
+        if version == 11:
+            expected += bytes(8)
+        expected += struct.pack("!i", -1) * (2 if version == 11 else 1)
+        self.assertTrue(result.startswith(expected))
+        records = result[len(expected) + 4:]
+        self.assertEqual(struct.unpack("!i", result[len(expected):len(expected) + 4])[0], len(records))
+        return records
+
+    def kafka_sentinel(self, client, stream, correlation):
+        self.kafka_send(client, 3, 0, correlation, struct.pack("!i", 1) + self.kafka_string(b"tck"))
+        self.assertIn(b"\0\x03tck", self.kafka_read(stream, correlation))
+
+    def test_kafka_partial_produce_retries_only_failed_partition(self):
+        first = self.kafka_batch([(b"a", b"first", ())])
+        second = self.kafka_batch([(b"b", b"second", ())])
+        for retry, success in (({1: second}, True), ({0: first, 1: second}, False)):
+            with self.subTest(retry=list(retry)):
+                with self.start("kafka.produce_partial_partition_retry", success=success) as (ready, trace):
+                    with self.connect(ready) as (client, stream):
+                        metadata = self.kafka_bootstrap(client, stream)
+                        self.assertIn(b"\0\x03tck" + struct.pack("!i", 2), metadata)
+                        self.kafka_produce(client, 3, {0: first, 1: second}, flexible=True)
+                        self.kafka_produce_reply(stream, 3, {0: 0, 1: 6}, flexible=True)
+                        self.kafka_sentinel(client, stream, 4)  # metadata refresh before retrying
+                        self.kafka_produce(client, 5, retry)
+                        if success:
+                            self.kafka_produce_reply(stream, 5, {1: 0})
+                            self.kafka_sentinel(client, stream, 6)
+                        else:
+                            self.assertEqual(stream.read(), b"")
+                self.assertIn("kafka.retry_only_partition_1", {item["name"] for item in trace["assertions"]})
+
+    def test_kafka_idempotent_ack_loss_reconnects_with_same_identity(self):
+        rows = [(b"k", b"value", ((b"source", b"tck"),))]
+        for twin_id, retry_sequence, flexible in (
+            ("kafka.idempotent_ack_loss", 0, True),
+            ("kafka.idempotent_ack_loss", 1, False),
+            ("kafka.idempotent_duplicate_suppression", 0, False),
+        ):
+            with self.subTest(twin=twin_id, retry_sequence=retry_sequence):
+                with self.start(twin_id, success=retry_sequence == 0) as (ready, trace):
+                    with self.connect(ready) as (client, stream):
+                        self.kafka_bootstrap(client, stream)
+                        body = (b"\0" + struct.pack("!iqh", 5000, -1, -1) + b"\0" if flexible
+                                else struct.pack("!hi", -1, 5000))
+                        self.kafka_send(client, 22, 4 if flexible else 0, 3, body, flexible=flexible)
+                        response = self.kafka_read(stream, 3)
+                        if flexible:
+                            self.assertEqual((response[0], response[-1]), (0, 0))
+                            response = response[1:-1]
+                        throttle, error, pid, epoch = struct.unpack("!ihqh", response)
+                        self.assertEqual((throttle, error, epoch), (0, 0, 0))
+                        self.assertGreaterEqual(pid, 0)
+                        self.kafka_produce(client, 4, {0: self.kafka_batch(rows, pid=pid, sequence=0)})
+                        self.assertEqual(stream.read(), b"")
+                    with self.connect(ready) as (client, stream):
+                        self.kafka_bootstrap(client, stream)
+                        batch = self.kafka_batch(rows, pid=pid, sequence=retry_sequence)
+                        self.kafka_produce(client, 5, {0: batch})
+                        if retry_sequence:
+                            self.assertEqual(stream.read(), b"")
+                        else:
+                            self.kafka_produce_reply(stream, 5, {0: 0})
+                            records = self.kafka_fetch(client, stream, 6, 1)
+                            self.assertEqual(records, batch[:12] + bytes(4) + batch[16:])
+                            self.kafka_sentinel(client, stream, 7)
+                self.assertEqual([frame["name"] for frame in trace["frames"] if frame["direction"] == "event"],
+                                 ["TCP dropped before response", "TCP reconnected"])
+
+    def test_kafka_group_illegal_generation_and_clean_abort(self):
+        for twin_id, error, leave in (
+            ("kafka.rebalance_illegal_generation", 22, True),
+            ("kafka.rebalance_illegal_generation", 22, False),
+            ("kafka.rebalance_offset_commit", 0, False),
+        ):
+            with self.subTest(twin=twin_id, leave=leave), self.start(twin_id) as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    self.kafka_bootstrap(client, stream, produce=False)
+                    group = self.kafka_string(b"testgroup")
+                    self.kafka_send(client, 10, 1, 3, group + b"\0")
+                    coordinator = bytes(6) + struct.pack("!hi", -1, 1) + self.kafka_string(b"127.0.0.1")
+                    self.assertEqual(self.kafka_read(stream, 3), coordinator + struct.pack("!i", ready["port"]))
+
+                    protocol = self.kafka_string(b"range")
+                    metadata = struct.pack("!hi", 0, 1) + self.kafka_string(b"tck") + struct.pack("!i", -1)
+                    protocols = protocol + struct.pack("!i", len(metadata)) + metadata
+                    join = group + struct.pack("!ii", 1000, 1000) + b"\0\0\xff\xff"
+                    join += self.kafka_string(b"consumer") + struct.pack("!i", 1) + protocols
+                    self.kafka_send(client, 11, 5, 4, join)
+                    member = self.kafka_string(b"tck-member")
+                    self.assertEqual(
+                        self.kafka_read(stream, 4),
+                        struct.pack("!ihi", 0, 0, 1) + protocol + member * 2
+                        + struct.pack("!i", 1) + member + b"\xff\xff" + protocols[len(protocol):],
+                    )
+                    identity = group + struct.pack("!i", 1) + member + b"\xff\xff"
+                    assignment = struct.pack("!hi", 0, 1) + self.kafka_string(b"tck") + struct.pack("!iii", 1, 0, -1)
+                    assignment_field = struct.pack("!i", len(assignment)) + assignment
+                    self.kafka_send(client, 14, 3, 5, identity + struct.pack("!i", 1) + member + assignment_field)
+                    self.assertEqual(self.kafka_read(stream, 5), bytes(6) + assignment_field)
+
+                    self.kafka_fetch(client, stream, 6, 3, version=11)
+                    commit = identity + struct.pack("!i", 1) + self.kafka_string(b"tck")
+                    commit += struct.pack("!iiqih", 1, 0, 3, -1, -1)
+                    self.kafka_send(client, 8, 7, 7, commit)
+                    self.assertEqual(self.kafka_read(stream, 7), struct.pack("!ii", 0, 1) + self.kafka_string(b"tck")
+                                     + struct.pack("!iih", 1, 0, error))
+                    if leave:
+                        self.kafka_send(client, 13, 2, 8, group + member)
+                        self.assertEqual(self.kafka_read(stream, 8), bytes(6))
+                    elif not error:
+                        self.kafka_sentinel(client, stream, 8)
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(stream.read(), b"")
+
+    def test_kafka_ordered_headers_fetch_and_tombstone(self):
+        self.assertEqual(self.kafka_crc32c(b"123456789"), 0xE3069283)
+        headers = ((b"dup", b"first"), (b"bin", b"\0\xff"), (b"dup", b"last"))
+        rows = [(b"key", b"", headers)]
+        for twin_id, with_tombstone, produce_tombstone in (
+            ("kafka.ordered_headers_wire", True, True),
+            ("kafka.ordered_headers_wire", True, False),
+            ("kafka.ordered_headers", False, False),
+        ):
+            with self.subTest(twin=twin_id, produce_tombstone=produce_tombstone), self.start(twin_id) as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    self.kafka_bootstrap(client, stream)
+                    tombstone = (b"key", None, headers)
+                    batch = self.kafka_batch(rows + ([tombstone] if produce_tombstone else []))
+                    self.kafka_produce(client, 3, {0: batch})
+                    self.kafka_produce_reply(stream, 3, {0: 0})
+                    records = self.kafka_fetch(client, stream, 4, 2 if with_tombstone else 1)
+                    expected = batch[:12] + bytes(4) + batch[16:]
+                    if with_tombstone and not produce_tombstone:
+                        extra = self.kafka_batch([tombstone])
+                        expected += struct.pack("!q", 1) + extra[8:12] + bytes(4) + extra[16:]
+                    self.assertEqual(records, expected)
+                    self.kafka_sentinel(client, stream, 5)
 
 
 if __name__ == "__main__":
