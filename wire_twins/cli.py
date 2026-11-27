@@ -86,8 +86,6 @@ def main(argv=None):
                 print(f"{twin.twin_id}\t{twin.description}")
         return 0
     twin = twins[args.twin]
-    if twin.script is None:
-        serve_parser.error(f"{twin.twin_id} is registered as spec_ready and has no peer script")
     previous_handler = signal.signal(signal.SIGTERM, _terminate)
     try:
         return 0 if serve(
