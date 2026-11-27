@@ -197,9 +197,18 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(failure.kind, "sentinel_desync")
         self.assertEqual(failure.detail["path"], "conn_alive_after")
 
-    def test_keel_audit_is_a_veto_even_with_matching_results(self):
-        self.results["go"]["audit"]["fd_delta"] = 3
+    def test_runner_audits_veto_matching_results(self):
+        self.results["go"]["audit"]["live_alloc_delta"] = 1024
         self.assertIsNone(self.failure())
+        self.results["go"]["audit"]["fd_delta"] = 3
+        failure = self.failure()
+        self.assertEqual(failure.kind, "audit_leak")
+        self.assertEqual(failure.detail["runner"], "go")
+        self.assertEqual(failure.detail["path"], "audit.fd_delta")
+        self.results["go"]["audit"]["fd_delta"] = 0
+        self.results["go"]["audit"]["supported"] = False
+        self.assertEqual(self.failure().kind, "audit_unavailable")
+        self.results["go"]["audit"]["supported"] = True
         for field, delta in (("fd_delta", 1), ("live_alloc_delta", -2)):
             with self.subTest(field=field):
                 self.results["keel"]["audit"][field] = delta
