@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import ssl
@@ -146,11 +147,23 @@ class Peer:
     def truncate_response(self):
         if isinstance(self.sock, ssl.SSLSocket):
             self.sock.setblocking(False)
-            try:
-                # Send close_notify without waiting for the client's reply.
-                self.sock = self.sock.unwrap()
-            except ssl.SSLWantReadError:
-                pass
+            while True:
+                try:
+                    # Send close_notify without waiting for the client's reply.
+                    self.sock = self.sock.unwrap()
+                    break
+                except ssl.SSLWantWriteError:
+                    remaining = max(0, self.deadline - time.monotonic())
+                    if not select.select([], [self.sock], [], remaining)[1]:
+                        raise TimeoutError("TLS close_notify write deadline expired") from None
+                except ssl.SSLWantReadError:
+                    break
+                except ssl.SSLError as error:
+                    # An already-pipelined request can arrive while OpenSSL
+                    # tries to read the reciprocal alert after sending ours.
+                    if error.reason != "APPLICATION_DATA_AFTER_CLOSE_NOTIFY":
+                        raise
+                    break
             self.trace.frame("event", "TLS close_notify", b"")
         socket.socket.shutdown(self.sock, socket.SHUT_WR)
         self.sock.close()
@@ -281,8 +294,11 @@ def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
                 "twin_id": twin.twin_id,
             })
 
-            peer = Peer(accept(listener, deadline), trace, fragment_pattern, deadline,
-                        listener=listener, tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at)
+            conn = accept(listener, deadline)
+            if not twin.reconnect:
+                listener.close()
+            peer = Peer(conn, trace, fragment_pattern, deadline, listener=listener if twin.reconnect else None,
+                        tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at)
             try:
                 if tls and not twin.starttls:
                     peer.start_tls()

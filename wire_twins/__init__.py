@@ -15,6 +15,7 @@ class Twin:
     tls: bool = False
     starttls: bool = False
     bad_cert: bool = False
+    reconnect: bool = False
 
     def metadata(self):
         info = {

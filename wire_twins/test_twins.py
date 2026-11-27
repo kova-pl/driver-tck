@@ -246,6 +246,14 @@ class TwinTests(unittest.TestCase):
         self.assertEqual((trace["bytes_rx"], trace["bytes_tx"]), (0, 0))
         self.assertFalse(Path(ready["ca_file"]).exists())
 
+    def test_prefix_tls_closes_with_a_pipelined_request_waiting(self):
+        with self.start("http.tls_premature_eof", options=("--truncate-at", "3")) as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" * 3)
+                self.assertEqual(stream.read(), b"HTT")
+        self.assertEqual(trace["assertions"][-1]["name"], "prefix_truncated")
+        self.assertIn("TLS close_notify", {frame["name"] for frame in trace["frames"]})
+
     def test_bad_cert_detects_client_accepting_wrong_identity(self):
         with self.start("http.tls_premature_eof", options=("--bad-cert",),
                         success=False) as (ready, trace):
