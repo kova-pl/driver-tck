@@ -2,12 +2,12 @@ package keel_tck_runner
 
 import audit
 import http_runner
+import http_wire
 import observation
 import pg_runner
 import redis_runner
 import request
 import std.bytes.{Bytes}
-import std.http.{HttpClientConn}
 import std.internal.rt.{keel_bytes_data}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
@@ -33,7 +33,7 @@ fn set_deadline(deadline: i64) -> i64 {
 
 enum Session {
     Closed,
-    Http(HttpClientConn),
+    Http(TckHttpClient),
     Postgres(PgClient),
     Redis(RedisClient),
 }
@@ -47,7 +47,7 @@ fn close_session(session: Session, resources: ResourceAudit) -> Observation {
     if let Session.Closed = session { return observed(void_value()) }
     defer resources.release()
     match session {
-        Session.Http(client) => { client.close() },
+        Session.Http(client) => { client.http.close() },
         Session.Postgres(client) => {
             client.close() catch |error| { return pg_failure(error) }
         },

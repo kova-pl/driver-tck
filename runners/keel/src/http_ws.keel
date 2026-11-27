@@ -1,0 +1,262 @@
+// The HTTP socket owns the TCP or TLS session. WebSocket I/O borrows the
+// same session after upgrade and keeps its own binary receive buffer.
+package std.http
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.crypto.{random_bytes}
+import std.encoding.{ByteString, base64_encode_bytes}
+import std.net.{TcpStream}
+import std.tls.{TlsStream}
+import std.text.{byte_len, find_byte_offset}
+
+enum TckWsTransport {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+}
+
+impl TckWsTransport {
+    fn recv(self) -> Result[ByteBuffer, HttpErr] {
+        let result = match self {
+            TckWsTransport.Tcp(stream) => stream.recv_bytes(8192) catch |error| { return Err(HttpErr.Network(error)) },
+            TckWsTransport.Tls(stream) => stream.recv_bytes(8192) catch |error| { return Err(http_tls_error(error)) },
+        }
+        return Ok(result)
+    }
+
+    fn send(self, bytes: ByteBuffer) -> Result[i64, HttpErr] {
+        let result = match self {
+            TckWsTransport.Tcp(stream) => stream.send_bytes(bytes) catch |error| { return Err(HttpErr.Network(error)) },
+            TckWsTransport.Tls(stream) => stream.send_bytes(bytes) catch |error| { return Err(http_tls_error(error)) },
+        }
+        return Ok(result)
+    }
+}
+
+struct TckWsPeer {
+    transport: TckWsTransport,
+    buffer: ByteBuffer,
+    offset: i64,
+    masked: bool,
+}
+
+impl TckWsPeer {
+    fn fill(mut self) -> Result[void, HttpErr] {
+        let bytes = try self.transport.recv()
+        defer bytes.destroy()
+        if bytes.is_empty() { return Err(HttpErr.Incomplete) }
+        if self.offset > 0 {
+            let unread = self.buffer.slice(self.offset, self.buffer.len()) catch |_| { return Err(HttpErr.MessageTooLarge) }
+            defer unread.destroy()
+            self.buffer.clear()
+            self.buffer.append_bytes(unread) catch |_| { return Err(HttpErr.MessageTooLarge) }
+            self.offset = 0
+        }
+        if self.buffer.len() + bytes.len() > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
+        self.buffer.append_bytes(bytes) catch |_| { return Err(HttpErr.MessageTooLarge) }
+        return Ok(void)
+    }
+
+    fn head(mut self) -> Result[WireHead, HttpErr] {
+        let mut i = 0
+        while true {
+            while i + 3 < self.buffer.len() {
+                if self.buffer.at(i) == Some(13) && self.buffer.at(i + 1) == Some(10) &&
+                    self.buffer.at(i + 2) == Some(13) && self.buffer.at(i + 3) == Some(10) {
+                    self.offset = i + 4
+                    let header = self.buffer.slice(0, self.offset) catch |_| { return Err(HttpErr.MessageTooLarge) }
+                    defer header.destroy()
+                    let text = header.to_str() catch |_| { return Err(HttpErr.Malformed) }
+                    return inspect_head(text, i)
+                }
+                i += 1
+            }
+            if self.buffer.len() >= max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+            try self.fill()
+        }
+        return Err(HttpErr.Incomplete)
+    }
+
+    fn next(mut self) -> Result[WsFrame, HttpErr] {
+        while true {
+            match ws_decode_frame(self.buffer, self.offset) {
+                Ok(decoded) => {
+                    self.offset += decoded.consumed
+                    if decoded.frame.masked == self.masked {
+                        decoded.frame.destroy()
+                        return Err(HttpErr.Malformed)
+                    }
+                    return Ok(decoded.frame)
+                },
+                Err(WsErr.IncompleteFrame) => { try self.fill() },
+                Err(error) => { return Err(tck_ws_error(error)) },
+            }
+        }
+        return Err(HttpErr.Incomplete)
+    }
+
+    fn write(self, mut frame: WsFrame) -> Result[void, HttpErr] {
+        frame.masked = self.masked
+        if self.masked {
+            let mask = random_bytes(4) catch |_| { return Err(HttpErr.Network(NetErr.IoFailed)) }
+            defer mask.destroy()
+            frame.mask_key = (((mask.at(0) orelse 0) as u32) << 24) |
+                (((mask.at(1) orelse 0) as u32) << 16) |
+                (((mask.at(2) orelse 0) as u32) << 8) | ((mask.at(3) orelse 0) as u32)
+        }
+        let bytes = ws_encode_frame(frame) catch |error| { return Err(tck_ws_error(error)) }
+        defer bytes.destroy()
+        let mut written = try self.transport.send(bytes)
+        if written <= 0 || written > bytes.len() { return Err(HttpErr.Incomplete) }
+        while written < bytes.len() {
+            let tail = bytes.slice(written, bytes.len()) catch |_| { return Err(HttpErr.MessageTooLarge) }
+            defer tail.destroy()
+            let count = try self.transport.send(tail)
+            if count <= 0 || count > tail.len() { return Err(HttpErr.Incomplete) }
+            written += count
+        }
+        return Ok(void)
+    }
+}
+
+fn tck_ws_error(error: WsErr) -> HttpErr {
+    return if error == WsErr.BufferError { HttpErr.MessageTooLarge } else { HttpErr.Malformed }
+}
+
+fn tck_ws_header(headers: String, name: String, token: String) -> bool {
+    let mut offset = 0
+    while true {
+        let field = find_http_header(headers, name, offset) orelse { break }
+        let size = byte_len(field.value)
+        let mut start = 0
+        while start < size {
+            let end = find_byte_offset(field.value, ",", start) orelse size
+            if same_header(trim_ows(http_slice(field.value, start, end)), token) { return true }
+            start = end + 1
+        }
+        offset = field.next
+    }
+    return false
+}
+
+fn tck_ws_is_upgrade(headers: String) -> bool {
+    return tck_ws_header(headers, "Connection", "upgrade") && tck_ws_header(headers, "Upgrade", "websocket")
+}
+
+// Owns one aggregate payload while fragments are being assembled.
+struct TckWsMessage {
+    payload: ByteBuffer,
+    opcode: WsOpcode,
+    fragmented: bool,
+}
+
+impl TckWsMessage {
+    fn append(mut self, frame: WsFrame) -> Result[bool, HttpErr] {
+        if frame.opcode == WsOpcode.Continuation {
+            if !self.fragmented { return Err(HttpErr.Malformed) }
+        } else {
+            if self.fragmented { return Err(HttpErr.Malformed) }
+            self.payload.clear()
+            self.opcode = frame.opcode
+        }
+        if self.payload.len() + frame.payload.len() > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
+        self.payload.append_bytes(frame.payload) catch |_| { return Err(HttpErr.MessageTooLarge) }
+        self.fragmented = !frame.fin
+        if frame.fin && self.opcode == WsOpcode.Text && !ws_valid_utf8(self.payload) { return Err(HttpErr.Malformed) }
+        return Ok(frame.fin)
+    }
+}
+
+pub struct TckWsInput {
+    pub opcode: WsOpcode,
+    pub parts: Vec[ByteBuffer],
+}
+
+pub struct TckWsReply {
+    pub kind: String,
+    pub value: String,
+}
+
+pub struct TckWsResult {
+    pub pongs: i64,
+    pub close_code: i64,
+}
+
+pub fn tck_http_ws(client: TckHttpClient, path: String, headers: String, messages: Vec[TckWsInput],
+    close_code: i64, replies: Vec[TckWsReply]) -> Result[TckWsResult, HttpErr] {
+    try client.http.socket.check()
+    let parts = split_target(path)
+    if !valid_target("GET", parts.path, parts.query) { return Err(HttpErr.Malformed) }
+    let close = WsFrame.close_code(close_code, "") catch |error| { return Err(tck_ws_error(error)) }
+    defer close.destroy()
+    let nonce = random_bytes(16) catch |_| { return Err(HttpErr.Network(NetErr.IoFailed)) }
+    defer nonce.destroy()
+    let key = base64_encode_bytes(ByteString.from_bytes(nonce))
+    let accept = try ws_accept_key(key)
+    let host = if header_value(headers, "Host") == None { try client.http.request_head("") ++ "\r\n" } else { "" }
+    let extra = if headers == "" { "" } else { headers ++ "\r\n" }
+    let request = "GET " ++ path ++ " HTTP/1.1\r\n" ++ host ++ extra ++
+        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " ++ key ++ "\r\n\r\n"
+    let buffer = Bytes.create() catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer buffer.destroy()
+    let mut peer = TckWsPeer { transport: client.transport, buffer: buffer, offset: 0, masked: true }
+    defer client.http.socket.disconnect()
+    try client.http.socket.send(request)
+    // Coalesced frames stay in the same binary buffer as the HTTP head.
+    let head = try peer.head()
+    let status = try status_from_line(head.line)
+    if status != 101 || !tck_ws_is_upgrade(head.headers) ||
+        header_value(head.headers, "Sec-WebSocket-Accept") != Some(accept) ||
+        header_value(head.headers, "Sec-WebSocket-Extensions") != None ||
+        header_value(head.headers, "Sec-WebSocket-Protocol") != None {
+        return Err(HttpErr.Malformed)
+    }
+    let payload = Bytes.create() catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer payload.destroy()
+    let mut message = TckWsMessage { payload: payload, opcode: WsOpcode.Text, fragmented: false }
+    let mut pongs = 0
+    let mut i = 0
+    let mut sent_close = false
+    while true {
+        if i == replies.len() && !sent_close {
+            if let Some(outgoing) = messages.get(i) {
+                let mut j = 0
+                while j < outgoing.parts.len() {
+                    let bytes = outgoing.parts.get(j) orelse { return Err(HttpErr.Malformed) }
+                    try peer.write(WsFrame {
+                        opcode: if j == 0 { outgoing.opcode } else { WsOpcode.Continuation },
+                        fin: j + 1 == outgoing.parts.len(), masked: false, mask_key: 0, payload: bytes,
+                    })
+                    j += 1
+                }
+                i += 1
+            } else {
+                try peer.write(close)
+                sent_close = true
+            }
+        }
+        let frame = try peer.next()
+        defer frame.destroy()
+        if frame.opcode == WsOpcode.Ping {
+            try peer.write(WsFrame.pong(frame.payload))
+            pongs += 1
+        } else if frame.opcode == WsOpcode.Close {
+            if !sent_close {
+                try peer.write(frame)
+                return Err(HttpErr.Malformed)
+            }
+            let code = if frame.payload.len() < 2 { 1005 } else {
+                (((frame.payload.at(0) orelse 0) as i64) << 8) | ((frame.payload.at(1) orelse 0) as i64)
+            }
+            return Ok(TckWsResult { pongs: pongs, close_code: code })
+        } else if frame.opcode != WsOpcode.Pong && !sent_close {
+            if try message.append(frame) {
+                let binary = message.opcode == WsOpcode.Binary
+                let value = if binary { base64_encode_bytes(ByteString.from_bytes(payload)) }
+                    else { payload.to_str() catch |_| { return Err(HttpErr.Malformed) } }
+                replies.push(TckWsReply { kind: if binary { "binary" } else { "text" }, value: value })
+            }
+        }
+    }
+    return Err(HttpErr.Incomplete)
+}

@@ -3,9 +3,37 @@
 package std.http
 
 import std.http
+import http_ws
 import std.fmt.{StringWriter, FormatWriter, fmt_hex_lower}
 import std.json.{JsonCursor}
+import std.net.{TcpStream}
 import std.text.{byte_len}
+import std.tls.{TlsClientConfig, TlsStream}
+
+pub struct TckHttpClient {
+    pub http: HttpClientConn,
+    transport: TckWsTransport,
+}
+
+pub fn tck_http_connect(host: String, port: i64, config: Option[TlsClientConfig]) -> Result[TckHttpClient, HttpErr] {
+    if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+    if !is_field_value(host) { return Err(HttpErr.Malformed) }
+    let mut tcp = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+    if let Some(tls_config) = config {
+        let tls = TlsStream.connect(tcp, tls_config) catch |error| {
+            tcp.close()
+            return Err(http_tls_error(error))
+        }
+        return Ok(TckHttpClient {
+            http: try HttpClientConn.open(tcp, tls.runtime_handle(), host, port),
+            transport: TckWsTransport.Tls(tls),
+        })
+    }
+    return Ok(TckHttpClient {
+        http: try HttpClientConn.open(tcp, 0, host, port),
+        transport: TckWsTransport.Tcp(tcp),
+    })
+}
 
 pub struct HttpInput {
     pub method: String,

@@ -2,23 +2,23 @@ package keel_tck_runner
 
 import http_wire
 import http_sse
+import http_ws
+import std.bytes.{ByteBuffer, Bytes}
 import observation
 import request
 import std.collections.{Vec}
-import std.encoding.{ByteString, base64_encode_bytes}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
 import std.fmt.{StringWriter, FormatWriter}
-import std.http.{HttpClientConn, HttpErr, HttpResponseWithHeaders, HttpTimeouts, SseEvent}
+import std.http.{HttpClientConn, HttpErr, HttpResponseWithHeaders, HttpTimeouts, SseEvent, WsOpcode}
+import std.tls.{TlsClientConfig}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_len, byte_slice, find_byte_offset, starts_with, to_lower, trim}
 
-pub fn open_http(target: Target) -> Result[HttpClientConn, HttpErr] {
-    let client = if target.tls {
-        try HttpClientConn.connect_tls(target.host, target.port, tls_config(target))
-    } else {
-        try HttpClientConn.connect(target.host, target.port)
-    }
+pub fn open_http(target: Target) -> Result[TckHttpClient, HttpErr] {
+    let config: Option[TlsClientConfig] = if target.tls { Some(tls_config(target)) } else { None }
+    let client = try tck_http_connect(target.host, target.port, config)
     let timeout = target.timeout_ns as u64
-    client.set_timeouts(HttpTimeouts { read_header_ns: timeout, idle_ns: timeout })
+    client.http.set_timeouts(HttpTimeouts { read_header_ns: timeout, idle_ns: timeout })
     return Ok(client)
 }
 
@@ -170,7 +170,102 @@ fn http_sse_step(client: HttpClientConn, step: String) -> Observation {
     return obs
 }
 
-pub fn http_step(client: HttpClientConn, op: String, step: String) -> Observation {
+fn ws_payload(opcode: WsOpcode, value: String) -> Result[ByteBuffer, HttpErr] {
+    if opcode == WsOpcode.Text {
+        return Ok(Bytes.from_str(value) catch |_| { return Err(HttpErr.MessageTooLarge) })
+    }
+    let decoded = base64_decode(value) catch |_| { return Err(HttpErr.Malformed) }
+    return Ok(decoded.to_bytes() catch |_| { return Err(HttpErr.MessageTooLarge) })
+}
+
+fn ws_input_parts(input: String, opcode: WsOpcode, parts: Vec[ByteBuffer]) -> Result[void, HttpErr] {
+    if let Some(raw) = get_raw(input, "fragments") {
+        let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
+        while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
+            let value = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+            parts.push(try ws_payload(opcode, value))
+        }
+    }
+    if parts.len() == 0 {
+        let value = get_text(input, "val") orelse { return Err(HttpErr.Malformed) }
+        parts.push(try ws_payload(opcode, value))
+    }
+    return Ok(void)
+}
+
+fn ws_input(raw: String, messages: Vec[TckWsInput]) -> Result[void, HttpErr] {
+    let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
+    while true {
+        let input = (next_json_array_elem(cursor, raw) catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
+        let kind = get_text(input, "kind") orelse ""
+        let opcode = if kind == "text" { WsOpcode.Text } else if kind == "binary" { WsOpcode.Binary }
+            else { return Err(HttpErr.Malformed) }
+        let parts = Vec[ByteBuffer].create()
+        messages.push(TckWsInput { opcode: opcode, parts: parts })
+        try ws_input_parts(input, opcode, parts)
+    }
+    return Ok(void)
+}
+
+fn ws_result(replies: Vec[TckWsReply], result: TckWsResult) -> String {
+    let mut messages = JsonBuilder.create()
+    defer messages.close()
+    messages.begin_array()
+    let mut i = 0
+    while i < replies.len() {
+        let reply = replies.get(i) orelse { break }
+        messages.elem_raw(scalar(reply.kind, reply.value))
+        i += 1
+    }
+    messages.end_array()
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "ws_messages")
+    json.field_raw("messages", messages.finish())
+    json.field_i64("pongs", result.pongs)
+    json.field_i64("close_code", result.close_code)
+    json.end_object()
+    return json.finish()
+}
+
+fn http_ws_step(client: TckHttpClient, step: String) -> Result[Observation, HttpErr] {
+    let messages = Vec[TckWsInput].create()
+    defer {
+        while true {
+            let message = messages.pop() orelse { break }
+            while true {
+                let bytes = message.parts.pop() orelse { break }
+                bytes.destroy()
+            }
+            message.parts.destroy()
+        }
+        messages.destroy()
+    }
+    try ws_input(get_raw(step, "messages") orelse "[]", messages)
+    let replies = Vec[TckWsReply].create()
+    defer replies.destroy()
+    let path = get_text(step, "path") orelse "/ws"
+    let close_code = get_int(step, "close_code") orelse 1000
+    let result = try tck_http_ws(client, path, try step_headers(step, true), messages,
+        if close_code == 0 { 1000 } else { close_code }, replies)
+    let mut obs = observed(ws_result(replies, result))
+    if (get_bool(step, "expect_ping") orelse false) && result.pongs == 0 {
+        obs.category = "protocol_violation"
+        obs.message = "WebSocket peer did not send a Ping"
+    }
+    return Ok(obs)
+}
+
+pub fn http_step(connection: TckHttpClient, op: String, step: String) -> Observation {
+    let client = connection.http
+    if op == "http.ws_exchange" {
+        return http_ws_step(connection, step) catch |error| {
+            let mut obs = http_failure(error)
+            obs.alive = tck_http_alive(client)
+            obs
+        }
+    }
     if op == "http.sse_stream" { return http_sse_step(client, step) }
     if op != "http.request" && op != "http.sentinel" {
         let mut obs = failed("not_implemented", "unknown HTTP operation")

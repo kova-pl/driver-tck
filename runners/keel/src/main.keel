@@ -7,7 +7,7 @@ import std.text.{parse_i64}
 
 fn capabilities() -> void {
     println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
-        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\"]}," ++
+        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\"]}," ++
         "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," ++
         "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\"]}," ++
         "\"mysql\":{\"status\":\"not_implemented\",\"features\":[]}," ++
