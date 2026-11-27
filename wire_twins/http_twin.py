@@ -1,6 +1,7 @@
 """HTTP/1.1 boundary and connection-reuse scripts."""
 
 import base64
+import codecs
 import hashlib
 import re
 import struct
@@ -185,6 +186,7 @@ def ws_fragmented_ping_interleave(peer):
     websocket_send(peer, 0x80, "猫🚀".encode(), "final continuation")
 
     pong_seen = fragmented = False
+    text_decoder = None
     while True:
         flags, opcode, payload = websocket_receive(peer)
         if opcode == 8:
@@ -200,8 +202,13 @@ def ws_fragmented_ping_interleave(peer):
             pong_seen = True
         else:
             peer.check("http.ws_data_opcode", opcode == 0 if fragmented else opcode in (1, 2))
+            if opcode == 1:
+                text_decoder = codecs.getincrementaldecoder("utf-8")()
             fragmented = not flags & 0x80
-            websocket_send(peer, flags, payload, "echo")
+            if text_decoder is not None:
+                text_decoder.decode(payload, final=not fragmented)
+                if not fragmented:
+                    text_decoder = None
 
 
 def sse_utf8_crlf_split(peer):

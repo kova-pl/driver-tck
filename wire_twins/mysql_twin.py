@@ -288,8 +288,8 @@ def multi_result_set(peer):
     peer.check("mysql.multi_result_query", message.startswith(b"\x03") and (
         sql.startswith(b"CALL ") or (sql.startswith(b"SELECT ") and b";" in sql.rstrip(b"; "))
     ), repr(message[:128]))
-    sequence = resultset(peer, sequence, [column(b"first", 3, 11)], [b"1"], more=True)
-    resultset(peer, sequence, [column(b"second", 3, 11)], [b"2"])
+    sequence = resultset(peer, sequence, [column(b"n", 3, 11)], [b"1"], more=True)
+    resultset(peer, sequence, [column(b"value", 253, 6)], [b"second"])
     sentinel(peer)
 
 

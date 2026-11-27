@@ -14,8 +14,13 @@ ITERATIONS = 4096
 INT8 = 20
 TEXT = 25
 BYTEA = 17
+INT4 = 23
 FLOAT8 = 701
+TIMESTAMPTZ = 1184
+INT4_ARRAY = 1007
 NUMERIC = 1700
+UUID = 2950
+JSONB = 3802
 SSL_REQUEST = 80877103
 GSSENC_REQUEST = 80877104
 
@@ -154,9 +159,10 @@ def complete(peer, command):
 def description(peer, columns, formats=()):
     formats = formats or (0,) * len(columns)
     data = bytearray(struct.pack("!H", len(columns)))
+    widths = {INT8: 8, INT4: 4, FLOAT8: 8, TIMESTAMPTZ: 8, UUID: 16}
     for (name, oid), fmt in zip(columns, formats, strict=True):
         data.extend(name + b"\0")
-        data.extend(struct.pack("!IhIhih", 0, 0, oid, 8 if oid in (INT8, FLOAT8) else -1, -1, fmt))
+        data.extend(struct.pack("!IhIhih", 0, 0, oid, widths.get(oid, -1), -1, fmt))
     send(peer, b"T", data, "PG RowDescription")
 
 
@@ -267,8 +273,11 @@ def extended(peer, columns=(), *, error_status=None, first=None):
             peer.check("pg.extended_tag", False, repr(tag))
 
 
-def sentinel(peer):
-    query(peer, SENTINEL_SQL)
+def sentinel(peer, *, sql=None):
+    if sql is None:
+        query(peer, SENTINEL_SQL)
+    else:
+        peer.check("pg.simple_query", sql == SENTINEL_SQL, repr(sql))
     description(peer, [(b"sentinel", TEXT)])
     data_row(peer, [b"keel_sync_ok"])
     complete(peer, b"SELECT 1")
@@ -404,7 +413,11 @@ def extended_pipeline_batch_error(peer):
             statement, sql, types = parse(peer, data)
             count = max(map(int, re.findall(rb"\$([1-9][0-9]*)", sql)), default=0)
             peer.check("pg.pipeline_parameter_count", count <= 65535)
-            columns = [(b"n", INT8)] if sql.lstrip().upper().startswith(b"SELECT ") else []
+            columns = []
+            if sql.lstrip().upper().startswith(b"SELECT "):
+                alias = re.search(rb"\bAS\s+([A-Za-z_][A-Za-z_0-9]*)\s*;?\s*$", sql, re.IGNORECASE)
+                oid = TEXT if re.match(rb"SELECT\s+\$1::text\b", sql, re.IGNORECASE) else INT8
+                columns = [(alias[1] if alias else b"n", oid)]
             statements[statement] = (tuple(oid or TEXT for oid in types) or (TEXT,) * count, columns)
             send(peer, b"1", name="PG ParseComplete")
         elif tag == b"B":
@@ -415,7 +428,7 @@ def extended_pipeline_batch_error(peer):
             types, columns = statements[statement]
             portal, values, formats = bind(peer, data, statement, columns, allow_binary=True)
             peer.check("pg.pipeline_bind_count", len(values) == len(types))
-            portals[portal] = columns, formats
+            portals[portal] = columns, formats, values
             send(peer, b"2", name="PG BindComplete")
         elif tag in (b"D", b"C"):
             scope, name = data[:1], sql_string(data[1:])
@@ -433,7 +446,7 @@ def extended_pipeline_batch_error(peer):
                         struct.pack("!I", oid) for oid in types
                     ), "PG ParameterDescription")
                 else:
-                    columns, formats = objects[name]
+                    columns, formats, _ = objects[name]
                 if columns:
                     description(peer, columns, formats)
                 else:
@@ -447,9 +460,12 @@ def extended_pipeline_batch_error(peer):
             if executions == 2:
                 duplicate_key(peer)
             else:
-                columns, formats = portals[portal]
+                columns, formats, values = portals[portal]
                 if columns:
-                    data_row(peer, [struct.pack("!q", 1) if formats == (1,) else b"1"])
+                    value = values[0] if columns[0][1] == TEXT else b"1"
+                    if columns[0][1] == INT8 and formats == (1,):
+                        value = struct.pack("!q", 1)
+                    data_row(peer, [value])
                 complete(peer, b"SELECT 1" if columns else b"INSERT 0 1")
         else:
             peer.check("pg.pipeline_flush", tag == b"H" and not data, repr(tag))
@@ -461,18 +477,42 @@ def type_matrix_and_large_rows(peer):
     startup_ok(peer)
     sql = query(peer)
     peer.check("pg.type_matrix_query", sql.upper().startswith(b"SELECT "), repr(sql))
-    description(peer, [
-        (b"min_i64", INT8), (b"max_i64", INT8), (b"decimal", NUMERIC), (b"float8", FLOAT8),
-        (b"payload", BYTEA), (b"utf8", TEXT), (b"nullable", TEXT), (b"row_no", INT8),
-    ])
+    numbered = b"AS MIN_I8" not in sql.upper()
+    if not numbered:
+        fields = (
+            (b"min_i8", INT8, b"-9223372036854775808"), (b"max_i8", INT8, b"9223372036854775807"),
+            (b"precise", NUMERIC, b"12345678901234567890.0123456789"), (b"nan", FLOAT8, b"NaN"),
+            (b"pos_inf", FLOAT8, b"Infinity"), (b"neg_inf", FLOAT8, b"-Infinity"),
+            (b"binary", BYTEA, b"\\x610062ff"), (b"instant", TIMESTAMPTZ, b"2026-01-02 03:04:05.123456+00"),
+            (b"document", JSONB, '{"city":"東京","ok":true}'.encode()),
+            (b"identifier", UUID, b"12345678-90ab-cdef-1234-567890abcdef"),
+            (b"numbers", INT4_ARRAY, b"{1,NULL,-3}"), (b"utf8", TEXT, "naïve 東京 🙂".encode()),
+        )
+        columns = [(name, oid) for name, oid, _ in fields]
+        values = [value for _, _, value in fields]
+    else:
+        columns = [
+            (b"min_i64", INT8), (b"max_i64", INT8), (b"decimal", NUMERIC), (b"float8", FLOAT8),
+            (b"payload", BYTEA), (b"utf8", TEXT), (b"nullable", TEXT), (b"row_no", INT8),
+        ]
+        values = [b"-9223372036854775808", b"9223372036854775807", b"1234567890.0123456789",
+                  b"NaN", b"\\x00ff0d0a", "猫🚀".encode(), None, b""]
+    description(peer, columns)
     for index in range(1, 251):
-        data_row(peer, [
-            b"-9223372036854775808", b"9223372036854775807", b"1234567890.0123456789",
-            b"NaN", b"\\x00ff0d0a", "猫🚀".encode(), None, str(index).encode(),
-        ])
+        if numbered:
+            values[-1] = str(index).encode()
+        data_row(peer, values)
     complete(peer, b"SELECT 250")
     ready(peer)
-    sentinel(peer)
+    sql = query(peer)
+    if sql == b"SELECT repeat('x', 65536) AS payload FROM generate_series(1, 4)":
+        description(peer, [(b"payload", TEXT)])
+        for _ in range(4):
+            data_row(peer, [b"x" * 65536])
+        complete(peer, b"SELECT 4")
+        ready(peer)
+        sql = query(peer)
+    sentinel(peer, sql=sql)
 
 
 TWINS = (
@@ -481,7 +521,8 @@ TWINS = (
     Twin("pg.extended_error_recovery", "Extended query SQLSTATE 23505, Sync, and same-socket sentinel", extended_error_recovery),
     Twin("pg.tx_failed_rollback_recovery", "Transaction enters failed state, rolls back, and serves sentinel", tx_failed_rollback_recovery),
     Twin("pg.frame_limit_reject", "RowDescription with 4097 columns", frame_limit_reject, supports_go_oracle=False),
-    Twin("pg.ssl_request_refused", "Decline SSLRequest and require the client to close", ssl_request_refused),
+    Twin("pg.ssl_request_refused", "Decline SSLRequest and require the client to close", ssl_request_refused,
+         tls=True, starttls=True),
     Twin("pg.tls_scram_ok", "SSLRequest upgrade, verified SCRAM, query, and sentinel", tls_scram_ok,
          tls=True, starttls=True),
     Twin("pg.async_notify_and_notice_interleave", "Notice and notification interleaved with a query result",

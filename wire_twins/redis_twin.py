@@ -148,7 +148,9 @@ def tls_auth_acl_error(peer):
             return
         if args[0] == b"AUTH":
             peer.check("redis.auth_arity", len(args) in (2, 3))
-            authenticated = args[1:] in ([b"tck"], [b"default", b"tck"], [b"tck", b"tck"])
+            authenticated = args[1:] in (
+                [b"tck"], [b"default", b"tck"], [b"tck", b"tck"], [b"tck_ro", b"tck_ro_pass"],
+            )
             if authenticated:
                 peer.send(b"+OK\r\n", "RESP AUTH OK")
             else:
@@ -161,17 +163,23 @@ def tls_auth_acl_error(peer):
 
 def multi_exec_watch_abort(peer):
     args, version = negotiated_command(peer)
-    peer.check("redis.watch_command", args == [b"WATCH", b"k"], repr(args))
+    peer.check("redis.watch_command", args[0] == b"WATCH" and len(args) == 2, repr(args))
+    key = args[1]
     peer.send(b"+OK\r\n", "RESP WATCH")
-    for expected, response in (
-        ([b"MULTI"], b"+OK\r\n"),
-        ([b"SET", b"k", b"v"], b"+QUEUED\r\n"),
-        ([b"EXEC"], b"_\r\n" if version == b"3" else b"*-1\r\n"),
-    ):
+    peer.check("redis.transaction_multi", command(peer) == [b"MULTI"])
+    peer.send(b"+OK\r\n", "RESP MULTI")
+    args = command(peer)
+    peer.check("redis.transaction_set_watched_key", len(args) == 3 and args[:2] == [b"SET", key], repr(args))
+    peer.send(b"+QUEUED\r\n", "RESP SET")
+    peer.check("redis.transaction_exec", command(peer) == [b"EXEC"])
+    peer.send(b"_\r\n" if version == b"3" else b"*-1\r\n", "RESP EXEC")
+    args = command(peer)
+    if args == [b"MULTI"]:
+        peer.send(b"+OK\r\n", "RESP MULTI")
+        peer.check("redis.transaction_discard", command(peer) == [b"DISCARD"])
+        peer.send(b"+OK\r\n", "RESP DISCARD")
         args = command(peer)
-        peer.check("redis.transaction_command", args == expected, repr(args))
-        peer.send(response, f"RESP {expected[0].decode()}")
-    sentinel(peer)
+    sentinel(peer, args)
 
 
 def blocking_timeout_and_push(peer):

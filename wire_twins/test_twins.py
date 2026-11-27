@@ -68,7 +68,10 @@ TWIN_IDS = {
     "kafka.rebalance_illegal_generation",
     "kafka.ordered_headers_wire",
 }
-TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.tls_scram_ok", "redis.tls_auth_acl_error"}
+TLS_TWIN_IDS = {
+    "http.tls_premature_eof", "http.tls_bad_cert_and_sni", "pg.ssl_request_refused",
+    "pg.tls_scram_ok", "redis.tls_auth_acl_error",
+}
 
 
 def exact(stream, size):
@@ -378,8 +381,8 @@ class TwinTests(unittest.TestCase):
                         self.assertEqual(headers[b"sec-websocket-accept"], b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
                         for flags, payload in ((1, b"fragmented "), (0x89, b"tck-ping"), (0x80, "猫🚀".encode())):
                             self.assertEqual(exact(stream, 2 + len(payload)), bytes([flags, len(payload)]) + payload)
-                        client.sendall(masked(0x82, b"a\0b"))
-                        self.assertEqual(exact(stream, 5), b"\x82\x03a\0b")
+                        text = "echo 世界".encode()
+                        client.sendall(masked(0x01, text[:6]) + masked(0x80, text[6:]) + masked(0x82, b"a\0b"))
                         client.sendall(masked(0x8A, pong))
                         if success:
                             client.sendall(masked(0x88, b"\x03\xe8"))
@@ -387,6 +390,7 @@ class TwinTests(unittest.TestCase):
                         self.assertEqual(stream.read(1), b"")
                 self.assertIn("http.ws_normal_close" if success else "http.ws_pong_payload",
                               {item["name"] for item in trace["assertions"]})
+                self.assertEqual(sum(frame["name"] == "WS client mask" for frame in trace["frames"]), 5 if success else 4)
 
     def test_http_sse_split_crlf_and_utf8(self):
         with self.start("http.sse_utf8_crlf_split", pattern="4096") as (ready, trace):
@@ -631,14 +635,15 @@ class TwinTests(unittest.TestCase):
     def test_pg_ssl_request_refused_requires_disconnect(self):
         for close in (True, False):
             with self.subTest(close=close), self.start("pg.ssl_request_refused", success=close) as (ready, _):
-                with self.connect(ready) as (client, stream):
+                self.assertTrue(ready["tls"])
+                with socket.create_connection((ready["host"], ready["port"]), timeout=4) as client:
                     client.sendall(struct.pack("!II", 8, 80877103))
-                    self.assertEqual(exact(stream, 1), b"N")
+                    self.assertEqual(client.recv(1), b"N")
                     if close:
                         client.shutdown(socket.SHUT_WR)
                     else:
                         client.sendall(b"\0")
-                    self.assertEqual(stream.read(1), b"")
+                    self.assertEqual(client.recv(1), b"")
 
     def test_pg_tls_upgrade_scram_and_sentinel(self):
         for bad in (False, True):
@@ -732,6 +737,31 @@ class TwinTests(unittest.TestCase):
                 self.assertEqual(self.pg_read(stream, b"Z"), b"I")
                 self.pg_sentinel(client, stream)
 
+    def test_pg_matrix_followed_by_large_field_query(self):
+        with self.start("pg.type_matrix_and_large_rows", pattern="1024") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b"SELECT '-9223372036854775808'::int8 AS min_i8\0"))
+                self.pg_columns(stream, [
+                    (b"min_i8", 20, 8), (b"max_i8", 20, 8), (b"precise", 1700, -1), (b"nan", 701, 8),
+                    (b"pos_inf", 701, 8), (b"neg_inf", 701, 8), (b"binary", 17, -1), (b"instant", 1184, 8),
+                    (b"document", 3802, -1), (b"identifier", 2950, 16), (b"numbers", 1007, -1), (b"utf8", 25, -1),
+                ])
+                for _ in range(250):
+                    row = self.pg_read(stream, b"D")
+                    self.assertIn(b"{1,NULL,-3}", row)
+                    self.assertIn("naïve 東京 🙂".encode(), row)
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 250\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                client.sendall(self.pg_message(b"Q", b"SELECT repeat('x', 65536) AS payload FROM generate_series(1, 4)\0"))
+                self.pg_columns(stream, [(b"payload", 25, -1)])
+                for _ in range(4):
+                    self.pg_values(stream, b"x" * 65536)
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 4\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+
     @staticmethod
     def redis_request(*args):
         return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(arg), arg) for arg in args)
@@ -817,9 +847,9 @@ class TwinTests(unittest.TestCase):
         with self.start("redis.tls_auth_acl_error") as (ready, _):
             with self.connect(ready) as (client, stream):
                 self.assertIsInstance(client, ssl.SSLSocket)
-                client.sendall(self.redis_request(b"AUTH", b"tck", b"bad"))
+                client.sendall(self.redis_request(b"AUTH", b"tck_ro", b"wrong-tck-password"))
                 self.assertTrue(stream.readline().startswith(b"-WRONGPASS "))
-                client.sendall(self.redis_request(b"AUTH", b"tck", b"tck"))
+                client.sendall(self.redis_request(b"AUTH", b"tck_ro", b"tck_ro_pass"))
                 self.assertEqual(stream.readline(), b"+OK\r\n")
                 client.sendall(self.redis_request(b"FLUSHALL"))
                 self.assertTrue(stream.readline().startswith(b"-NOPERM "))
@@ -833,10 +863,14 @@ class TwinTests(unittest.TestCase):
                         client.sendall(self.redis_request(b"HELLO", b"3"))
                         hello = b"%3\r\n+server\r\n+redis\r\n+version\r\n+7.2.0\r\n+proto\r\n:3\r\n"
                         self.assertEqual(exact(stream, len(hello)), hello)
-                    for args, response in (
-                        ((b"WATCH", b"k"), b"+OK\r\n"), ((b"MULTI",), b"+OK\r\n"),
-                        ((b"SET", b"k", b"v"), b"+QUEUED\r\n"), ((b"EXEC",), null),
-                    ):
+                    key = b"k" if version == b"2" else b"watched"
+                    commands = [
+                        ((b"WATCH", key), b"+OK\r\n"), ((b"MULTI",), b"+OK\r\n"),
+                        ((b"SET", key, b"v"), b"+QUEUED\r\n"), ((b"EXEC",), null),
+                    ]
+                    if version == b"3":
+                        commands.extend([((b"MULTI",), b"+OK\r\n"), ((b"DISCARD",), b"+OK\r\n")])
+                    for args, response in commands:
                         client.sendall(self.redis_request(*args))
                         self.assertEqual(stream.readline(), response)
                     self.redis_sentinel(client, stream)
@@ -967,12 +1001,12 @@ class TwinTests(unittest.TestCase):
             with self.connect(ready) as (client, stream):
                 flags = self.mysql_login(client, stream)
                 self.assertEqual(flags & 0x30000, 0x30000)
-                self.mysql_send(client, 0, b"\x03SELECT 1 AS first; SELECT 2 AS second")
-                self.mysql_columns(stream, 1, b"first", 3, 11)
+                self.mysql_send(client, 0, b"\x03SELECT 1 AS n; SELECT 'second' AS value")
+                self.mysql_columns(stream, 1, b"n", 3, 11)
                 self.assertEqual(self.mysql_read(stream, 4), b"\x011")
                 self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\x0a\0")
-                self.mysql_columns(stream, 6, b"second", 3, 11)
-                self.assertEqual(self.mysql_read(stream, 9), b"\x012")
+                self.mysql_columns(stream, 6, b"value", 253, 6)
+                self.assertEqual(self.mysql_read(stream, 9), b"\x06second")
                 self.assertEqual(self.mysql_read(stream, 10), b"\xfe\0\0\2\0")
                 self.mysql_sentinel(client, stream)
 
