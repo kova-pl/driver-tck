@@ -289,16 +289,21 @@ class SuiteV2Tests(unittest.TestCase):
                 self.assertEqual(payload["target"]["ca_file"], direct["ca_file"])
                 self.assertEqual(payload["steps"][1]["sql"], "SELECT 1 FROM test_ns_table")
                 self.assertEqual([s["op"] for s in payload["steps"]], ["connect", "pg.query", "close"])
-                return observation(runner, payload, [{"id": "observe", "value": observed}])
+                result = observation(runner, payload, [{"id": "observe", "value": observed}])
+                result["audit"].update(fd_after=3 + fd_delta, fd_before=3, fd_delta=fd_delta)
+                return result
             events.append("primary")
             self.assertEqual(payload["target"]["port"], 25432)
             if timed_out:
                 raise InfraError("execution timed out")
             return observation(runner, payload)
 
-        for observed, timed_out, kind in ((value, False, None),
-                                          ({"kind": "int", "val": 2}, False, "observation_mismatch"),
-                                          (value, True, None)):
+        for observed, timed_out, fd_delta, kind in (
+            (value, False, 0, None),
+            ({"kind": "int", "val": 2}, False, 0, "observation_mismatch"),
+            (value, False, 1, "audit_leak"),
+            (value, True, 0, None),
+        ):
             with self.subTest(timed_out=timed_out, kind=kind), TemporaryDirectory(dir=self.path) as directory:
                 events.clear()
                 with (patch.object(self.suite, "_prepare_compose", return_value=("pg", direct)),
@@ -312,6 +317,9 @@ class SuiteV2Tests(unittest.TestCase):
                         self.assertEqual(failure.kind if failure else None, kind)
                         if failure:
                             self.assertEqual(failure.detail["reference"], "post_check")
+                            if fd_delta:
+                                self.assertEqual(failure.detail["path"], "audit.fd_delta")
+                                self.assertEqual(failure.detail["actual"], 1)
                             self.assertTrue((Path(directory) / "post_check.failure.json").is_file())
                 self.assertEqual(events, ["proxy on", "primary", "proxy off", "observer"])
 

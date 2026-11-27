@@ -119,9 +119,8 @@ def compare(request, observations, expected=(), *, expected_by_runner=None, name
     """Return the first driver failure, ordered by audit, step, then field."""
     for runner, result in observations.items():
         audit = result["audit"]
-        if runner == "keel" or audit.get("runtime_audit") is True:
-            if failure := check_audit(audit):
-                return failure
+        if failure := check_audit(audit, managed_heap=runner == "go"):
+            return Failure(failure.kind, failure.layer, {"runner": runner, **failure.detail})
 
     keel = observations.get("keel")
     projections = {item["id"]: item for item in expected}
