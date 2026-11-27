@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  KEEL_REVISION: 3b5623088071afa0eec1757e0ba367e575ecb5a0
+  KEEL_REVISION: ${{ vars.TCK_KEEL_REVISION || '8e110c2dfdc300aa359359d81a523652601972bf' }}
 
 jobs:
   compiler:
@@ -75,6 +75,8 @@ jobs:
             name: L1 and HTTP cross-talk
           - tier: l2
             name: L2 Docker Compose
+          - tier: soak
+            name: Soak and concurrent sessions
     env:
       TCK_TIER: ${{ matrix.tier }}
     steps:
@@ -109,7 +111,7 @@ jobs:
         working-directory: runners/go
         run: go test ./...
       - name: Start Docker fixtures
-        if: matrix.tier == 'l2'
+        if: matrix.tier == 'l2' || matrix.tier == 'soak'
         run: ./bin/tck up --profiles all
       - name: Run TCK
         run: |
@@ -123,13 +125,26 @@ jobs:
               > "ci-artifacts/$name.json" || status=$?
             if (( status > code )); then code=$status; fi
           }
-          if [[ "$TCK_TIER" == l1 ]]; then
-            run_report l1-crosstalk --tier l1,crosstalk --protocol http,pg,redis
-            run_report l1-go --tier l1 --protocol mysql,kafka --runner go --allow-not-implemented
-          else
-            run_report l2 --tier l2 --protocol http,pg,redis
-            run_report l2-go --tier l2 --protocol mysql,kafka --runner go
-          fi
+          case "$TCK_TIER" in
+            l1)
+              run_report l1-crosstalk --tier l1,crosstalk --protocol http,pg,redis --strict-runtime-audit
+              run_report l1-go --tier l1 --protocol mysql,kafka --runner go
+              ;;
+            l2)
+              run_report l2 --tier l2 --protocol http,pg,redis
+              run_report l2-go --tier l2 --protocol mysql,kafka --runner go
+              ;;
+            soak)
+              selection="$(./bin/tck discover --tier soak --protocol http,pg,redis --format json)"
+              if [[ "$selection" != '[]' ]]; then
+                run_report soak --tier soak --protocol http,pg,redis
+              fi
+              selection="$(./bin/tck discover --tier soak --protocol mysql,kafka --format json)"
+              if [[ "$selection" != '[]' ]]; then
+                run_report soak-go --tier soak --protocol mysql,kafka --runner go
+              fi
+              ;;
+          esac
           exit "$code"
       - name: Summarize results
         if: always()
@@ -172,5 +187,5 @@ jobs:
             !ci-artifacts/**/build/*-runner
           if-no-files-found: warn
       - name: Stop Docker fixtures
-        if: always() && matrix.tier == 'l2'
+        if: always() && (matrix.tier == 'l2' || matrix.tier == 'soak')
         run: ./bin/tck down
