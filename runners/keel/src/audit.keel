@@ -7,6 +7,7 @@ import std.fmt.{fmt_i64}
 import std.text.{parse_i64, trim}
 
 extern "c" fn fcntl(fd: i32, command: i32) -> i32
+extern "c" fn keel_default_reactor() -> i64
 
 // Native audit hooks from include/keel/runtime/rt_collections.h.
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -14,6 +15,11 @@ extern "c" fn keel_rt_audit_live_handles() -> i64
 extern "c" fn keel_rt_audit_oom_arm(fail_after: i64) -> void
 extern "c" fn keel_rt_audit_oom_disarm() -> void
 extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+pub fn initialize_audit_reactor() -> void {
+    // Exclude the process-wide reactor from application descriptor counts.
+    let _reactor = unsafe { keel_default_reactor() }
+}
 
 pub fn arm_oom(fail_after: i64) -> void { unsafe { keel_rt_audit_oom_arm(fail_after) } }
 pub fn disarm_oom() -> void { unsafe { keel_rt_audit_oom_disarm() } }

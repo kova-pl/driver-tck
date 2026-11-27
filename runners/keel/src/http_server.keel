@@ -1,5 +1,6 @@
 package keel_tck_runner
 
+import audit
 import http_wire
 import http_ws
 import request
@@ -15,6 +16,7 @@ import std.text.{parse_i64}
 struct ServerOptions {
     port: i64,
     ready_file: String,
+    audit_file: String,
     max_requests: i64,
     timeout_ns: i64,
     tls_cert: String,
@@ -23,7 +25,7 @@ struct ServerOptions {
 
 fn parse_server_options(argv: Vec[String]) -> Option[ServerOptions] {
     let mut options = ServerOptions {
-        port: -1, ready_file: "", max_requests: 0, timeout_ns: 0, tls_cert: "", tls_key: "",
+        port: -1, ready_file: "", audit_file: "", max_requests: 0, timeout_ns: 0, tls_cert: "", tls_key: "",
     }
     let mut i = 2
     while i < argv.len() {
@@ -34,6 +36,8 @@ fn parse_server_options(argv: Vec[String]) -> Option[ServerOptions] {
             if options.port < 0 || options.port > 65535 { return None }
         } else if flag == "--ready-file" && options.ready_file == "" && value != "" {
             options.ready_file = value
+        } else if flag == "--audit-file" && options.audit_file == "" && value != "" {
+            options.audit_file = value
         } else if flag == "--max-requests" {
             options.max_requests = parse_i64(value) orelse { return None }
             if options.max_requests < 0 { return None }
@@ -190,11 +194,7 @@ fn serve(server: FixtureServer, timeout_ns: i64) -> i64 {
     return done.recv() catch |_| { 1 }
 }
 
-pub fn http_server_cli(argv: Vec[String]) -> i64 {
-    let options = parse_server_options(argv) orelse {
-        println("invalid --http-server arguments")
-        return 2
-    }
+fn serve_http(options: ServerOptions) -> i64 {
     let listener = tck_http_bind(options.port, options.tls_cert, options.tls_key) catch |_| {
         println("cannot bind HTTP listener")
         return 1
@@ -217,4 +217,22 @@ pub fn http_server_cli(argv: Vec[String]) -> i64 {
         io_timeout: if options.timeout_ns > 0 { options.timeout_ns } else { 5000000000 },
     }
     return serve(server, options.timeout_ns)
+}
+
+pub fn http_server_cli(argv: Vec[String]) -> i64 {
+    let options = parse_server_options(argv) orelse {
+        println("invalid --http-server arguments")
+        return 2
+    }
+    if options.audit_file == "" { return serve_http(options) }
+    initialize_audit_reactor()
+    let fd_before = open_fds()
+    let runtime_before = runtime_audit_snapshot()
+    let status = serve_http(options)
+    let audit = audit_value(fd_before, open_fds(), 0, runtime_before)
+    write_file(options.audit_file, audit) catch |_| {
+        println("cannot write HTTP server audit file")
+        return 1
+    }
+    return status
 }

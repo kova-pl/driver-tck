@@ -16,7 +16,7 @@ fn protocol_capability(features: Option[String]) -> String {
 
 fn capabilities() -> void {
     println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
-        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\",\"tls_server\"]}," ++
+        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\",\"tls_server\",\"server_runtime_audit\"]}," ++
         "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," ++
         "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\",\"subscribe\"]}," ++
         "\"mysql\":" ++ protocol_capability(mysql_features()) ++ "," ++
@@ -77,6 +77,6 @@ fn main() -> i64 {
     }
     if mode == "--http-server" { return http_server_cli(argv) }
     println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] [--soak-rounds N] | " ++
-        "--http-server --port PORT --ready-file FILE [--max-requests N] [--timeout-ms MS] [--tls-cert PATH --tls-key PATH]")
+        "--http-server --port PORT --ready-file FILE [--audit-file FILE] [--max-requests N] [--timeout-ms MS] [--tls-cert PATH --tls-key PATH]")
     return 2
 }

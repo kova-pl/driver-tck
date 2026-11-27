@@ -752,6 +752,33 @@ for _ in range(rounds):
         self.assertIsNone(failure)
         self.assertEqual(events, ["client finished", "shutdown"])
 
+    def test_keel_http_server_audit_vetoes_successful_client(self):
+        candidate = scenario(tier="crosstalk", fixture={"kind": "http_server", "runner": "keel"})
+        self.suite.capabilities["keel"] = {"http": {"features": ["server_runtime_audit"]}}
+        audit_path = self.path / "keel-server.audit.json"
+
+        @contextmanager
+        def background(command, *_):
+            self.assertEqual(command[command.index("--audit-file") + 1], str(audit_path))
+
+            def wait(**_):
+                audit_path.write_text(json.dumps({"supported": True, "runtime_audit": True, "fd_delta": 0,
+                                                 "live_alloc_delta": 0, "live_bytes_delta": 0, "live_handles_delta": 1}))
+                return 0
+
+            yield SimpleNamespace(wait=wait)
+
+        def request(_binary, runner, payload, _directory):
+            return observation(runner, payload)
+
+        with (patch("tck.runner_bridge._ready", return_value={"host": "127.0.0.1", "port": 8080, "runner": "keel"}),
+              patch("tck.runner_bridge._background", background),
+              patch.object(self.suite, "_request", side_effect=request)):
+            _, _, failure = self.suite._run_http(candidate, "go", "ns", self.path)
+        self.assertEqual(failure.kind, "audit_leak")
+        self.assertEqual(failure.detail["path"], "audit.live_handles_delta")
+        self.assertEqual(failure.detail["participant"], "server")
+
 
 class CertificatesTests(unittest.TestCase):
     def test_gen_certs_trusted_sans_permissions_and_reuse(self):

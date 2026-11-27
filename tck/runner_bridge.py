@@ -654,6 +654,10 @@ class Suite:
             str(self.build(server)), "--http-server", "--port", "0", "--ready-file", str(ready),
             "--max-requests", str(count), "--timeout-ms", str(timeout_ms * max(2, count)),
         ]
+        features = self.capabilities.get(server, {}).get("http", {}).get("features", ())
+        audit_path = directory / f"{server}-server.audit.json" if "server_runtime_audit" in features else None
+        if audit_path is not None:
+            command += ["--audit-file", str(audit_path)]
         tls = {}
         if fixture.get("tls"):
             certificates = _certificates()
@@ -677,6 +681,12 @@ class Suite:
                     drain = request["steps"][drain_index]
                     expected = [{"id": drain["id"], "outcome": "ok", "http_response": {"status": 200, "body": "drained"}}]
                     assertion = compare(request, {runner: obs}, expected)
+                if audit_path is not None:
+                    audit = _json_file(audit_path)
+                    if not isinstance(audit, dict):
+                        raise InfraError(f"invalid {server} HTTP server audit")
+                    if failure := check_audit(audit, require_runtime=True):
+                        assertion = replace(failure, detail={**failure.detail, "runner": server, "participant": "server"})
             elif process.poll() not in (0, None):
                 raise InfraError(f"{server} HTTP fixture exited {process.returncode}")
         return request, obs, assertion
@@ -845,6 +855,7 @@ class Suite:
             for name, filename in ((f"{runner}_request", "request.json"),
                                    (f"{runner}_result", f"{runner}.result.json"),
                                    (f"{runner}_trace", "twin.trace.json"),
+                                   ("keel_server_audit", "keel-server.audit.json"),
                                    (f"{runner}_observer", "go.result.post_check.json")):
                 path = runner_dir / filename
                 if path.is_file():

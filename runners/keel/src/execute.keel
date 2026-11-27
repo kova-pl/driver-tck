@@ -19,7 +19,6 @@ import std.mem.{ArenaMgr}
 import std.pg.{PgClient}
 import std.task.{monotonic_now_ns}
 
-extern "c" fn keel_default_reactor() -> i64
 extern "c" fn keel_current_frame() -> i64
 extern "c" fn keel_cancel_init(token: *mut u8, parent: i64, deadline_ns: i64) -> void
 // Stage-1's runtime exposes the task token but no deadline setter. On
@@ -183,8 +182,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     defer result_steps.close()
     result_steps.begin_array()
 
-    // Initialize the runtime reactor before measuring application descriptors.
-    unsafe { keel_default_reactor() }
+    initialize_audit_reactor()
     let resources = ResourceAudit.create()
     defer resources.destroy()
     let live_before = resources.live()
