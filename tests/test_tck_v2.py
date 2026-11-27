@@ -404,7 +404,7 @@ class SuiteV2Tests(unittest.TestCase):
             if case in {"skip", "strict"}:
                 result["audit"]["runtime_audit"] = False
             elif oom_after == 0 and case not in {"no_hits", "ignored_hit"}:
-                result["steps"][1].update(outcome="err", error_category="oom")
+                result["steps"][1].update(outcome="err", error_category="oom", conn_alive_after=False)
                 result["audit"]["oom_injected"] = 1
             if case == "ignored_hit":
                 result["audit"]["oom_injected"] = 1
@@ -424,6 +424,28 @@ class SuiteV2Tests(unittest.TestCase):
                 self.assertEqual(failure.kind if failure else None, kind)
                 self.assertEqual(bool(skipped), case == "skip")
                 self.assertEqual(calls, list(range(attempts)))
+
+    def test_oom_sweep_requires_closed_session_through_explicit_close(self):
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test", "sweep": "oom_alloc"})
+        request = candidate.request({}, "ns")
+        baseline = observation("keel", request)
+        result = v2_audit(observation("keel", request, [
+            {"id": "connect", "outcome": "err", "error_category": "oom", "conn_alive_after": False},
+            {"id": "query", "outcome": "err", "error_category": "closed", "conn_alive_after": False},
+        ]), oom_injected=1)
+        self.assertEqual(self.suite._check_sweep(candidate, "keel", request, result, None, baseline), (None, None))
+        for index, changes, field in (
+            (0, {"conn_alive_after": True}, "conn_alive_after"),
+            (1, {"outcome": "ok", "error_category": "none"}, "error_category"),
+            (1, {"conn_alive_after": True}, "conn_alive_after"),
+            (2, {"outcome": "err", "error_category": "closed"}, "error_category"),
+        ):
+            with self.subTest(index=index, changes=changes):
+                bad = deepcopy(result)
+                bad["steps"][index].update(changes)
+                failure, _ = self.suite._check_sweep(candidate, "keel", request, bad, None, baseline)
+                self.assertEqual(failure.detail["step"], bad["steps"][index]["id"])
+                self.assertEqual(failure.detail["path"], field)
 
     def test_concurrent_identical_workers_overlap_and_audit_every_round(self):
         candidate = scenario(tier="soak", soak_rounds=3, concurrency={"workers": 3, "mode": "identical"})

@@ -941,12 +941,23 @@ class Suite:
         if injected is None:
             return Failure("audit_unavailable", "runner", {"path": "audit.oom_injected", "actual": None}), None
         if injected or "oom" in categories:
-            if injected == 1 and errors and errors[0] == "oom" and not (set(errors) - {"oom", "closed"}):
-                return None, None
-            return Failure("observation_mismatch", scenario.protocol, {
-                "path": "steps.error_category", "expected": "oom followed by clean closure", "actual": errors,
-                "oom_injected": injected,
-            }), None
+            if injected != 1 or not errors or errors[0] != "oom":
+                return Failure("observation_mismatch", scenario.protocol, {
+                    "path": "steps.error_category", "expected": "oom followed by clean closure", "actual": errors,
+                    "oom_injected": injected,
+                }), None
+            first = categories.index("oom")
+            for index, step in enumerate(result["steps"][first:], first):
+                category = "none" if step["op"] == "close" else ("oom" if index == first else "closed")
+                required = {"error_category": category, "outcome": "ok" if category == "none" else "err",
+                            "conn_alive_after": False}
+                for field, expected in required.items():
+                    if step[field] != expected:
+                        return Failure("observation_mismatch", scenario.protocol, {
+                            "step": step["id"], "path": field, "expected": expected, "actual": step[field],
+                            "oom_injected": injected,
+                        }), None
+            return None, None
         expected = [{"id": step["id"], **{field: step[field] for field in FIELDS}}
                     for step in baseline["steps"]]
         return (self._wire_failure(runner, assertion) if assertion else
