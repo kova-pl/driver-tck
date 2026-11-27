@@ -1,0 +1,36 @@
+schema_version: "1.0"
+id: sqlite.memory_crud_and_sentinel.01
+description: Exercise CRUD and verify a same-connection sentinel in a private memory database.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+  - {id: insert, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''old''), (2, ''remove'')'}
+  - {id: update, op: sqlite.exec, sql: UPDATE items SET value = 'updated' WHERE id = 1}
+  - {id: delete, op: sqlite.exec, sql: DELETE FROM items WHERE id = 2}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: sentinel, op: sqlite.sentinel, token: Keel's SQLite sentinel}
+  - {id: close, op: close}
+expected:
+  - {id: connect, tx_status: idle, conn_alive_after: true}
+  - {id: schema, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [], rows: []}}
+  - {id: insert, value: {kind: rows, command_tag: '', affected_rows: 2, columns: [], rows: []}}
+  - {id: update, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: delete, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id, value], rows: [[{kind: int, val: 1}, {kind: text, val: updated}]]}}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: Keel's SQLite sentinel}]
+  - {id: close, tx_status: none, conn_alive_after: false}

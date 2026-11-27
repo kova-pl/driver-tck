@@ -59,16 +59,17 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         data = json.loads(result.stdout)
         self.assertTrue(data["valid"])
-        self.assertGreaterEqual(data["scenario_count"], 25)
+        self.assertGreaterEqual(data["scenario_count"], 120)
 
     def test_discover_catalog_and_filter(self):
         result = cli("discover", "--format", "json")
         self.assertEqual(result.returncode, 0, result.stderr)
         all_scenarios = json.loads(result.stdout)
         self.assertEqual(len(all_scenarios), len({item["scenario_id"] for item in all_scenarios}))
-        self.assertEqual({item["protocol"] for item in all_scenarios}, {"http", "pg", "redis", "mysql", "kafka"})
+        self.assertEqual({item["protocol"] for item in all_scenarios},
+                         {"http", "pg", "redis", "mysql", "kafka", "sqlite"})
         for item in all_scenarios:
-            if item["protocol"] in {"mysql", "kafka"}:
+            if item["protocol"] in {"mysql", "kafka", "sqlite"}:
                 self.assertEqual(item["driver_maturity"], "spec_ready")
         filtered = cli("discover", "--tier", "crosstalk", "--protocol", "http", "--format=json")
         self.assertEqual(filtered.returncode, 0, filtered.stderr)

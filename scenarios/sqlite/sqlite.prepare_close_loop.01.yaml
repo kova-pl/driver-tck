@@ -1,0 +1,26 @@
+schema_version: "1.0"
+id: sqlite.prepare_close_loop.01
+description: Prepare, bind, query and close 50 statements on one audited connection.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: loop, op: sqlite.prepare_loop, sql: 'SELECT ? AS value', iterations: 50, params: [{kind: int, val: '42'}]}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: loop, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: int, val: 42}]]}}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

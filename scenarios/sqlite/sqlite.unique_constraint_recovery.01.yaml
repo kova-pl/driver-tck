@@ -1,0 +1,42 @@
+schema_version: "1.0"
+id: sqlite.unique_constraint_recovery.01
+description: Preserve the extended UNIQUE code and keep using the original connection.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: sqlite.exec, sql: 'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT UNIQUE)'}
+  - {id: insert, op: sqlite.exec, sql: 'INSERT INTO users VALUES (1, ''unique'')'}
+  - {id: duplicate, op: sqlite.exec_params, sql: 'INSERT INTO users VALUES (?, ?)', params: [{kind: int, val: '2'}, {kind: text, val: unique}]}
+  - {id: syntax, op: sqlite.query, sql: SELEC id FROM users}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: recover, op: sqlite.exec_params, sql: 'INSERT INTO users VALUES (?, ?)', params: [{kind: int, val: '2'}, {kind: text, val: new}]}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, name FROM users ORDER BY id'}
+  - {id: close, op: close}
+expected:
+  - {id: duplicate, outcome: err, error_category: server_rejected, protocol_code: '2067', conn_alive_after: true, tx_status: idle}
+  - {id: syntax, outcome: err, error_category: server_rejected, protocol_code: '1', conn_alive_after: true, tx_status: idle}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]
+  - {id: recover, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - id: read
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, name]
+      rows:
+        - [{kind: int, val: 1}, {kind: text, val: unique}]
+        - [{kind: int, val: 2}, {kind: text, val: new}]

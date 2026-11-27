@@ -1,0 +1,51 @@
+schema_version: "1.0"
+id: sqlite.savepoint_nested.01
+description: Roll back an inner savepoint while preserving outer work and committing it.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+  - {id: begin, op: sqlite.begin}
+  - {id: outer, op: sqlite.savepoint, name: outer}
+  - {id: seed, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''before'')'}
+  - {id: inner, op: sqlite.savepoint, name: inner}
+  - {id: discard, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''discard'')'}
+  - {id: undo_inner, op: sqlite.rollback_to, name: inner}
+  - {id: release_inner, op: sqlite.release_savepoint, name: inner}
+  - {id: kept, op: sqlite.exec, sql: 'INSERT INTO items VALUES (3, ''kept'')'}
+  - {id: release_outer, op: sqlite.release_savepoint, name: outer}
+  - {id: commit, op: sqlite.commit}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: outer, tx_status: in_tx, conn_alive_after: true}
+  - {id: inner, tx_status: in_tx, conn_alive_after: true}
+  - {id: undo_inner, tx_status: in_tx, conn_alive_after: true}
+  - {id: release_inner, tx_status: in_tx, conn_alive_after: true}
+  - {id: release_outer, tx_status: in_tx, conn_alive_after: true}
+  - {id: commit, tx_status: idle, conn_alive_after: true}
+  - id: read
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, value]
+      rows:
+        - [{kind: int, val: 1}, {kind: text, val: before}]
+        - [{kind: int, val: 3}, {kind: text, val: kept}]
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

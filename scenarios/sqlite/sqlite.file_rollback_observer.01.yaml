@@ -1,0 +1,48 @@
+schema_version: "1.0"
+id: sqlite.file_rollback_observer.01
+description: An independent connection sees neither the explicitly rolled-back row nor the pending row at close.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: file
+  setup:
+    - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+    - {id: seed, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''before'')'}
+  post_check:
+    - {id: observe, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  post_check_expected:
+    - {id: observe, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id, value], rows: [[{kind: int, val: 1}, {kind: text, val: before}]]}}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: begin_discard, op: sqlite.begin}
+  - {id: discard, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''rolled back'')'}
+  - {id: rollback, op: sqlite.rollback}
+  - {id: begin_pending, op: sqlite.begin}
+  - {id: pending, op: sqlite.exec, sql: 'INSERT INTO items VALUES (3, ''pending'')'}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: rollback, tx_status: idle, conn_alive_after: true}
+  - id: read
+    tx_status: in_tx
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, value]
+      rows:
+        - [{kind: int, val: 1}, {kind: text, val: before}]
+        - [{kind: int, val: 3}, {kind: text, val: pending}]
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

@@ -352,6 +352,32 @@ class SuiteV2Tests(unittest.TestCase):
             self.assertFalse(group[0][2].parent.exists())
         self.assertNotEqual(visits[0][2], visits[4][2])
 
+    def test_sqlite_oom_sweep_uses_fresh_files_and_runtime_audit(self):
+        candidate = scenario("sqlite", fixture={"kind": "sqlite", "mode": "file",
+                                                "sweep": "oom_alloc", "sweep_points": 2})
+        directory = self.path / "sqlite-sweep"
+        directory.mkdir()
+        trials = {}
+
+        def request(_binary, runner, payload, worker_dir, *, extra_args=()):
+            db = Path(payload["target"]["database"])
+            self.assertTrue(db.is_relative_to(worker_dir))
+            db.touch()
+            trials[extra_args] = db
+            injected = int(bool(extra_args))
+            result = v2_audit(observation(runner, payload), oom_injected=injected)
+            if injected:
+                result["steps"][1].update(outcome="err", error_category="oom", conn_alive_after=False)
+            return result
+
+        with patch.object(self.suite, "_request", side_effect=request):
+            failure, skipped, _ = self.suite._round(candidate, ["keel"], directory)
+        self.assertIsNone(failure)
+        self.assertIsNone(skipped)
+        self.assertEqual(set(trials), {(), ("--oom-fail-after", "0"), ("--oom-fail-after", "1")})
+        self.assertEqual(len(set(trials.values())), 3)
+        self.assertTrue(all(not path.parent.exists() for path in trials.values()))
+
     def test_independent_post_check_pass_mismatch_and_after_timeout(self):
         direct = {"host": "127.0.0.1", "port": 15432, "tls": True, "ca_file": str(self.path / "ca.pem")}
         value = {"kind": "int", "val": 1}

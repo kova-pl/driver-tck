@@ -1,0 +1,32 @@
+schema_version: "1.0"
+id: sqlite.read_only_write_reject.01
+description: Reject a write with SQLITE_READONLY and read and run a sentinel on the same connection.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: file
+  read_only: true
+  setup:
+    - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+    - {id: seed, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''before'')'}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: write, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''invalid'')'}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: write, outcome: err, error_category: server_rejected, protocol_code: '8', conn_alive_after: true, tx_status: idle}
+  - {id: read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id, value], rows: [[{kind: int, val: 1}, {kind: text, val: before}]]}}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

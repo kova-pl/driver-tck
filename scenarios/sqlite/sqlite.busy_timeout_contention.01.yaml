@@ -1,0 +1,86 @@
+schema_version: "1.0"
+id: sqlite.busy_timeout_contention.01
+description: Observe SQLITE_BUSY under a held write lock and retry BEGIN IMMEDIATE on the same connection.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: file
+  wal: true
+  busy_timeout_ms: 50
+  setup:
+    - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+  post_check:
+    - {id: observe, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  post_check_expected:
+    - id: observe
+      value:
+        kind: rows
+        command_tag: ''
+        affected_rows: 0
+        columns: [id, value]
+        rows:
+          - [{kind: int, val: 1}, {kind: text, val: holder}]
+          - [{kind: int, val: 2}, {kind: text, val: contender}]
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+    - name: holder
+      sync:
+        lock: {signal: lock_held}
+        commit: {wait_for: busy_seen, signal: lock_released}
+      steps:
+        - {id: connect, op: connect}
+        - {id: lock, op: sqlite.begin_immediate}
+        - {id: insert, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''holder'')'}
+        - {id: commit, op: sqlite.commit}
+        - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+        - {id: close, op: close}
+      expected:
+        - {id: lock, tx_status: in_tx, conn_alive_after: true}
+        - {id: insert, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+        - {id: commit, tx_status: idle, conn_alive_after: true}
+        - id: sentinel
+          conn_alive_after: true
+          value:
+            kind: rows
+            command_tag: ''
+            affected_rows: 0
+            columns: [sentinel]
+            rows:
+              - [{kind: text, val: keel_sync_ok}]
+    - name: contender
+      sync:
+        busy: {wait_for: lock_held, signal: busy_seen}
+        retry: {wait_for: lock_released}
+      steps:
+        - {id: connect, op: connect}
+        - {id: timeout, op: sqlite.query, sql: PRAGMA busy_timeout}
+        - {id: busy, op: sqlite.begin_immediate}
+        - {id: retry, op: sqlite.begin_immediate}
+        - {id: insert, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''contender'')'}
+        - {id: commit, op: sqlite.commit}
+        - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+        - {id: close, op: close}
+      expected:
+        - {id: timeout, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [timeout], rows: [[{kind: int, val: 50}]]}}
+        - {id: busy, outcome: err, error_category: timeout, protocol_code: '5', conn_alive_after: true, tx_status: idle}
+        - {id: retry, tx_status: in_tx, conn_alive_after: true}
+        - {id: insert, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+        - {id: commit, tx_status: idle, conn_alive_after: true}
+        - id: sentinel
+          conn_alive_after: true
+          value:
+            kind: rows
+            command_tag: ''
+            affected_rows: 0
+            columns: [sentinel]
+            rows:
+              - [{kind: text, val: keel_sync_ok}]

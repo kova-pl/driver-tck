@@ -109,6 +109,8 @@ jobs:
       - name: Test the Go oracle
         if: matrix.tier == 'l1'
         working-directory: runners/go
+        env:
+          CGO_ENABLED: '0'
         run: go test ./...
       - name: Start Docker fixtures
         if: matrix.tier == 'l2' || matrix.tier == 'soak'
@@ -129,6 +131,8 @@ jobs:
             l1)
               run_report l1-crosstalk --tier l1,crosstalk --protocol http,pg,redis --strict-runtime-audit
               run_report l1-go --tier l1 --protocol mysql,kafka --runner go
+              run_report sqlite-go --protocol sqlite --runner go
+              run_report sqlite-keel --protocol sqlite --runner keel --allow-not-implemented
               ;;
             l2)
               run_report l2 --tier l2 --protocol http,pg,redis

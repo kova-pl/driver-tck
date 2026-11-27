@@ -1,0 +1,47 @@
+schema_version: "1.0"
+id: sqlite.tx_commit_rollback.01
+description: Read pending writes locally, commit one write and roll back another.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)'}
+  - {id: begin_commit, op: sqlite.begin}
+  - {id: seed, op: sqlite.exec, sql: 'INSERT INTO items VALUES (1, ''before'')'}
+  - {id: pending, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: commit, op: sqlite.commit}
+  - {id: begin_rollback, op: sqlite.begin}
+  - {id: discard, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''discard'')'}
+  - {id: rollback, op: sqlite.rollback}
+  - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: begin_commit, tx_status: in_tx, conn_alive_after: true}
+  - id: pending
+    tx_status: in_tx
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, value]
+      rows:
+        - [{kind: int, val: 1}, {kind: text, val: before}]
+  - {id: commit, tx_status: idle, conn_alive_after: true}
+  - {id: begin_rollback, tx_status: in_tx, conn_alive_after: true}
+  - {id: rollback, tx_status: idle, conn_alive_after: true}
+  - {id: read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id, value], rows: [[{kind: int, val: 1}, {kind: text, val: before}]]}}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

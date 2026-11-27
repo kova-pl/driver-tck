@@ -1,0 +1,31 @@
+schema_version: "1.0"
+id: sqlite.oom_alloc_sweep.01
+description: Inject allocation failures in an audited SQLite session with parameter and BLOB allocations.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+  sweep: oom_alloc
+  sweep_points: 16
+runners: [keel]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: sqlite.exec, sql: CREATE TABLE payloads (value BLOB)}
+  - {id: insert, op: sqlite.exec_params, sql: 'INSERT INTO payloads VALUES (?)', params: [{kind: bytes_b64, val: AEH/}]}
+  - {id: read, op: sqlite.query_params, sql: 'SELECT value FROM payloads WHERE value = ?', params: [{kind: bytes_b64, val: AEH/}]}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: insert, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: bytes_b64, val: AEH/}]]}}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

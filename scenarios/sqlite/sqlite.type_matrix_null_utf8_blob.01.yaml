@@ -1,0 +1,46 @@
+schema_version: "1.0"
+id: sqlite.type_matrix_null_utf8_blob.01
+description: Decode SQLite storage classes including integer limits, UTF-8 and binary NUL.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - id: types
+    op: sqlite.query
+    sql: >-
+      SELECT NULL AS absent, '' AS empty, -9223372036854775808 AS minimum,
+      9223372036854775807 AS maximum, 1.25 AS real_value, '猫' AS cat,
+      '🚀' AS rocket, X'610062FF' AS blob_value, X'' AS empty_blob
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - id: types
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [absent, empty, minimum, maximum, real_value, cat, rocket, blob_value, empty_blob]
+      rows:
+        - - {kind: 'null'}
+          - {kind: text, val: ''}
+          - {kind: int, val: -9223372036854775808}
+          - {kind: int, val: 9223372036854775807}
+          - {kind: double, val: '1.25'}
+          - {kind: text, val: 猫}
+          - {kind: text, val: 🚀}
+          - {kind: bytes_b64, val: YQBi/w==}
+          - {kind: bytes_b64, val: ''}
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]

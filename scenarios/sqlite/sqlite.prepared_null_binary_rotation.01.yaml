@@ -1,0 +1,64 @@
+schema_version: "1.0"
+id: sqlite.prepared_null_binary_rotation.01
+description: Rebind a prepared statement across NULL, empty, integer, real and BLOB values.
+protocol: sqlite
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: sqlite
+  mode: memory
+  setup:
+    - {id: create, op: sqlite.exec, sql: 'CREATE TABLE values_seen (position INTEGER, value)'}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: bind_null, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '1'}, {kind: 'null'}]}
+  - {id: bind_empty, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '2'}, {kind: text, val: ''}]}
+  - {id: bind_int, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '3'}, {kind: int, val: '-7'}]}
+  - {id: bind_blob, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '4'}, {kind: bytes_b64, val: AEH/}]}
+  - {id: bind_float, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '5'}, {kind: float, val: '2.5'}]}
+  - {id: bind_empty_blob, op: sqlite.exec_params, sql: 'INSERT INTO values_seen VALUES (?, ?)', params: [{kind: int, val: '6'}, {kind: bytes_b64, val: ''}]}
+  - {id: echo_null, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: 'null'}]}
+  - {id: echo_empty, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: text, val: ''}]}
+  - {id: echo_int, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: int, val: '-7'}]}
+  - {id: echo_blob, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: bytes_b64, val: AEH/}]}
+  - {id: echo_float, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: float, val: '2.5'}]}
+  - {id: echo_empty_blob, op: sqlite.query_params, sql: 'SELECT ? AS value', params: [{kind: bytes_b64, val: ''}]}
+  - {id: read, op: sqlite.query, sql: SELECT value FROM values_seen ORDER BY position}
+  - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
+  - {id: close, op: close}
+expected:
+  - {id: bind_null, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: bind_empty, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: bind_int, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: bind_blob, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: bind_float, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: bind_empty_blob, value: {kind: rows, command_tag: '', affected_rows: 1, columns: [], rows: []}}
+  - {id: echo_null, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: 'null'}]]}}
+  - {id: echo_empty, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: text, val: ''}]]}}
+  - {id: echo_int, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: int, val: -7}]]}}
+  - {id: echo_blob, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: bytes_b64, val: AEH/}]]}}
+  - {id: echo_float, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: double, val: '2.5'}]]}}
+  - {id: echo_empty_blob, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: bytes_b64, val: ''}]]}}
+  - id: read
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [value]
+      rows:
+        - [{kind: 'null'}]
+        - [{kind: text, val: ''}]
+        - [{kind: int, val: -7}]
+        - [{kind: bytes_b64, val: AEH/}]
+        - [{kind: double, val: '2.5'}]
+        - [{kind: bytes_b64, val: ''}]
+  - id: sentinel
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [sentinel]
+      rows:
+        - [{kind: text, val: keel_sync_ok}]
