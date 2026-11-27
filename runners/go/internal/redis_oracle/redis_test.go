@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/big"
@@ -123,5 +124,75 @@ func TestClassification(t *testing.T) {
 		if category, code := New(contract.Target{}).Classify(tc.err); category != tc.want || code != "" {
 			t.Errorf("Classify(%v) = %q, %q, want %q and empty code", tc.err, category, code, tc.want)
 		}
+	}
+}
+
+func TestSubscriptionPushKeepsCommandReplyAligned(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	addr := listener.Addr().(*net.TCPAddr)
+	s := New(contract.Target{Host: addr.IP.String(), Port: addr.Port, ProtocolVersion: 3, TimeoutMS: 1000})
+	defer s.Close(t.Context())
+	if err := s.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		for _, exchange := range [][2]string{
+			{"*2\r\n$5\r\nhello\r\n$1\r\n3\r\n", "%1\r\n+proto\r\n:3\r\n"},
+			{"*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n", ">3\r\n+subscribe\r\n+news\r\n:1\r\n"},
+			{"*1\r\n$4\r\nPING\r\n", ">3\r\n+message\r\n+news\r\n+hello\r\n>2\r\n+invalidate\r\n*1\r\n+key\r\n+PONG\r\n"},
+			{"*2\r\n$4\r\nPING\r\n$4\r\nsync\r\n", "+sync\r\n"},
+		} {
+			command, reply := exchange[0], exchange[1]
+			data := make([]byte, len(command))
+			if _, err := io.ReadFull(conn, data); err != nil {
+				served <- err
+				return
+			}
+			if string(data) != command {
+				served <- fmt.Errorf("got command %q, want %q", data, command)
+				return
+			}
+			if _, err := io.WriteString(conn, reply); err != nil {
+				served <- err
+				return
+			}
+		}
+		served <- nil
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got, _, err := s.Execute(ctx, contract.Step{Op: "redis.subscribe", Channel: "news"})
+	want := array([]contract.Value{contract.Text("subscribe"), contract.Text("news"), contract.Scalar("int", int64(1))})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("subscribe = %v, %v", got, err)
+	}
+	_, pushes, err := s.Execute(ctx, contract.Step{Op: "redis.take_pushes"})
+	wantPushes := []contract.Value{
+		array([]contract.Value{contract.Text("message"), contract.Text("news"), contract.Text("hello")}),
+		array([]contract.Value{contract.Text("invalidate"), array([]contract.Value{contract.Text("key")})}),
+	}
+	if err != nil || !reflect.DeepEqual(pushes, wantPushes) {
+		t.Fatalf("pushes = %v, %v", pushes, err)
+	}
+	token := "sync"
+	got, _, err = s.Execute(ctx, contract.Step{Op: "redis.sentinel", Token: &token})
+	if err != nil || !reflect.DeepEqual(got, contract.Text("sync")) || !s.Alive() {
+		t.Fatalf("sentinel = %v, %v (alive: %v)", got, err, s.Alive())
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
 	}
 }

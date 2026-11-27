@@ -25,10 +25,13 @@ import (
 
 type Session struct {
 	contract.NoTransaction
-	target contract.Target
-	client *redis.Client
-	conn   *redis.Conn
-	socket *contract.Socket
+	target     contract.Target
+	client     *redis.Client
+	conn       *redis.Conn
+	socket     *contract.Socket
+	inMulti    bool
+	protocol   int
+	subscribed bool
 
 	pushMu sync.Mutex
 	pushes []contract.Value
@@ -91,7 +94,7 @@ func (s *Session) Connect(ctx context.Context) error {
 		DialTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout, PoolTimeout: timeout,
 		ContextTimeoutEnabled: true, DisableIdentity: true,
 		MaintNotificationsConfig:  &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
-		PushNotificationProcessor: processor,
+		PushNotificationProcessor: newSubscriptionProcessor(processor, (*push.Processor).ProcessPendingNotifications, s),
 		Dialer: func(context.Context, string, string) (net.Conn, error) {
 			if claimed.Swap(true) {
 				return nil, contract.ErrClosed
@@ -100,6 +103,7 @@ func (s *Session) Connect(ctx context.Context) error {
 		},
 	})
 	s.client, s.conn, s.socket = client, client.EphemeralConn(), socket
+	s.protocol = protocol
 	if s.target.Password != "" || s.target.Database != "" {
 		// go-redis completes HELLO/AUTH and SELECT before the first command.
 		if err := s.conn.Ping(ctx).Err(); err != nil {
@@ -117,6 +121,7 @@ func (s *Session) Close(context.Context) error {
 	err := errors.Join(s.conn.Close(), s.client.Close())
 	s.socket.Close()
 	s.client, s.conn, s.socket = nil, nil, nil
+	s.inMulti, s.subscribed = false, false
 	s.pushMu.Lock()
 	s.pushes = nil
 	s.pushMu.Unlock()
@@ -178,10 +183,53 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		if err != nil {
 			return nil, nil, err
 		}
+	case "redis.multi":
+		args = []any{"MULTI"}
+	case "redis.exec":
+		args = []any{"EXEC"}
+	case "redis.discard":
+		args = []any{"DISCARD"}
+	case "redis.watch", "redis.blpop":
+		if len(step.Keys) == 0 || step.Op == "redis.blpop" && step.TimeoutSec < 0 {
+			return nil, nil, contract.Failure(contract.ProtocolViolation, "Redis WATCH and BLPOP require keys and BLPOP requires a nonnegative timeout")
+		}
+		args = []any{"WATCH"}
+		if step.Op == "redis.blpop" {
+			args[0] = "BLPOP"
+		}
+		for _, key := range step.Keys {
+			args = append(args, key)
+		}
+		if step.Op == "redis.blpop" {
+			args = append(args, step.TimeoutSec)
+		}
+	case "redis.eval":
+		args = []any{"EVAL", step.Script, len(step.Keys)}
+		for _, key := range step.Keys {
+			args = append(args, key)
+		}
+		if len(step.Args) > 0 {
+			evalArgs, err := decodeArgs(step.Args)
+			if err != nil {
+				return nil, nil, err
+			}
+			args = append(args, evalArgs...)
+		}
+	case "redis.subscribe":
+		if step.Channel == "" {
+			return nil, nil, contract.Failure(contract.ProtocolViolation, "Redis SUBSCRIBE requires a channel")
+		}
+		args = []any{"SUBSCRIBE", step.Channel}
 	case "redis.pipeline":
 		value, err := s.pipeline(ctx, step.Commands)
 		return value, nil, err
 	case "redis.take_pushes":
+		if s.subscribed && s.protocol == 3 {
+			// Fence asynchronous Pub/Sub messages with a regular RESP3 reply.
+			if _, _, err := s.Execute(ctx, contract.Step{Op: "redis.ping"}); err != nil {
+				return nil, nil, err
+			}
+		}
 		s.pushMu.Lock()
 		pushes := s.pushes
 		s.pushes = nil
@@ -197,8 +245,13 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	}
 
 	cmd := redis.NewCmd(ctx, args...)
+	stop := context.AfterFunc(ctx, s.socket.Close)
 	_ = s.conn.Process(ctx, cmd)
+	stop()
 	value, err := cmd.Result()
+	if step.Op == "redis.exec" && (redisReply(err) || errors.Is(err, redis.Nil)) {
+		s.inMulti = false
+	}
 	if errors.Is(err, redis.Nil) {
 		return contract.Null(), nil, nil
 	}
@@ -211,7 +264,21 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 		return nil, nil, err
 	}
+	if s.inMulti && value == "QUEUED" {
+		return contract.Text("QUEUED"), nil, nil
+	}
 	switch step.Op {
+	case "redis.multi":
+		s.inMulti = value == "OK"
+	case "redis.discard":
+		if value == "OK" {
+			s.inMulti = false
+		}
+	case "redis.subscribe":
+		if items, ok := value.([]any); !ok || len(items) != 3 || items[0] != "subscribe" || items[1] != step.Channel {
+			return nil, nil, contract.Failure(contract.ProtocolViolation, "invalid Redis subscription acknowledgement")
+		}
+		s.subscribed = true
 	case "redis.auth", "redis.set":
 		if value != "OK" {
 			return nil, nil, contract.Failure(contract.ProtocolViolation, "Redis status reply must be OK")
@@ -229,6 +296,7 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			return nil, nil, contract.Failure(contract.ProtocolViolation, "Redis reply is not NUL-free UTF-8")
 		}
 	case "redis.hello":
+		s.protocol = step.Version
 		if fields, ok := value.(map[any]any); ok {
 			return encodeHello(fields), nil, nil
 		}
@@ -240,12 +308,6 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	return encodeValue(value), nil, nil
 }
 
-type pipelineItem struct {
-	Outcome       string         `json:"outcome"`
-	ErrorCategory string         `json:"error_category"`
-	Value         contract.Value `json:"value"`
-}
-
 func (s *Session) pipeline(ctx context.Context, commands [][]contract.Input) (contract.Value, error) {
 	pipe := s.conn.Pipeline()
 	for _, inputs := range commands {
@@ -255,22 +317,24 @@ func (s *Session) pipeline(ctx context.Context, commands [][]contract.Input) (co
 		}
 		pipe.Do(ctx, args...)
 	}
+	stop := context.AfterFunc(ctx, s.socket.Close)
 	replies, err := pipe.Exec(ctx)
+	stop()
 	if !redisReply(err) {
 		s.socket.Close()
 		return nil, err
 	}
-	items := make([]pipelineItem, 0, len(replies))
+	items := make([]contract.PipelineItem, 0, len(replies))
 	for _, reply := range replies {
 		cmd := reply.(*redis.Cmd)
 		value, err := cmd.Result()
 		switch {
 		case err == nil:
-			items = append(items, pipelineItem{"ok", contract.None, encodeValue(value)})
+			items = append(items, contract.PipelineItem{Outcome: "ok", ErrorCategory: contract.None, Value: encodeValue(value)})
 		case errors.Is(err, redis.Nil):
-			items = append(items, pipelineItem{"ok", contract.None, contract.Null()})
+			items = append(items, contract.PipelineItem{Outcome: "ok", ErrorCategory: contract.None, Value: contract.Null()})
 		case redisReply(err):
-			items = append(items, pipelineItem{"err", contract.ServerRejected, contract.Scalar("error", err.Error())})
+			items = append(items, contract.PipelineItem{Outcome: "err", ErrorCategory: contract.ServerRejected, Value: contract.Scalar("error", err.Error())})
 		default:
 			s.socket.Close()
 			return nil, err
