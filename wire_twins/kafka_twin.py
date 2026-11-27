@@ -140,7 +140,7 @@ def metadata_topics(peer, request, version):
     if compact:
         request.tags()
     request.finish()
-    return [b"tck"] if count == -1 or (version == 0 and count == 0) else topics
+    return None if count == -1 or (version == 0 and count == 0) else topics
 
 
 def metadata_response(host, port, topics, version):
@@ -178,16 +178,23 @@ def metadata_response(host, port, topics, version):
 def api_versions_and_metadata(peer):
     api_versions(peer)
     host, port = peer.sock.getsockname()
+    bootstrap = True
+    sentinel_seen = False
     exchange = receive(peer, METADATA)
     while exchange is not None:
         request, version, correlation = exchange
         peer.check("kafka.metadata_version", version <= VERSIONS[METADATA], str(version))
         topics = metadata_topics(peer, request, version)
+        if not bootstrap and topics == [b"tck"]:
+            sentinel_seen = True
+        bootstrap = False
         respond(
-            peer, correlation, metadata_response(host.encode(), port, topics, version),
+            peer, correlation, metadata_response(host.encode(), port, [b"tck"] if topics is None else topics, version),
             f"Kafka Metadata v{version}", compact_header=version >= 9,
         )
         exchange = receive(peer, METADATA, eof_ok=True)
+    peer.check("kafka.same_connection_sentinel", sentinel_seen,
+               "expected a separate Metadata request for topic tck after bootstrap")
 
 
 TWINS = (

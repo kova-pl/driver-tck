@@ -656,15 +656,29 @@ class TwinTests(unittest.TestCase):
                 self.kafka_send(client, 18, 0, 100, b"")
                 versions = b"\0\0\0\0\0\2" + struct.pack("!6h", 3, 0, 9, 18, 0, 4)
                 self.assertEqual(self.kafka_read(stream, 100), versions)
-                self.kafka_send(client, 3, 0, 101, b"\0\0\0\1\0\x03tck")
+                self.kafka_send(client, 3, 0, 101, b"\0\0\0\0")
                 expected = (
                     struct.pack("!iih", 1, 1, 9) + b"127.0.0.1"
                     + struct.pack("!iihh", ready["port"], 1, 0, 3) + b"tck"
                     + struct.pack("!ihiiiiii", 1, 0, 0, 1, 1, 1, 1, 1)
                 )
                 self.assertEqual(self.kafka_read(stream, 101), expected)
-                self.kafka_send(client, 3, 0, 102, b"\0\0\0\0")
+                self.kafka_send(client, 3, 0, 102, b"\0\0\0\1\0\x03tck")
                 self.assertEqual(self.kafka_read(stream, 102), expected)
+
+    def test_kafka_metadata_without_a_separate_topic_probe_fails(self):
+        for followup in (None, b"\0\0\0\0"):
+            with self.subTest(followup=followup):
+                with self.start("kafka.api_versions_and_metadata", success=False) as (ready, trace):
+                    with self.connect(ready) as (client, stream):
+                        self.kafka_send(client, 18, 0, 100, b"")
+                        self.kafka_read(stream, 100)
+                        self.kafka_send(client, 3, 0, 101, b"\0\0\0\1\0\x03tck")
+                        self.kafka_read(stream, 101)
+                        if followup is not None:
+                            self.kafka_send(client, 3, 0, 102, followup)
+                            self.kafka_read(stream, 102)
+                self.assertEqual(trace["assertions"][-1]["name"], "kafka.same_connection_sentinel")
 
     def test_kafka_flexible_and_unsupported_version(self):
         with self.start("kafka.api_versions_and_metadata") as (ready, _):
@@ -677,7 +691,9 @@ class TwinTests(unittest.TestCase):
                     self.kafka_read(stream, 101),
                     b"\0\0\3" + struct.pack("!hhhBhhhB", 3, 0, 9, 0, 18, 0, 4, 0) + bytes(5),
                 )
-                self.kafka_send(client, 3, 9, 102, b"\2\4tck\0\1\0\0\0", flexible=True)
+                self.kafka_send(client, 3, 0, 102, bytes(4))
+                self.kafka_read(stream, 102)
+                self.kafka_send(client, 3, 9, 103, b"\2\4tck\0\1\0\0\0", flexible=True)
                 expected = (
                     bytes(5) + b"\2" + struct.pack("!i", 1) + b"\x0a127.0.0.1"
                     + struct.pack("!i", ready["port"]) + b"\0\0\x09keel-tck"
@@ -686,7 +702,7 @@ class TwinTests(unittest.TestCase):
                     + b"\2\0\0\0\1\2\0\0\0\1\1\0"
                     + b"\x80\0\0\0\0\x80\0\0\0\0"
                 )
-                self.assertEqual(self.kafka_read(stream, 102), expected)
+                self.assertEqual(self.kafka_read(stream, 103), expected)
 
 
 if __name__ == "__main__":
