@@ -56,11 +56,12 @@ fn nonempty_chunks(step: String) -> String {
 }
 
 fn step_headers(step: String, keep: bool) -> Result[String, HttpErr] {
-    let list = JsonArray.open(get_raw(step, "headers") orelse "[]") catch |_| { return Err(HttpErr.Malformed) }
+    let headers = get_raw(step, "headers") orelse "[]"
+    let cursor = open_json_array(headers) catch |_| { return Err(HttpErr.Malformed) }
     let mut writer = StringWriter.create()
     defer writer.close()
     while true {
-        let field = (list.next() catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
+        let field = (next_json_array_elem(cursor, headers) catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
         let name = get_text(field, "name") orelse { return Err(HttpErr.Malformed) }
         let lower = to_lower(name)
         let value = get_text(field, "value") orelse { return Err(HttpErr.Malformed) }

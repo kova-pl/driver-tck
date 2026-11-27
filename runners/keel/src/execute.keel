@@ -129,7 +129,8 @@ fn execute(doc: String, output_path: String) -> i64 {
     let protocol = get_text(doc, "protocol") orelse ""
     let scenario = get_text(doc, "scenario_id") orelse ""
     let target = read_target(get_raw(doc, "target") orelse "{}")
-    let steps = JsonArray.open(get_raw(doc, "steps") orelse "[]") catch |_| { return 1 }
+    let steps = get_raw(doc, "steps") orelse "[]"
+    let step_cursor = open_json_array(steps) catch |_| { return 1 }
     let supported = protocol == "http" || protocol == "pg" || protocol == "redis"
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -151,7 +152,7 @@ fn execute(doc: String, output_path: String) -> i64 {
     let before = open_fds()
     let mut session = Session.Closed
     while true {
-        let step = (steps.next() catch |_| {
+        let step = (next_json_array_elem(step_cursor, steps) catch |_| {
             close_session(session, resources)
             return 1
         }) orelse { break }

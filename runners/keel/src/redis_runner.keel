@@ -136,9 +136,9 @@ fn clear_args(args: Vec[RedisArg], resources: ResourceAudit) -> void {
 }
 
 fn read_args(doc: String, args: Vec[RedisArg], resources: ResourceAudit) -> Result[void, RedisErr] {
-    let values = JsonArray.open(doc) catch |_| { return Err(RedisErr.Protocol) }
+    let cursor = open_json_array(doc) catch |_| { return Err(RedisErr.Protocol) }
     while true {
-        let item = (values.next() catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
+        let item = (next_json_array_elem(cursor, doc) catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
         let kind = get_text(item, "kind") orelse ""
         let value = get_text(item, "val") orelse { return Err(RedisErr.Protocol) }
         if kind == "text" {
@@ -192,9 +192,9 @@ fn pipeline_value(client: RedisClient, commands: String, resources: ResourceAudi
     let pipeline = RedisPipeline.create()
     resources.acquire()
     defer { pipeline.destroy(); resources.release() }
-    let values = JsonArray.open(commands) catch |_| { return Err(RedisErr.Protocol) }
+    let cursor = open_json_array(commands) catch |_| { return Err(RedisErr.Protocol) }
     while true {
-        let command = (values.next() catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
+        let command = (next_json_array_elem(cursor, commands) catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
         try queue_command(pipeline, command, resources)
     }
     let replies = try client.flush(pipeline)

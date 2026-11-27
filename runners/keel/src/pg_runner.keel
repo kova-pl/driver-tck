@@ -120,9 +120,10 @@ fn run_sql(client: PgClient, op: String, step: String, resources: ResourceAudit)
         resources.acquire()
         defer { params.destroy(); resources.release() }
         let bad_param = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL parameter" }
-        let values = JsonArray.open(get_raw(step, "params") orelse "[]") catch |_| { return Err(bad_param) }
+        let values = get_raw(step, "params") orelse "[]"
+        let cursor = open_json_array(values) catch |_| { return Err(bad_param) }
         while true {
-            let param = (values.next() catch |_| { return Err(bad_param) }) orelse { break }
+            let param = (next_json_array_elem(cursor, values) catch |_| { return Err(bad_param) }) orelse { break }
             let kind = get_text(param, "kind") orelse ""
             if kind == "text" {
                 params.push(Some(get_text(param, "val") orelse ""))

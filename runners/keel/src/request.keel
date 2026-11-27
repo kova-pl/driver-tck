@@ -51,22 +51,15 @@ pub fn get_bool(doc: String, name: String) -> Option[bool] {
     return Some(value)
 }
 
-pub struct JsonArray {
-    source: String,
-    cursor: JsonCursor,
+pub fn open_json_array(source: String) -> Result[JsonCursor, JsonDecodeErr] {
+    let cursor = JsonCursor.create(source)
+    try cursor.expect_array_start()
+    return Ok(cursor)
 }
 
-impl JsonArray {
-    pub fn open(source: String) -> Result[JsonArray, JsonDecodeErr] {
-        let cursor = JsonCursor.create(source)
-        try cursor.expect_array_start()
-        return Ok(JsonArray { source: source, cursor: cursor })
-    }
-
-    pub fn next(self) -> Result[Option[String], JsonDecodeErr] {
-        if !(try self.cursor.next_array_elem()) { return Ok(None) }
-        return Ok(Some(try tck_json_raw(self.cursor, self.source)))
-    }
+pub fn next_json_array_elem(cursor: JsonCursor, source: String) -> Result[Option[String], JsonDecodeErr] {
+    if !(try cursor.next_array_elem()) { return Ok(None) }
+    return Ok(Some(try tck_json_raw(cursor, source)))
 }
 
 pub fn validate_request(doc: String) -> Result[void, JsonDecodeErr] {
@@ -81,9 +74,10 @@ pub fn validate_request(doc: String) -> Result[void, JsonDecodeErr] {
     }
     let target = get_raw(doc, "target") orelse { return Err(JsonDecodeErr.MissingField) }
     try JsonCursor.create(target).expect_object_start()
-    let steps = try JsonArray.open(get_raw(doc, "steps") orelse { return Err(JsonDecodeErr.MissingField) })
+    let steps = get_raw(doc, "steps") orelse { return Err(JsonDecodeErr.MissingField) }
+    let step_cursor = try open_json_array(steps)
     while true {
-        let step = (try steps.next()) orelse { break }
+        let step = (try next_json_array_elem(step_cursor, steps)) orelse { break }
         let id = get_text(step, "id") orelse ""
         let op = get_text(step, "op") orelse ""
         if id == "" || op == "" { return Err(JsonDecodeErr.TypeMismatch) }
