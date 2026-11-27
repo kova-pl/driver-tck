@@ -1,0 +1,393 @@
+package kafka_oracle
+
+import (
+	"cmp"
+	"context"
+	"encoding/base64"
+	"errors"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/sasl/plain"
+)
+
+type Session struct {
+	contract.NoTransaction
+	target     contract.Target
+	client     *kgo.Client
+	group      string
+	idempotent bool
+	setupErr   error
+
+	liveSockets *atomic.Int64
+	buffered    map[string][]*kgo.Record
+	uncommitted map[string]map[int32]*kgo.Record
+}
+
+func New(req contract.Request) *Session {
+	s := &Session{target: req.Target}
+	var groupSet, idempotenceSet bool
+	for _, step := range req.Steps {
+		switch step.Op {
+		case "kafka.produce":
+			if idempotenceSet && s.idempotent != step.Idempotent {
+				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different idempotence settings")
+			}
+			s.idempotent, idempotenceSet = step.Idempotent, true
+		case "kafka.consume", "kafka.commit":
+			group := s.groupFor(step)
+			if groupSet && s.group != group {
+				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different consumer groups")
+			}
+			s.group, groupSet = group, true
+		}
+	}
+	return s
+}
+
+type socketHooks struct{ live *atomic.Int64 }
+
+func (h socketHooks) OnBrokerConnect(_ kgo.BrokerMetadata, _ time.Duration, _ net.Conn, err error) {
+	if err == nil {
+		h.live.Add(1)
+	}
+}
+
+func (h socketHooks) OnBrokerDisconnect(_ kgo.BrokerMetadata, _ net.Conn) {
+	h.live.Add(-1)
+}
+
+func (s *Session) Connect(ctx context.Context) error {
+	if s.Alive() {
+		return contract.Failure(contract.ProtocolViolation, "connection is already open")
+	}
+	if s.setupErr != nil {
+		return s.setupErr
+	}
+	_ = s.Close(ctx)
+	tlsConfig, err := s.target.TLSConfig()
+	if err != nil {
+		return err
+	}
+	timeout := s.target.Timeout()
+	liveSockets := new(atomic.Int64)
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(s.target.Address()), kgo.ClientID("keel-tck-go"),
+		kgo.DialTimeout(timeout), kgo.RequestTimeoutOverhead(timeout),
+		kgo.RequestRetries(0), kgo.RecordRetries(0), kgo.UnknownTopicRetries(0),
+		kgo.RecordDeliveryTimeout(timeout),
+		kgo.AllowIdempotentProduceCancellation(),
+		kgo.FetchMaxWait(250 * time.Millisecond), kgo.KeepRetryableFetchErrors(),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.WithHooks(socketHooks{live: liveSockets}),
+	}
+	if !s.idempotent {
+		opts = append(opts, kgo.DisableIdempotentWrite())
+	}
+	if s.group != "" {
+		opts = append(opts, kgo.ConsumerGroup(s.group), kgo.DisableAutoCommit())
+	}
+	if tlsConfig != nil {
+		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
+	}
+	if s.target.User != "" || s.target.Password != "" {
+		opts = append(opts, kgo.SASL(plain.Auth{User: s.target.User, Pass: s.target.Password}.AsMechanism()))
+	}
+	client, err := kgo.NewClient(opts...)
+	if err != nil {
+		return contract.Failure(contract.ProtocolViolation, err.Error())
+	}
+	s.client, s.liveSockets = client, liveSockets
+	if err := s.probe(ctx, ""); err != nil {
+		_ = s.Close(ctx)
+		return err
+	}
+	s.buffered = make(map[string][]*kgo.Record)
+	s.uncommitted = make(map[string]map[int32]*kgo.Record)
+	return nil
+}
+
+func (s *Session) Close(ctx context.Context) error {
+	if s.client == nil {
+		return nil
+	}
+	var err error
+	if s.group != "" {
+		err = s.client.LeaveGroupContext(ctx)
+	}
+	s.client.Close()
+	s.client, s.liveSockets, s.buffered, s.uncommitted = nil, nil, nil, nil
+	return err
+}
+
+func (s *Session) Alive() bool { return s.client != nil && s.liveSockets.Load() > 0 }
+
+func (s *Session) topicFor(step contract.Step) string {
+	if step.Topic != "" {
+		return step.Topic
+	}
+	return s.target.Topic
+}
+
+func (s *Session) groupFor(step contract.Step) string {
+	if step.GroupID != "" {
+		return step.GroupID
+	}
+	return s.target.GroupID
+}
+
+func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Value, []contract.Value, error) {
+	topic := s.topicFor(step)
+	switch step.Op {
+	case "kafka.produce", "kafka.consume", "kafka.commit", "kafka.sentinel":
+	default:
+		return nil, nil, contract.UnknownOperation(step.Op)
+	}
+	if topic == "" && step.Op != "kafka.sentinel" {
+		return nil, nil, contract.Failure(contract.ProtocolViolation, "Kafka topic is required")
+	}
+	switch step.Op {
+	case "kafka.produce":
+		value, err := s.produce(ctx, topic, step.Records)
+		return value, nil, err
+	case "kafka.consume":
+		if step.TimeoutMS > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(step.TimeoutMS)*time.Millisecond)
+			defer cancel()
+		}
+		value, err := s.consume(ctx, topic, step.MaxRecords)
+		return value, nil, err
+	case "kafka.commit":
+		return nil, nil, s.commit(ctx, topic)
+	default:
+		return nil, nil, s.probe(ctx, topic)
+	}
+}
+
+func (s *Session) probe(ctx context.Context, topic string) error {
+	req := kmsg.NewPtrMetadataRequest()
+	req.Topics = []kmsg.MetadataRequestTopic{}
+	if topic != "" {
+		req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &topic})
+	}
+	response, err := s.client.SeedBrokers()[0].Request(ctx, req)
+	if err != nil {
+		return err
+	}
+	metadata := response.(*kmsg.MetadataResponse)
+	if topic == "" {
+		return nil
+	}
+	for _, t := range metadata.Topics {
+		if t.Topic == nil || *t.Topic != topic {
+			continue
+		}
+		if err := kerr.ErrorForCode(t.ErrorCode); err != nil {
+			return err
+		}
+		for _, partition := range t.Partitions {
+			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return contract.Failure(contract.ProtocolViolation, "Kafka metadata omitted the requested topic")
+}
+
+func (s *Session) produce(ctx context.Context, topic string, input []contract.Record) (contract.Value, error) {
+	records := make([]*kgo.Record, 0, len(input))
+	for _, record := range input {
+		decoded, err := decodeRecord(topic, record)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, decoded)
+	}
+	if err := s.client.ProduceSync(ctx, records...).FirstErr(); err != nil {
+		return nil, err
+	}
+	return encodeRecords(records), nil
+}
+
+func (s *Session) consume(ctx context.Context, topic string, limit int) (contract.Value, error) {
+	if limit < 0 {
+		return nil, contract.Failure(contract.ProtocolViolation, "Kafka max_records must be nonnegative")
+	}
+	if limit == 0 {
+		limit = 1
+	}
+	s.client.AddConsumeTopics(topic)
+	for len(s.buffered[topic]) < limit {
+		fetches := s.client.PollRecords(ctx, limit-len(s.buffered[topic]))
+		var fetchErr error
+		for _, failure := range fetches.Errors() {
+			if (failure.Topic == topic || failure.Topic == "") && fetchErr == nil {
+				fetchErr = failure.Err
+			}
+		}
+		fetches.EachRecord(func(record *kgo.Record) {
+			s.buffered[record.Topic] = append(s.buffered[record.Topic], record)
+		})
+		if fetchErr != nil {
+			if errors.Is(fetchErr, context.DeadlineExceeded) && len(s.buffered[topic]) > 0 {
+				break
+			}
+			return nil, fetchErr
+		}
+	}
+	buffer := s.buffered[topic]
+	size := min(limit, len(buffer))
+	records := slices.Clone(buffer[:size])
+	clear(buffer[:size])
+	if size == len(buffer) {
+		delete(s.buffered, topic)
+	} else {
+		s.buffered[topic] = buffer[size:]
+	}
+	if s.group != "" {
+		for _, record := range records {
+			offsets := s.uncommitted[topic]
+			if offsets == nil {
+				offsets = make(map[int32]*kgo.Record)
+				s.uncommitted[topic] = offsets
+			}
+			if prev := offsets[record.Partition]; prev == nil || record.Offset > prev.Offset {
+				offsets[record.Partition] = record
+			}
+		}
+	}
+	return encodeRecords(records), nil
+}
+
+func (s *Session) commit(ctx context.Context, topic string) error {
+	if s.group == "" {
+		return contract.Failure(contract.ProtocolViolation, "Kafka commit requires a consumer group")
+	}
+	var records []*kgo.Record
+	for _, record := range s.uncommitted[topic] {
+		records = append(records, record)
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	if err := s.client.CommitRecords(ctx, records...); err != nil {
+		return err
+	}
+	delete(s.uncommitted, topic)
+	return nil
+}
+
+func decodeRecord(topic string, input contract.Record) (*kgo.Record, error) {
+	record := &kgo.Record{Topic: topic}
+	var err error
+	if input.KeyB64 != nil {
+		record.Key, err = decodeBytes(*input.KeyB64)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if input.ValB64 != nil {
+		record.Value, err = decodeBytes(*input.ValB64)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, input := range input.Headers {
+		data, err := decodeBytes(input.Value)
+		if err != nil {
+			return nil, err
+		}
+		record.Headers = append(record.Headers, kgo.RecordHeader{Key: input.Key, Value: data})
+	}
+	return record, nil
+}
+
+func decodeBytes(input string) ([]byte, error) {
+	data, err := base64.StdEncoding.DecodeString(input)
+	if err != nil {
+		return nil, contract.Failure(contract.ProtocolViolation, err.Error())
+	}
+	return data, nil
+}
+
+type recordObservation struct {
+	Partition int32                   `json:"partition"`
+	OffsetRel int64                   `json:"offset_rel"`
+	KeyB64    string                  `json:"key_b64"`
+	ValueB64  string                  `json:"val_b64"`
+	Headers   []contract.RecordHeader `json:"headers"`
+}
+
+func encodeRecords(records []*kgo.Record) contract.Value {
+	// Kafka guarantees ordering within each partition. A broker's absolute
+	// log offsets may differ across oracle targets.
+	records = slices.Clone(records)
+	slices.SortStableFunc(records, func(a, b *kgo.Record) int {
+		if a.Partition != b.Partition {
+			return cmp.Compare(a.Partition, b.Partition)
+		}
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	result := make([]recordObservation, 0, len(records))
+	base := make(map[int32]int64)
+	for _, record := range records {
+		start, ok := base[record.Partition]
+		if !ok {
+			start = record.Offset
+			base[record.Partition] = start
+		}
+		headers := make([]contract.RecordHeader, 0, len(record.Headers))
+		for _, h := range record.Headers {
+			headers = append(headers, contract.RecordHeader{Key: h.Key, Value: base64.StdEncoding.EncodeToString(h.Value)})
+		}
+		result = append(result, recordObservation{
+			Partition: record.Partition, OffsetRel: record.Offset - start, Headers: headers,
+			KeyB64: base64.StdEncoding.EncodeToString(record.Key), ValueB64: base64.StdEncoding.EncodeToString(record.Value),
+		})
+	}
+	return contract.Value{"kind": "kafka_records", "records": result}
+}
+
+func (s *Session) Classify(err error) (string, string) {
+	var server *kerr.Error
+	switch {
+	case errors.As(err, &server):
+		code := strconv.Itoa(int(server.Code))
+		switch server.Code {
+		case kerr.SaslAuthenticationFailed.Code, kerr.UnsupportedSaslMechanism.Code, kerr.IllegalSaslState.Code:
+			return contract.AuthFailed, code
+		case kerr.MessageTooLarge.Code, kerr.RecordListTooLarge.Code:
+			return contract.FrameTooLarge, code
+		case kerr.CorruptMessage.Code, kerr.InvalidRequest.Code, kerr.UnsupportedVersion.Code:
+			return contract.ProtocolViolation, code
+		case kerr.RequestTimedOut.Code:
+			return contract.Timeout, code
+		case kerr.NetworkException.Code:
+			return contract.TransportError, code
+		default:
+			return contract.ServerRejected, code
+		}
+	case errors.Is(err, kgo.ErrClientClosed):
+		return contract.Closed, ""
+	case err != nil:
+		message := err.Error()
+		switch {
+		case strings.Contains(message, "larger than BrokerMaxReadBytes"), strings.Contains(message, "maximum message size"):
+			return contract.FrameTooLarge, ""
+		case strings.Contains(message, "correlation ID"), strings.Contains(message, "invalid negative"),
+			strings.Contains(message, "invalidly contained"), strings.Contains(message, "response is too short"):
+			return contract.ProtocolViolation, ""
+		}
+	}
+	return contract.CommonError(err)
+}
