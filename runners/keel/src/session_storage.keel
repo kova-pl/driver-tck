@@ -1,0 +1,22 @@
+package keel_tck_runner
+
+extern "c" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
+
+// Both the driver state and this slot belong to the execution arena. Keep
+// only an opaque pointer in aggregates so older drivers can retain their
+// arena references without exposing those references in a field type.
+struct SessionSlot {
+    raw: *mut void,
+}
+
+fn session_store[T](value: T) -> SessionSlot {
+    let raw = unsafe { keel_mem_cell_alloc(sizeof[T](), alignof[T]()) }
+    let storage = unsafe { raw as *mut T }
+    unsafe { *storage = value }
+    return SessionSlot { raw: raw }
+}
+
+fn session_load[T](slot: SessionSlot) -> T {
+    let storage = unsafe { slot.raw as *mut T }
+    return unsafe { *storage }
+}

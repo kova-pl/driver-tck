@@ -4,6 +4,7 @@ import audit
 import redis_state
 import observation
 import request
+import session_storage
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
@@ -20,7 +21,7 @@ struct RedisMode {
 }
 
 pub struct RedisSession {
-    pub client: RedisClient,
+    client: SessionSlot,
     mode: UnsafeCell[RedisMode],
 }
 
@@ -40,10 +41,12 @@ pub fn open_redis(target: Target, resources: ResourceAudit) -> Result[RedisSessi
         return Err(error)
     }
     return Ok(RedisSession {
-        client: client,
+        client: session_store[RedisClient](client),
         mode: UnsafeCell[RedisMode].create(RedisMode { version: version, subscribed: false, in_multi: false }),
     })
 }
+
+pub fn redis_close(session: RedisSession) -> void { session_load[RedisClient](session.client).close() }
 
 fn configure_redis(client: RedisClient, target: Target, database: i64, resources: ResourceAudit) -> Result[void, RedisErr] {
     if target.password != "" {
@@ -433,7 +436,7 @@ fn redis_queue_typed(client: RedisClient, op: String, step: String, resources: R
 
 fn redis_session_value(session: RedisSession, op: String, step: String, resources: ResourceAudit) -> Result[String, RedisErr] {
     let mode = session.mode.get()
-    let client = session.client
+    let client = session_load[RedisClient](session.client)
     if op == "redis.take_pushes" && mode.subscribed && mode.version == 3 {
         // A regular reply fences any Pub/Sub messages already on this socket.
         let _pong = try client.ping()
@@ -445,7 +448,7 @@ fn redis_session_value(session: RedisSession, op: String, step: String, resource
 }
 
 pub fn redis_step(session: RedisSession, op: String, step: String, resources: ResourceAudit) -> Observation {
-    let client = session.client
+    let client = session_load[RedisClient](session.client)
     let mut mode = session.mode.get()
     if op == "redis.subscribe" {
         let obs = redis_subscribe(client, step, mode.version, resources)

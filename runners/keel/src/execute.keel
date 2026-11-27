@@ -7,6 +7,7 @@ import observation
 import pg_runner
 import redis_runner
 import request
+import session_storage
 import std.bytes.{Bytes}
 import std.internal.rt.{keel_bytes_data}
 import std.json.{JsonBuilder}
@@ -33,7 +34,7 @@ fn set_deadline(deadline: i64) -> i64 {
 enum Session {
     Closed,
     Http(TckHttpClient),
-    Postgres(PgClient),
+    Postgres(SessionSlot),
     Redis(RedisSession),
 }
 
@@ -48,9 +49,9 @@ fn close_session(session: Session, resources: ResourceAudit) -> Observation {
     match session {
         Session.Http(client) => { client.http.close() },
         Session.Postgres(client) => {
-            client.close() catch |error| { return pg_failure(error) }
+            session_load[PgClient](client).close() catch |error| { return pg_failure(error) }
         },
-        Session.Redis(session) => { session.client.close() },
+        Session.Redis(session) => { redis_close(session) },
         Session.Closed => {},
     }
     return observed(void_value())
@@ -68,7 +69,7 @@ fn connect_session(protocol: String, target: Target, resources: ResourceAudit) -
             return Exchange { session: Session.Closed, observation: pg_failure(error) }
         }
         obs = pg_observed(client, void_value())
-        Session.Postgres(client)
+        Session.Postgres(session_store[PgClient](client))
     } else {
         let client = open_redis(target, resources) catch |error| {
             return Exchange { session: Session.Closed, observation: redis_failure(error, false) }
@@ -87,7 +88,7 @@ fn run_step(session: Session, protocol: String, target: Target, op: String, step
     if op == "connect" {
         if let Session.Closed = session { return connect_session(protocol, target, resources) }
         let mut obs = match session {
-            Session.Postgres(client) => pg_observed(client, void_value()),
+            Session.Postgres(client) => pg_observed(session_load[PgClient](client), void_value()),
             _ => observed(void_value()),
         }
         obs.category = "protocol_violation"
@@ -98,7 +99,7 @@ fn run_step(session: Session, protocol: String, target: Target, op: String, step
     let obs = match session {
         Session.Closed => failed("closed", "connection is closed"),
         Session.Http(client) => http_step(client, op, step),
-        Session.Postgres(client) => pg_step(client, op, step, resources),
+        Session.Postgres(client) => pg_step(session_load[PgClient](client), op, step, resources),
         Session.Redis(client) => redis_step(client, op, step, resources),
     }
     if !obs.alive {
