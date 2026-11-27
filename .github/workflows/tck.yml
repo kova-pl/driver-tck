@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  KEEL_REVISION: 4d3d0f28e2e8bc053da083cafd82a06888f04317
+  KEEL_REVISION: 3b5623088071afa0eec1757e0ba367e575ecb5a0
 
 jobs:
   compiler:
