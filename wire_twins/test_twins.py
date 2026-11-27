@@ -1,0 +1,661 @@
+"""Exercise the public CLI with raw protocol clients on loopback."""
+
+import base64
+from contextlib import contextmanager
+import hashlib
+import hmac
+import http.client
+import json
+from pathlib import Path
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from wire_twins import Twin
+from wire_twins.tcp_fault import Peer, Trace, serve
+
+CLI = [sys.executable, "-m", "wire_twins.cli"]
+TWIN_IDS = {
+    "http.chunked_keepalive_fragmented",
+    "http.head_and_1xx_boundary",
+    "http.malformed_smuggling_reject",
+    "http.tls_premature_eof",
+    "pg.scram_auth_and_query",
+    "pg.scram_bad_server_sig",
+    "pg.extended_error_recovery",
+    "pg.tx_failed_rollback_recovery",
+    "pg.frame_limit_reject",
+    "redis.resp3_pipeline_push_recovery",
+    "redis.server_error_sync",
+    "redis.malformed_frame_disconnect",
+    "redis.oversize_bulk_reject",
+    "redis.nesting_limit_reject",
+    "mysql.handshake_and_query",
+    "mysql.packet_16mb_boundary",
+    "kafka.api_versions_and_metadata",
+}
+
+
+def exact(stream, size):
+    data = stream.read(size)
+    if len(data) != size:
+        raise EOFError(f"expected {size} bytes, received {len(data)}")
+    return data
+
+
+class TwinTests(unittest.TestCase):
+    @contextmanager
+    def start(self, twin_id, *, pattern="1,2,3", timeout="8", success=True):
+        with tempfile.TemporaryDirectory() as directory:
+            ready_path = Path(directory, "ready.json")
+            trace_path = Path(directory, "trace.json")
+            with subprocess.Popen(
+                CLI + ["serve", "--twin", twin_id, "--port", "0",
+                       "--ready-file", str(ready_path), "--trace-file", str(trace_path),
+                       "--fragment-pattern", pattern, "--timeout-sec", timeout],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    deadline = time.monotonic() + 4
+                    while not ready_path.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not ready_path.exists():
+                        self.fail(trace_path.read_text() if trace_path.exists() else "ready file missing")
+                    ready = json.loads(ready_path.read_text())
+                    self.assertEqual(set(ready), {"host", "port", "tls", "ca_file", "twin_id"})
+                    self.assertEqual(ready["twin_id"], twin_id)
+                    self.assertEqual(ready["host"], "127.0.0.1")
+                    self.assertGreater(ready["port"], 0)
+                    self.assertFalse(ready_path.with_suffix(".json.tmp").exists())
+                    trace = {}
+                    yield ready, trace
+                    stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual(stdout, b"")
+                    self.assertEqual(stderr, b"")
+                    trace.update(json.loads(trace_path.read_text()))
+                    self.assertEqual(process.returncode, 0 if success else 1, trace)
+                    self.assertEqual(trace["twin_id"], twin_id)
+                    self.assertIs(trace["ok"], success)
+                    self.assertTrue(trace["assertions"])
+                    self.assertFalse(trace_path.with_suffix(".json.tmp").exists())
+                    if success:
+                        self.assertGreater(trace["bytes_rx"], 0)
+                        self.assertGreater(trace["bytes_tx"], 0)
+                        self.assertEqual(
+                            trace["bytes_tx"], sum(frame["bytes"] for frame in trace["frames"] if frame["direction"] == "tx")
+                        )
+                        self.assertTrue(all(assertion["ok"] for assertion in trace["assertions"]))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=4)
+
+    @contextmanager
+    def connect(self, ready):
+        with socket.create_connection((ready["host"], ready["port"]), timeout=4) as raw:
+            if ready["tls"]:
+                context = ssl.create_default_context(cafile=ready["ca_file"])
+                with context.wrap_socket(
+                    raw, server_hostname="localhost", suppress_ragged_eofs=False,
+                ) as client:
+                    with client.makefile("rb") as stream:
+                        yield client, stream
+            else:
+                self.assertEqual(ready["ca_file"], "")
+                with raw.makefile("rb") as stream:
+                    yield raw, stream
+
+    def test_cli_list(self):
+        result = subprocess.run(CLI + ["list", "--json"], capture_output=True, check=True, timeout=4)
+        values = json.loads(result.stdout)
+        self.assertEqual({item["twin_id"] for item in values}, TWIN_IDS)
+        self.assertEqual(len(values), len(TWIN_IDS))
+        for item in values:
+            self.assertEqual(
+                set(item), {"twin_id", "protocol", "description", "supports_go_oracle", "tls"},
+            )
+            self.assertEqual(item["protocol"], item["twin_id"].split(".")[0])
+            self.assertIs(type(item["supports_go_oracle"]), bool)
+            self.assertIs(item["tls"], item["twin_id"] == "http.tls_premature_eof")
+            self.assertTrue(item["description"])
+
+    def test_cli_invalid_transport_options(self):
+        for arguments in (
+            ["--fragment-pattern", "1,0,3"], ["--fragment-pattern", "1,"],
+            ["--timeout-sec", "nan"], ["--timeout-sec", "0"], ["--port", "65536"],
+        ):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    CLI + ["serve", "--twin", "http.head_and_1xx_boundary", "--ready-file", "unused",
+                           "--trace-file", "unused", *arguments],
+                    capture_output=True, timeout=4,
+                )
+                self.assertEqual(result.returncode, 2)
+
+    def test_accept_timeout(self):
+        with self.start("http.head_and_1xx_boundary", timeout="0.15", success=False) as (_, trace):
+            pass
+        self.assertIn("TimeoutError", trace["assertions"][-1]["detail"])
+
+    def test_fragmentation_and_short_writes(self):
+        class ShortWriter:
+            def __init__(self):
+                self.fragments = []
+                self.received = bytearray()
+
+            def settimeout(self, timeout):
+                pass
+
+            def send(self, data):
+                self.fragments.append(len(data))
+                self.received.extend(data[:1])
+                return 1
+
+        sock = ShortWriter()
+        trace = Trace("transport")
+        Peer(sock, trace, (1, 2, 3), time.monotonic() + 1).send(b"1234567", "test")
+        self.assertEqual(sock.fragments, [1, 2, 1, 3, 2, 1, 1])
+        self.assertEqual(sock.received, b"1234567")
+        self.assertEqual(trace.bytes_tx, 7)
+
+    def test_tls_raw_tcp_eof(self):
+        def script(peer):
+            peer.send(b"payload", "TLS application frame")
+            peer.half_close()
+            peer.check("read_half_open", peer.read_exact(3, "TLS application ACK") == b"ack")
+
+        # The transport exposes raw TCP half-close separately from TLS close_notify.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor() as executor:
+            ready_path = Path(directory, "ready.json")
+            trace_path = Path(directory, "trace.json")
+            future = executor.submit(serve, Twin("test.raw_eof", "raw EOF", script, tls=True),
+                                     0, ready_path, trace_path, (1,), 4)
+            while not ready_path.exists() and not future.done():
+                time.sleep(0.01)
+            with self.connect(json.loads(ready_path.read_text())) as (client, stream):
+                self.assertEqual(exact(stream, 7), b"payload")
+                client.sendall(b"ack")
+                with self.assertRaises(ssl.SSLEOFError):
+                    client.recv(1)
+            self.assertTrue(future.result(timeout=5))
+            trace = json.loads(trace_path.read_text())
+            self.assertIn("TCP SHUT_WR", {frame["name"] for frame in trace["frames"]})
+
+    def http_head(self, stream, status):
+        self.assertEqual(stream.readline(), status + b"\r\n")
+        headers = {}
+        while (line := stream.readline()) != b"\r\n":
+            self.assertTrue(line.endswith(b"\r\n"), line)
+            name, value = line.split(b":", 1)
+            headers[name.lower()] = value.strip()
+        return headers
+
+    def http_sentinel(self, client, stream):
+        client.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+        self.assertEqual(headers[b"content-length"], b"2")
+        self.assertEqual(exact(stream, 2), b"ok")
+        self.assertEqual(select.select([client], [], [], 0.05)[0], [])
+
+    def test_http_chunked(self):
+        with self.start("http.chunked_keepalive_fragmented", pattern="single-byte") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(
+                    b"POST /echo-body HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+                )
+                self.assertEqual(self.http_head(stream, b"HTTP/1.1 100 Continue"), {})
+                client.sendall(b"3;part=1\r\na\x00b\r\n2\r\n\r\n\r\n0\r\nX-Request: done\r\n\r\n")
+                headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+                self.assertEqual(headers[b"transfer-encoding"], b"chunked")
+                self.assertEqual(headers[b"trailer"], b"X-TCK-Checksum")
+                for chunk_head, payload in ((b'5;tag="a b"', b"alpha"), (b"4;part=2", b"beta"), (b"5", b"gamma")):
+                    self.assertEqual(stream.readline(), chunk_head + b"\r\n")
+                    self.assertEqual(exact(stream, len(payload) + 2), payload + b"\r\n")
+                self.assertEqual(stream.readline(), b"0\r\n")
+                self.assertEqual(stream.readline(), b"X-TCK-Checksum: demo\r\n")
+                self.assertEqual(stream.readline(), b"\r\n")
+                self.http_sentinel(client, stream)
+
+    def test_http_head_and_interim(self):
+        with self.start("http.head_and_1xx_boundary") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"HEAD /head-check HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                self.assertEqual(self.http_head(stream, b"HTTP/1.1 100 Continue"), {})
+                headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+                self.assertGreater(int(headers[b"content-length"]), 0)
+                self.http_sentinel(client, stream)
+
+    def test_http_conflicting_framing(self):
+        with self.start("http.malformed_smuggling_reject") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+                self.assertEqual(headers[b"content-length"], b"1")
+                self.assertEqual(headers[b"transfer-encoding"], b"chunked")
+
+    def test_http_tls_truncation(self):
+        with self.start("http.tls_premature_eof") as (ready, trace):
+            with self.connect(ready) as (client, _):
+                client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.length, 100)
+                    with self.assertRaises(http.client.IncompleteRead) as error:
+                        response.read()
+                    self.assertEqual(error.exception.partial, b"0123456789")
+                    self.assertEqual(error.exception.expected, 90)
+                client.unwrap().close()
+            self.assertTrue(ready["tls"])
+        self.assertIn("TLS close_notify", {frame["name"] for frame in trace["frames"]})
+
+    @staticmethod
+    def pg_message(tag, data=b""):
+        return tag + struct.pack("!I", len(data) + 4) + data
+
+    def pg_read(self, stream, tag):
+        actual, size = struct.unpack("!cI", exact(stream, 5))
+        self.assertEqual(actual, tag)
+        self.assertGreaterEqual(size, 4)
+        return exact(stream, size - 4)
+
+    def pg_start(self, client, *, ssl_request=False):
+        if ssl_request:
+            client.sendall(struct.pack("!II", 8, 80877103))
+            self.assertEqual(client.recv(1), b"N")
+        fields = b"user\0tck\0database\0tck\0client_encoding\0UTF8\0\0"
+        client.sendall(struct.pack("!II", 8 + len(fields), 196608) + fields)
+
+    def pg_login_ok(self, stream):
+        self.assertEqual(self.pg_read(stream, b"R"), bytes(4))
+        settings = {}
+        for _ in range(7):
+            key, value, empty = self.pg_read(stream, b"S").split(b"\0")
+            self.assertEqual(empty, b"")
+            settings[key] = value
+        self.assertEqual(settings[b"client_encoding"], b"UTF8")
+        self.assertEqual(settings[b"server_version"], b"16.0")
+        self.assertEqual(self.pg_read(stream, b"K"), struct.pack("!II", 1234, 5678))
+        self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+
+    def pg_scram(self, client, stream, *, valid_proof=True):
+        self.assertEqual(self.pg_read(stream, b"R"), b"\0\0\0\x0aSCRAM-SHA-256\0\0")
+        first = b"n=tck,r=CLIENTnonce"
+        initial = b"n,," + first
+        client.sendall(self.pg_message(
+            b"p", b"SCRAM-SHA-256\0" + struct.pack("!i", len(initial)) + initial,
+        ))
+        challenge = self.pg_read(stream, b"R")
+        self.assertEqual(challenge[:4], b"\0\0\0\x0b")
+        nonce, salt, iterations = challenge[4:].split(b",")
+        self.assertTrue(nonce.startswith(b"r=CLIENTnonce"))
+        self.assertGreater(len(nonce), len(b"r=CLIENTnonce"))
+        self.assertTrue(salt.startswith(b"s="))
+        self.assertEqual(iterations, b"i=4096")
+
+        salted = hashlib.pbkdf2_hmac("sha256", b"tck", base64.b64decode(salt[2:]), 4096)
+        final = b"c=biws," + nonce
+        transcript = first + b"," + challenge[4:] + b"," + final
+        key = hmac.new(salted, b"Client Key", "sha256").digest()
+        signature = hmac.new(hashlib.sha256(key).digest(), transcript, "sha256").digest()
+        proof = (int.from_bytes(key) ^ int.from_bytes(signature)).to_bytes(32)
+        if not valid_proof:
+            proof = bytes(32)
+        client.sendall(self.pg_message(b"p", final + b",p=" + base64.b64encode(proof)))
+        if valid_proof:
+            server_key = hmac.new(salted, b"Server Key", "sha256").digest()
+            return hmac.new(server_key, transcript, "sha256").digest()
+
+    def pg_columns(self, stream, columns):
+        data = self.pg_read(stream, b"T")
+        self.assertEqual(struct.unpack("!H", data[:2])[0], len(columns))
+        remaining = data[2:]
+        for name, oid, width in columns:
+            got, separator, remaining = remaining.partition(b"\0")
+            self.assertEqual((got, separator), (name, b"\0"))
+            self.assertEqual(struct.unpack("!IhIhih", remaining[:18]), (0, 0, oid, width, -1, 0))
+            remaining = remaining[18:]
+        self.assertEqual(remaining, b"")
+
+    def pg_values(self, stream, *values):
+        expected = struct.pack("!H", len(values))
+        for value in values:
+            expected += struct.pack("!i", -1 if value is None else len(value)) + (value or b"")
+        self.assertEqual(self.pg_read(stream, b"D"), expected)
+
+    def pg_sentinel(self, client, stream):
+        client.sendall(self.pg_message(b"Q", b"SELECT 'keel_sync_ok' AS sentinel\0"))
+        self.pg_columns(stream, [(b"sentinel", 25, -1)])
+        self.pg_values(stream, b"keel_sync_ok")
+        self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
+        self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+
+    def pg_extended_request(self, client, sql, values, *, separate_prepare=False, flush=False):
+        statement = b"named" if separate_prepare else b""
+        parse = self.pg_message(b"P", statement + b"\0" + sql + b"\0\0\0")
+        if separate_prepare:
+            client.sendall(parse + self.pg_message(b"D", b"S" + statement + b"\0") + self.pg_message(b"S"))
+        fields = b"".join(struct.pack("!i", -1 if value is None else len(value)) + (value or b"") for value in values)
+        bind = self.pg_message(b"B", b"\0" + statement + b"\0\0\0" + struct.pack("!H", len(values)) + fields + b"\0\0")
+        execute = self.pg_message(b"D", b"P\0") + self.pg_message(b"E", bytes(5))
+        operation = bind + execute + self.pg_message(b"H" if flush else b"S")
+        if not separate_prepare:
+            client.sendall(parse + operation)
+        return operation
+
+    def pg_duplicate(self, stream):
+        error = self.pg_read(stream, b"E")
+        fields = error[:-2].split(b"\0")
+        self.assertTrue(error.endswith(b"\0\0"))
+        self.assertIn(b"SERROR", fields)
+        self.assertIn(b"C23505", fields)
+        self.assertTrue(any(field.startswith(b"Mduplicate key") for field in fields))
+
+    def test_pg_scram_and_queries(self):
+        with self.start("pg.scram_auth_and_query") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client, ssl_request=True)
+                signature = self.pg_scram(client, stream)
+                self.assertEqual(self.pg_read(stream, b"R"), bytes([0, 0, 0, 12]) + b"v=" + base64.b64encode(signature))
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b"SELECT id, name FROM users ORDER BY id\0"))
+                self.pg_columns(stream, [(b"id", 20, 8), (b"name", 25, -1)])
+                self.pg_values(stream, b"7", "Keel 猫".encode())
+                self.pg_values(stream, b"-9223372036854775808", None)
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 2\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+
+                literal = b"O'Brien; -- kept as bytes"
+                operation = self.pg_extended_request(
+                    client, b"SELECT $1::text AS value, $2::text AS optional", [literal, None],
+                    separate_prepare=True,
+                )
+                self.assertEqual(self.pg_read(stream, b"1"), b"")
+                self.assertEqual(self.pg_read(stream, b"t"), struct.pack("!HII", 2, 25, 25))
+                self.pg_columns(stream, [(b"value", 25, -1), (b"optional", 25, -1)])
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                client.sendall(operation)
+                self.assertEqual(self.pg_read(stream, b"2"), b"")
+                self.pg_columns(stream, [(b"value", 25, -1), (b"optional", 25, -1)])
+                self.pg_values(stream, literal, None)
+                self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+
+    def test_pg_scram_bad_signature(self):
+        with self.start("pg.scram_bad_server_sig") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                signature = self.pg_scram(client, stream)
+                final = self.pg_read(stream, b"R")
+                self.assertEqual(final[:6], b"\0\0\0\x0cv=")
+                corrupted = base64.b64decode(final[6:], validate=True)
+                self.assertEqual(corrupted[0] ^ signature[0], 1)
+                self.assertEqual(corrupted[1:], signature[1:])
+
+    def test_pg_scram_rejects_bad_client_proof(self):
+        with self.start("pg.scram_auth_and_query", success=False) as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_scram(client, stream, valid_proof=False)
+                self.assertEqual(stream.read(1), b"")
+
+    def test_pg_extended_error_recovery(self):
+        with self.start("pg.extended_error_recovery") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                self.pg_extended_request(client, b"INSERT INTO t VALUES ($1)", [b"duplicate"], flush=True)
+                for tag in (b"1", b"2", b"n"):
+                    self.assertEqual(self.pg_read(stream, tag), b"")
+                self.pg_duplicate(stream)
+                client.sendall(self.pg_message(b"S"))
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+
+    def test_pg_tx_rollback_recovery(self):
+        with self.start("pg.tx_failed_rollback_recovery") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b"BEGIN\0"))
+                self.assertEqual(self.pg_read(stream, b"C"), b"BEGIN\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"T")
+                client.sendall(self.pg_message(b"Q", b"INSERT INTO t VALUES ('duplicate')\0"))
+                self.pg_duplicate(stream)
+                self.assertEqual(self.pg_read(stream, b"Z"), b"E")
+                client.sendall(self.pg_message(b"Q", b"ROLLBACK\0"))
+                self.assertEqual(self.pg_read(stream, b"C"), b"ROLLBACK\0")
+                self.assertEqual(self.pg_read(stream, b"Z"), b"I")
+                self.pg_sentinel(client, stream)
+
+    def test_pg_frame_limit(self):
+        with self.start("pg.frame_limit_reject") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.pg_start(client)
+                self.pg_login_ok(stream)
+                client.sendall(self.pg_message(b"Q", b"SELECT 1\0"))
+                self.pg_columns(stream, [(f"c{i}".encode(), 25, -1) for i in range(4097)])
+
+    @staticmethod
+    def redis_request(*args):
+        return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(arg), arg) for arg in args)
+
+    def redis_sentinel(self, client, stream):
+        client.sendall(self.redis_request(b"PING", b"keel_sync_ok"))
+        self.assertEqual(exact(stream, 19), b"$12\r\nkeel_sync_ok\r\n")
+
+    def test_redis_resp3_pipeline(self):
+        with self.start("redis.resp3_pipeline_push_recovery") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"HELLO", b"3"))
+                hello = b"%3\r\n+server\r\n+redis\r\n+version\r\n+7.2.0\r\n+proto\r\n:3\r\n"
+                self.assertEqual(exact(stream, len(hello)), hello)
+                client.sendall(self.redis_request(b"PING"))
+                self.assertEqual(stream.readline(), b"+PONG\r\n")
+
+                value = b"a\x00b\r\nc"
+                client.sendall(self.redis_request(b"SET", b"key", value))
+                self.assertEqual(stream.readline(), b"+OK\r\n")
+                client.sendall(self.redis_request(b"GET", b"key"))
+                self.assertEqual(exact(stream, 12), b"$6\r\n" + value + b"\r\n")
+
+                commands = (
+                    (b"PING",), (b"GET", b"key"), (b"HGET", b"key", b"field"),
+                    (b"INCR", b"counter"), (b"GET", b"missing"),
+                )
+                client.sendall(b"".join(self.redis_request(*args) for args in commands))
+                self.assertEqual(stream.readline(), b"+PONG\r\n")
+                self.assertEqual(exact(stream, 21), b">2\r\n+notice\r\n+push1\r\n")
+                self.assertEqual(exact(stream, 12), b"$6\r\n" + value + b"\r\n")
+                self.assertEqual(stream.readline(), b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+                self.assertEqual(stream.readline(), b":1\r\n")
+                self.assertEqual(stream.readline(), b"_\r\n")
+                self.redis_sentinel(client, stream)
+
+    def test_redis_server_error_sync(self):
+        with self.start("redis.server_error_sync") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"HELLO", b"2"))
+                hello = b"*6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.2.0\r\n$5\r\nproto\r\n:2\r\n"
+                self.assertEqual(exact(stream, len(hello)), hello)
+                client.sendall(self.redis_request(b"UNKNOWN"))
+                self.assertEqual(stream.readline(), b"-ERR unknown command\r\n")
+                self.redis_sentinel(client, stream)
+
+    def test_redis_malformed_bulk(self):
+        with self.start("redis.malformed_frame_disconnect") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"GET", b"key"))
+                self.assertEqual(stream.readline(), b"$3\r\n")
+                self.assertEqual(exact(stream, 5), b"one\rX")
+
+    def test_redis_oversized_bulk(self):
+        with self.start("redis.oversize_bulk_reject") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"GET", b"key"))
+                header = stream.readline()
+                self.assertEqual(header, b"$16777217\r\n")
+                self.assertEqual(int(header[1:-2]), 2**24 + 1)
+
+    def test_redis_nesting_limit(self):
+        with self.start("redis.nesting_limit_reject") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"GET", b"tck"))
+                self.assertEqual([stream.readline() for _ in range(33)], [b"*1\r\n"] * 33)
+                self.assertEqual(stream.readline(), b"+leaf\r\n")
+
+    def test_disconnect_assertion_rejects_further_commands(self):
+        with self.start("redis.malformed_frame_disconnect", success=False) as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(self.redis_request(b"GET", b"key"))
+                self.assertEqual(exact(stream, 9), b"$3\r\none\rX")
+                client.sendall(self.redis_request(b"PING"))
+                try:
+                    self.assertEqual(stream.read(1), b"")
+                except ConnectionResetError:
+                    pass
+        self.assertEqual(trace["assertions"][-1]["name"], "redis.closed_after_malformed_bulk")
+        self.assertIn("unexpected trailing byte", trace["assertions"][-1]["detail"])
+
+    @staticmethod
+    def mysql_send(client, sequence, payload):
+        client.sendall(len(payload).to_bytes(3, "little") + bytes([sequence]))
+        client.sendall(payload)
+
+    def mysql_read(self, stream, sequence):
+        header = exact(stream, 4)
+        self.assertEqual(header[3], sequence)
+        return exact(stream, int.from_bytes(header[:3], "little"))
+
+    def mysql_login(self, client, stream, *, clear=False):
+        greeting = self.mysql_read(stream, 0)
+        self.assertEqual(greeting[0], 10)
+        version, sep, fields = greeting[1:].partition(b"\0")
+        self.assertTrue(version.startswith(b"8.0."))
+        self.assertEqual(sep, b"\0")
+        self.assertEqual(fields[:4], b"\1\0\0\0")
+        self.assertEqual(fields[12], 0)
+        low, charset, status, high, auth_len = struct.unpack("<HBHHB", fields[13:21])
+        flags = low | high << 16
+        self.assertEqual((charset, status, auth_len), (45, 2, 21))
+        self.assertEqual(fields[21:31], bytes(10))
+        self.assertEqual(fields[43:], b"\0mysql_native_password\0")
+        salt = fields[4:12] + fields[31:43]
+        self.assertEqual(len(salt), 20)
+
+        first = hashlib.sha1(b"tck").digest()
+        other = hashlib.sha1(salt + hashlib.sha1(first).digest()).digest()
+        plugin = b"mysql_clear_password" if clear else b"mysql_native_password"
+        auth = b"tck\0" if clear else (int.from_bytes(first) ^ int.from_bytes(other)).to_bytes(20)
+        response = struct.pack("<IIB", flags, 64 * 1024 * 1024, 45) + bytes(23)
+        response += b"tck\0" + bytes([len(auth)]) + auth + b"tck\0" + plugin + b"\0"
+        self.mysql_send(client, 1, response)
+        self.assertEqual(self.mysql_read(stream, 2), b"\0\0\0\2\0\0\0")
+
+    def mysql_columns(self, stream, sequence, name, field_type, width):
+        self.assertEqual(self.mysql_read(stream, sequence), b"\1")
+        fields = self.mysql_read(stream, sequence + 1)
+        prefix = b"\3def\0\0\0" + bytes([len(name)]) + name + b"\0"
+        self.assertTrue(fields.startswith(prefix))
+        self.assertEqual(struct.unpack("<BHIBHBH", fields[len(prefix):]), (12, 45, width, field_type, 0, 0, 0))
+        self.assertEqual(self.mysql_read(stream, sequence + 2), b"\xfe\0\0\2\0")
+
+    def mysql_sentinel(self, client, stream):
+        self.mysql_send(client, 0, b"\x03SELECT 'keel_sync_ok' AS sentinel")
+        self.mysql_columns(stream, 1, b"sentinel", 253, 12)
+        self.assertEqual(self.mysql_read(stream, 4), b"\x0ckeel_sync_ok")
+        self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\2\0")
+
+    def test_mysql_handshake_and_query(self):
+        for clear in (False, True):
+            with self.subTest(clear=clear), self.start("mysql.handshake_and_query") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    self.mysql_login(client, stream, clear=clear)
+                    self.mysql_send(client, 0, b"\x03SELECT 1 AS n")
+                    self.mysql_columns(stream, 1, b"n", 3, 11)
+                    self.assertEqual(self.mysql_read(stream, 4), b"\x011")
+                    self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\2\0")
+                    self.mysql_sentinel(client, stream)
+
+    def test_mysql_large_packet_framing(self):
+        with self.start("mysql.packet_16mb_boundary") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.mysql_login(client, stream)
+                boundary = (1 << 24) - 1
+                sql = b"\x03SELECT 1"
+                self.mysql_send(client, 0, sql.ljust(boundary, b" "))
+                self.mysql_send(client, 1, b"")
+                self.mysql_columns(stream, 2, b"payload", 251, boundary)
+                for seq, byte, extra in ((5, b"a", 0), (7, b"b", 1)):
+                    row = self.mysql_read(stream, seq)
+                    self.assertEqual(len(row), boundary)
+                    self.assertEqual(row[0], 253)
+                    self.assertEqual(int.from_bytes(row[1:4], "little"), boundary - 4 + extra)
+                    self.assertEqual(row.count(byte, 4), boundary - 4)
+                    self.assertEqual(self.mysql_read(stream, seq + 1), byte * extra)
+                self.assertEqual(self.mysql_read(stream, 9), b"\xfe\0\0\2\0")
+                self.mysql_sentinel(client, stream)
+
+    @staticmethod
+    def kafka_send(client, key, version, correlation, body, *, flexible=False):
+        header = struct.pack("!hhi", key, version, correlation) + b"\0\x03tck"
+        header += b"\0" if flexible else b""
+        data = header + body
+        client.sendall(struct.pack("!i", len(data)) + data)
+
+    def kafka_read(self, stream, correlation):
+        size = struct.unpack("!i", exact(stream, 4))[0]
+        actual = struct.unpack("!i", exact(stream, 4))[0]
+        self.assertEqual(actual, correlation)
+        return exact(stream, size - 4)
+
+    def test_kafka_api_versions_and_metadata(self):
+        with self.start("kafka.api_versions_and_metadata") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                self.kafka_send(client, 18, 0, 100, b"")
+                versions = b"\0\0\0\0\0\2" + struct.pack("!6h", 3, 0, 9, 18, 0, 4)
+                self.assertEqual(self.kafka_read(stream, 100), versions)
+                self.kafka_send(client, 3, 0, 101, b"\0\0\0\1\0\x03tck")
+                expected = (
+                    struct.pack("!iih", 1, 1, 9) + b"127.0.0.1"
+                    + struct.pack("!iihh", ready["port"], 1, 0, 3) + b"tck"
+                    + struct.pack("!ihiiiiii", 1, 0, 0, 1, 1, 1, 1, 1)
+                )
+                self.assertEqual(self.kafka_read(stream, 101), expected)
+                self.kafka_send(client, 3, 0, 102, b"\0\0\0\0")
+                self.assertEqual(self.kafka_read(stream, 102), expected)
+
+    def test_kafka_flexible_and_unsupported_version(self):
+        with self.start("kafka.api_versions_and_metadata") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                software = b"\x04tck\x021\0"
+                self.kafka_send(client, 18, 6, 100, software, flexible=True)
+                self.assertEqual(self.kafka_read(stream, 100), struct.pack("!hihhh", 35, 1, 18, 0, 4))
+                self.kafka_send(client, 18, 4, 101, software, flexible=True)
+                self.assertEqual(
+                    self.kafka_read(stream, 101),
+                    b"\0\0\3" + struct.pack("!hhhBhhhB", 3, 0, 9, 0, 18, 0, 4, 0) + bytes(5),
+                )
+                self.kafka_send(client, 3, 9, 102, b"\2\4tck\0\1\0\0\0", flexible=True)
+                expected = (
+                    bytes(5) + b"\2" + struct.pack("!i", 1) + b"\x0a127.0.0.1"
+                    + struct.pack("!i", ready["port"]) + b"\0\0\x09keel-tck"
+                    + struct.pack("!i", 1) + b"\2\0\0\4tck\0\2"
+                    + struct.pack("!hiii", 0, 0, 1, 0)
+                    + b"\2\0\0\0\1\2\0\0\0\1\1\0"
+                    + b"\x80\0\0\0\0\x80\0\0\0\0"
+                )
+                self.assertEqual(self.kafka_read(stream, 102), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
