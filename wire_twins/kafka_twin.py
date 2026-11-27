@@ -4,13 +4,16 @@ from dataclasses import dataclass
 import io
 import re
 import struct
+import time
 
 from . import Twin
 
 PRODUCE = 0
 FETCH = 1
+LIST_OFFSETS = 2
 METADATA = 3
 OFFSET_COMMIT = 8
+OFFSET_FETCH = 9
 FIND_COORDINATOR = 10
 JOIN_GROUP = 11
 HEARTBEAT = 12
@@ -122,6 +125,8 @@ def tags(compact):
 
 
 def receive_request(peer, *, eof_ok=False):
+    if not peer.next_request(eof_ok=eof_ok):
+        return None
     prefix = peer.read_exact(4, "Kafka request length", eof_ok=eof_ok)
     if prefix is None:
         return None
@@ -368,9 +373,12 @@ class Broker:
         low, high = self.apis[key]
         self.peer.check("kafka.supported_version", low <= version <= high, f"API {key} v{version}")
 
-    def request(self, *expected, metadata=True):
+    def request(self, *expected, metadata=True, eof_ok=False):
         while True:
-            key, request, version, correlation = receive_request(self.peer)
+            exchange = receive_request(self.peer, eof_ok=eof_ok)
+            if exchange is None:
+                return None
+            key, request, version, correlation = exchange
             if key in expected:
                 self.check_version(key, version)
                 return key, request, version, correlation
@@ -489,6 +497,8 @@ class Broker:
         if version >= 11:
             request.string()  # rack ID
         request.finish()
+        if self.peer.sockets is not None and not served_records:
+            time.sleep(min(wait / 1000, 0.025))
         respond(self.peer, correlation, response, "Kafka Fetch")
         return served_records
 
@@ -580,9 +590,10 @@ class ConsumerGroup:
         self.peer = broker.peer
         self.group_id = None
         self.instance_id = None
+        self.generation = GENERATION
 
-    def find_coordinator(self):
-        _, request, version, correlation = self.broker.request(FIND_COORDINATOR)
+    def find_coordinator(self, exchange=None):
+        _, request, version, correlation = exchange or self.broker.request(FIND_COORDINATOR)
         compact = version >= 3
         if compact:
             request.tags()
@@ -598,8 +609,8 @@ class ConsumerGroup:
         data += struct.pack("!i", port) + tags(compact)
         respond(self.peer, correlation, data, "Kafka FindCoordinator", compact_header=compact)
 
-    def join(self):
-        _, request, version, correlation = self.broker.request(JOIN_GROUP)
+    def join(self, exchange=None):
+        _, request, version, correlation = exchange or self.broker.request(JOIN_GROUP)
         self.peer.check("kafka.join_group_id", request.string() == self.group_id)
         timeout = request.number("!i")
         rebalance_timeout = request.number("!i") if version >= 1 else timeout
@@ -613,7 +624,7 @@ class ConsumerGroup:
                         and protocol_type == b"consumer" and bool(protocols))
         protocol, metadata = protocols[0]
         data = bytes(4) if version >= 2 else b""
-        data += struct.pack("!hi", 0, GENERATION) + string(protocol, False)
+        data += struct.pack("!hi", 0, self.generation) + string(protocol, False)
         data += string(MEMBER_ID, False) * 2 + struct.pack("!i", 1) + string(MEMBER_ID, False)
         if version >= 5:
             data += string(self.instance_id, False)
@@ -625,21 +636,24 @@ class ConsumerGroup:
         member_id = request.string()
         instance = request.string(nullable=True) if static else None
         self.peer.check("kafka.group_identity", (group_id, generation, member_id)
-                        == (self.group_id, GENERATION, MEMBER_ID) and (not static or instance == self.instance_id))
+                        == (self.group_id, self.generation, MEMBER_ID) and (not static or instance == self.instance_id))
 
-    def sync(self):
-        _, request, version, correlation = self.broker.request(SYNC_GROUP)
+    def sync(self, exchange=None):
+        _, request, version, correlation = exchange or self.broker.request(SYNC_GROUP)
         self.identity(request, static=version >= 3)
         assignments = [(request.string(), request.bytes_field()) for _ in range(request.count())]
         request.finish()
         self.peer.check("kafka.sync_assignments", not assignments or [member for member, _ in assignments] == [MEMBER_ID])
+        partitions = list(range(self.broker.partitions))
         assignment = (struct.pack("!hi", 0, 1) + string(self.broker.topic, False)
-                      + struct.pack("!iii", 1, 0, -1))
+                      + struct.pack("!i", len(partitions))
+                      + b"".join(struct.pack("!i", index) for index in partitions) + struct.pack("!i", -1))
         if assignments:
             sent = Request(assignments[0][1])
             sent.number("!h")
             self.peer.check("kafka.sync_assignment_topic", sent.count() == 1 and sent.string() == self.broker.topic)
-            self.peer.check("kafka.sync_assignment_partition", sent.count() == 1 and sent.number("!i") == 0)
+            self.peer.check("kafka.sync_assignment_partition", sorted(sent.number("!i") for _ in range(sent.count()))
+                            == partitions)
             sent.bytes_field(nullable=True)
             sent.finish()
             assignment = assignments[0][1]
@@ -664,6 +678,7 @@ class ConsumerGroup:
         prefix = bytes(4) if version >= 3 else b""
         data = prefix + struct.pack("!i", 1) + string(self.broker.topic, False) + struct.pack("!iih", 1, index, error)
         respond(self.peer, correlation, data, "Kafka OffsetCommit")
+        return offset
 
     def run(self, error):
         self.find_coordinator()
@@ -706,18 +721,169 @@ def rebalance_offset_commit(peer):
     ConsumerGroup(Broker(peer, GROUP_APIS)).run(0)
 
 
+GO_GROUP_APIS = GROUP_APIS | {LIST_OFFSETS: (4, 4), OFFSET_FETCH: (5, 5)}
+
+
+class GoBroker(Broker):
+    """franz-go separates bootstrap, data, and coordinator sockets."""
+
+    def bootstrap(self):
+        super().bootstrap()
+        self.probe_socket = self.peer.sock
+
+    def list_offsets(self, request, correlation):
+        replica, isolation = struct.unpack("!ib", request.take(5))
+        self.peer.check("kafka.offset_consumer", replica == -1 and isolation in (0, 1))
+        self.peer.check("kafka.offset_topic", request.count() == 1 and request.string() == self.topic)
+        data = bytearray(bytes(4) + struct.pack("!i", 1) + string(self.topic, False))
+        count = request.count()
+        data.extend(struct.pack("!i", count))
+        for _ in range(count):
+            index, _, timestamp = struct.unpack("!iiq", request.take(16))
+            self.peer.check("kafka.offset_partition", index in self.log and timestamp in (-2, -1))
+            offset = sum(len(batch.records) for batch in self.log[index]) if timestamp == -1 else 0
+            epoch = self.leader_epoch if index == 1 else 0
+            data.extend(struct.pack("!ihqqi", index, 0, -1, offset, epoch))
+        request.finish()
+        respond(self.peer, correlation, data, "Kafka ListOffsets")
+
+    def run_group(self, *, commit=False, recover=False):
+        group = ConsumerGroup(self)
+        fetched = committed = rejected = synced = left = sentinel = False
+        events = (FIND_COORDINATOR, JOIN_GROUP, SYNC_GROUP, OFFSET_FETCH, LIST_OFFSETS,
+                  FETCH, HEARTBEAT, OFFSET_COMMIT, METADATA, LEAVE_GROUP)
+        while exchange := self.request(*events, eof_ok=left):
+            key, request, version, correlation = exchange
+            if key == FIND_COORDINATOR:
+                group.find_coordinator(exchange)
+            elif key == JOIN_GROUP:
+                if rejected:
+                    self.peer.check("kafka.group_rejoins_once", group.generation == GENERATION)
+                    group.generation += 1
+                group.join(exchange)
+                synced = False
+            elif key == SYNC_GROUP:
+                group.sync(exchange)
+                synced = True
+            elif key == OFFSET_FETCH:
+                self.peer.check("kafka.offset_fetch_group", synced and request.string() == group.group_id)
+                self.peer.check("kafka.offset_fetch_topic", request.count() == 1 and request.string() == self.topic)
+                partitions = [request.number("!i") for _ in range(request.count())]
+                self.peer.check("kafka.offset_fetch_partitions", sorted(partitions) == list(self.log))
+                request.finish()
+                data = (bytes(4) + struct.pack("!i", 1) + string(self.topic, False)
+                        + struct.pack("!i", len(partitions)))
+                for index in partitions:
+                    data += struct.pack("!iqihh", index, 3 if committed else -1, -1, -1, 0)
+                respond(self.peer, correlation, data + bytes(2), "Kafka OffsetFetch")
+            elif key == LIST_OFFSETS:
+                self.list_offsets(request, correlation)
+            elif key == FETCH:
+                try:
+                    fetched |= self.fetch(request, version, correlation)
+                except (BrokenPipeError, ConnectionResetError):
+                    # franz-go can cancel its background poll during Close.
+                    if not sentinel:
+                        raise
+                    self.peer.close_request_socket()
+            elif key == HEARTBEAT:
+                group.identity(request, static=version >= 3)
+                request.finish()
+                respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka Heartbeat")
+            elif key == OFFSET_COMMIT:
+                self.peer.check("kafka.commit_after_fetch", fetched and commit and not committed and synced)
+                if rejected:
+                    self.peer.check("kafka.retry_with_new_generation", group.generation > GENERATION)
+                error = ILLEGAL_GENERATION if recover and not rejected else 0
+                offset = group.offset_commit(request, version, correlation, error)
+                self.peer.check("kafka.commit_next_offset", offset == 3, str(offset))
+                committed, rejected = error == 0, rejected or bool(error)
+            elif key == METADATA:
+                topics = self.metadata(request, version, correlation)
+                if self.peer.sock is self.probe_socket and topics == [self.topic] and fetched and (not commit or committed):
+                    self.peer.check("kafka.same_connection_sentinel", True, self.topic.decode())
+                    sentinel = True
+            elif key == LEAVE_GROUP:
+                self.peer.check("kafka.leave_after_sentinel", sentinel)
+                self.peer.check("kafka.leave_group_identity", (request.string(), request.string()) == (group.group_id, MEMBER_ID))
+                request.finish()
+                respond(self.peer, correlation, bytes(6) if version else bytes(2), "Kafka LeaveGroup")
+                left = True
+        self.peer.check("kafka.group_closed_after_sentinel", left and sentinel and (not recover or rejected))
+
+
+def go_producer(peer, *, fault=None, tombstones=False):
+    partial = fault == "partial"
+    broker = GoBroker(peer, PRODUCER_APIS | GO_GROUP_APIS, partitions=2 if partial else 1)
+    broker.bootstrap()
+    first, version, correlation = broker.produce(allow_init=True)
+    peer.check("kafka.initial_partitions", sorted(first) == list(broker.log), repr(list(first)))
+    broker.log[0] = first[0]
+    if fault == "ack_loss":
+        batch, *remaining = first[0]
+        peer.check("kafka.original_producer_sequence", not remaining and batch.identity == (PRODUCER_ID, 0, 0))
+        original_socket = peer.sock
+        peer.close_request_socket()
+        peer.trace.frame("event", "TCP dropped before response", b"")
+        retry, version, correlation = broker.produce()
+        peer.check("kafka.ack_loss_reconnect", peer.sock is not original_socket)
+        peer.check("kafka.idempotent_retry_partition", list(retry) == [0])
+        batches_match(peer, first[0], retry[0])
+        broker.produce_response(version, correlation, {0: 0})
+    elif partial:
+        broker.produce_response(version, correlation, {0: 0, 1: NOT_LEADER_FOR_PARTITION})
+        broker.leader_epoch = 1
+        retry, version, correlation = broker.produce()
+        peer.check("kafka.retry_only_partition_1", list(retry) == [1])
+        batches_match(peer, first[1], retry[1])
+        broker.log[1] = retry[1]
+        broker.produce_response(version, correlation, {1: 0})
+    else:
+        records = [record for batch in first[0] for record in batch.records]
+        peer.check("kafka.produced_headers", any(record.headers for record in records))
+        if tombstones:
+            peer.check("kafka.produced_tombstone", any(record.value is None for record in records))
+        broker.produce_response(version, correlation, {0: 0})
+    broker.run_group()
+
+
+def go_ack_loss(peer):
+    go_producer(peer, fault="ack_loss")
+
+
+def go_partial_retry(peer):
+    go_producer(peer, fault="partial")
+
+
+def go_ordered_tombstones(peer):
+    go_producer(peer, tombstones=True)
+
+
+def go_group(peer, *, recover=False):
+    broker = GoBroker(peer, GO_GROUP_APIS)
+    broker.bootstrap()
+    broker.log[0] = [fixture_batch([
+        Record(b"key", value, ((b"source", b"tck"),)) for value in (b"first", b"second", b"third")
+    ])]
+    broker.run_group(commit=True, recover=recover)
+
+
+def go_group_recovery(peer):
+    go_group(peer, recover=True)
+
+
 TWINS = (
     Twin("kafka.api_versions_and_metadata", "Kafka ApiVersions and single-broker Metadata over one socket", api_versions_and_metadata),
     Twin("kafka.idempotent_duplicate_suppression", "Lost produce acknowledgement and explicit replay of the same producer sequence",
-         idempotent_ack_loss, supports_go_oracle=False, reconnect=True),
-    Twin("kafka.ordered_headers", "Ordered produce and fetch with header bytes", ordered_headers, supports_go_oracle=False),
-    Twin("kafka.rebalance_offset_commit", "Consumer reassignment and offset commit", rebalance_offset_commit, supports_go_oracle=False),
+         idempotent_ack_loss, reconnect=True, go_script=go_ack_loss),
+    Twin("kafka.ordered_headers", "Ordered produce and fetch with header bytes", ordered_headers, go_script=go_producer),
+    Twin("kafka.rebalance_offset_commit", "Consumer reassignment and offset commit", rebalance_offset_commit, go_script=go_group),
     Twin("kafka.produce_partial_partition_retry", "Retry only partition 1 after its NotLeaderForPartition response",
-         produce_partial_partition_retry, supports_go_oracle=False),
+         produce_partial_partition_retry, go_script=go_partial_retry),
     Twin("kafka.idempotent_ack_loss", "Replay the same producer ID, epoch, sequence, and records on reconnect",
-         idempotent_ack_loss, supports_go_oracle=False, reconnect=True),
+         idempotent_ack_loss, reconnect=True, go_script=go_ack_loss),
     Twin("kafka.rebalance_illegal_generation", "OffsetCommit returns IllegalGeneration and the consumer aborts",
-         rebalance_illegal_generation, supports_go_oracle=False),
+         rebalance_illegal_generation, go_script=go_group_recovery),
     Twin("kafka.ordered_headers_wire", "Produce and fetch ordered headers and a null-value tombstone",
-         ordered_headers_wire, supports_go_oracle=False),
+         ordered_headers_wire, go_script=go_ordered_tombstones),
 )

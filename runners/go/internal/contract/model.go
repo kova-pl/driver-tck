@@ -79,6 +79,8 @@ type Step struct {
 	Topic              string      `json:"topic"`
 	GroupID            string      `json:"group_id"`
 	Idempotent         bool        `json:"idempotent"`
+	RetryOnce          bool        `json:"retry_once"`
+	RecoverGeneration  bool        `json:"recover_generation"`
 	Records            []Record    `json:"records"`
 	MaxRecords         int         `json:"max_records"`
 	TimeoutMS          int         `json:"timeout_ms"`

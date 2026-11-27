@@ -18,6 +18,7 @@ steps:
 - id: produce
   op: kafka.produce
   idempotent: true
+  retry_once: true
   records:
   - key_b64: a2V5
     val_b64: Zmlyc3Q=

@@ -77,6 +77,7 @@ def main(argv=None):
     serve_parser.add_argument("--timeout-sec", type=timeout_seconds, default=15)
     serve_parser.add_argument("--truncate-at", type=truncate_at, help="close after this many response bytes")
     serve_parser.add_argument("--bad-cert", action="store_true", help="present a certificate for the wrong hostname")
+    serve_parser.add_argument("--go-oracle", action="store_true", help="serve the Go oracle's broker topology")
     args = parser.parse_args(argv)
     if args.command == "list":
         if args.json:
@@ -91,7 +92,7 @@ def main(argv=None):
         return 0 if serve(
             twin, args.port, args.ready_file, args.trace_file,
             args.fragment_pattern, args.timeout_sec, tls_dir=args.tls_dir,
-            truncate_at=args.truncate_at, bad_cert=args.bad_cert,
+            truncate_at=args.truncate_at, bad_cert=args.bad_cert, go_oracle=args.go_oracle,
         ) else 1
     except InterruptedError:
         return 1

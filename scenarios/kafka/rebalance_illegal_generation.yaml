@@ -21,6 +21,7 @@ steps:
   timeout_ms: 3500
 - id: commit
   op: kafka.commit
+  recover_generation: true
 - id: sentinel
   op: kafka.sentinel
 - id: close

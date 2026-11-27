@@ -1633,6 +1633,9 @@
             "idempotent": {
               "type": "boolean"
             },
+            "retry_once": {
+              "type": "boolean"
+            },
             "compression": {
               "enum": [
                 "none",
@@ -1701,6 +1704,9 @@
             },
             "op": {
               "const": "kafka.commit"
+            },
+            "recover_generation": {
+              "type": "boolean"
             },
             "topic": {
               "type": "string",

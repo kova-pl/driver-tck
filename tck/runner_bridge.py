@@ -514,6 +514,8 @@ class Suite:
         ]
         if truncate_at is not None:
             command += ["--truncate-at", str(truncate_at)]
+        if runner == "go" and scenario.protocol == "kafka":
+            command.append("--go-oracle")
         bad_cert = fixture.get("bad_cert", False)
         if bad_cert:
             command.append("--bad-cert")

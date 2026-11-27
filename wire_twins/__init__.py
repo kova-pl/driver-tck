@@ -16,6 +16,7 @@ class Twin:
     starttls: bool = False
     bad_cert: bool = False
     reconnect: bool = False
+    go_script: Callable[[Peer], None] | None = None
 
     def metadata(self):
         return {

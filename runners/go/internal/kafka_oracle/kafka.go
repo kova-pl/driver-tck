@@ -25,6 +25,7 @@ type Session struct {
 	client           *kgo.Client
 	group            string
 	idempotent       bool
+	retryProduce     bool
 	setupErr         error
 	compressions     map[string]bool
 	compressor       *batchCompressor
@@ -43,10 +44,10 @@ func New(req contract.Request) *Session {
 		switch step.Op {
 		case "kafka.produce":
 			s.compressions[step.Compression] = true
-			if idempotenceSet && s.idempotent != step.Idempotent {
-				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different idempotence settings")
+			if idempotenceSet && (s.idempotent != step.Idempotent || s.retryProduce != step.RetryOnce) {
+				s.setupErr = contract.Failure(contract.NotImplemented, "Kafka steps require different producer recovery settings")
 			}
-			s.idempotent, idempotenceSet = step.Idempotent, true
+			s.idempotent, s.retryProduce, idempotenceSet = step.Idempotent, step.RetryOnce, true
 		case "kafka.consume", "kafka.commit", "kafka.rebalance_sync":
 			s.rebalanceEnabled = s.rebalanceEnabled || step.Op == "kafka.rebalance_sync"
 			group := s.groupFor(step)
@@ -56,14 +57,18 @@ func New(req contract.Request) *Session {
 			s.group, groupSet = group, true
 		}
 	}
+	if s.retryProduce && !s.idempotent {
+		s.setupErr = contract.Failure(contract.ProtocolViolation, "Kafka produce recovery requires idempotence")
+	}
 	return s
 }
 
 type brokerFailure struct{ err error }
 
 type socketHooks struct {
-	live     atomic.Int64
-	terminal atomic.Pointer[brokerFailure]
+	live         atomic.Int64
+	terminal     atomic.Pointer[brokerFailure]
+	produceRetry atomic.Bool
 }
 
 func (h *socketHooks) OnBrokerConnect(_ kgo.BrokerMetadata, _ time.Duration, _ net.Conn, err error) {
@@ -84,6 +89,9 @@ func (h *socketHooks) OnBrokerE2E(_ kgo.BrokerMetadata, key int16, exchange kgo.
 	// as an expired poll. Retain the socket failure across cluster reconnects.
 	err := exchange.Err()
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if kmsg.Key(key) == kmsg.Produce && h.produceRetry.CompareAndSwap(true, false) {
+			return
+		}
 		h.terminal.CompareAndSwap(nil, &brokerFailure{err})
 	}
 }
@@ -111,6 +119,10 @@ func (s *Session) Connect(ctx context.Context) error {
 		kgo.FetchMaxWait(250 * time.Millisecond), kgo.KeepRetryableFetchErrors(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.WithHooks(sockets),
+	}
+	if s.retryProduce {
+		opts = append(opts, kgo.RecordRetries(1), kgo.ProducerLinger(10*time.Millisecond), kgo.MetadataMinAge(100*time.Millisecond),
+			kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)))
 	}
 	compression, err := s.compressionOption()
 	if err != nil {
@@ -196,7 +208,9 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	}
 	switch step.Op {
 	case "kafka.produce":
+		s.sockets.produceRetry.Store(step.RetryOnce)
 		value, err := s.produce(ctx, topic, step.Records, step.Compression)
+		s.sockets.produceRetry.Store(false)
 		return s.dataResult(value, err)
 	case "kafka.consume":
 		if step.TimeoutMS > 0 {
@@ -207,7 +221,7 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		value, err := s.consume(ctx, topic, step.MaxRecords)
 		return s.dataResult(value, err)
 	case "kafka.commit":
-		return nil, nil, s.commit(ctx, topic)
+		return nil, nil, s.commit(ctx, topic, step.RecoverGeneration)
 	case "kafka.rebalance_sync":
 		value, err := s.rebalance(ctx, topic, step)
 		return value, nil, err
@@ -335,7 +349,7 @@ func (s *Session) consume(ctx context.Context, topic string, limit int) (contrac
 	return encodeRecords(records), nil
 }
 
-func (s *Session) commit(ctx context.Context, topic string) error {
+func (s *Session) commit(ctx context.Context, topic string, recoverGeneration bool) error {
 	if s.group == "" {
 		return contract.Failure(contract.ProtocolViolation, "Kafka commit requires a consumer group")
 	}
@@ -346,7 +360,18 @@ func (s *Session) commit(ctx context.Context, topic string) error {
 	if len(records) == 0 {
 		return nil
 	}
-	if err := s.client.CommitRecords(ctx, records...); err != nil {
+	_, generation := s.client.GroupMetadata()
+	err := s.client.CommitRecords(ctx, records...)
+	if recoverGeneration && errors.Is(err, kerr.IllegalGeneration) {
+		err = waitForRebalance(ctx, "consumer generation renewal", func() (bool, error) {
+			_, current := s.client.GroupMetadata()
+			return current > generation, nil
+		})
+		if err == nil {
+			err = s.client.CommitRecords(ctx, records...)
+		}
+	}
+	if err != nil {
 		return err
 	}
 	delete(s.uncommitted, topic)

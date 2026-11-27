@@ -19,16 +19,17 @@ steps:
 - id: produce
   op: kafka.produce
   idempotent: true
+  retry_once: true
   records:
   - key_b64: YQ==
     val_b64: Zmlyc3Q=
     headers: []
-  - key_b64: Yg==
+  - key_b64: ZA==
     val_b64: c2Vjb25k
     headers: []
 - id: verify
   op: kafka.consume
-  max_records: 3
+  max_records: 2
   timeout_ms: 3500
 - id: sentinel
   op: kafka.sentinel
@@ -41,6 +42,19 @@ expected:
 - id: verify
   outcome: ok
   conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: YQ==
+      val_b64: Zmlyc3Q=
+      headers: []
+      partition: 0
+      offset_rel: 0
+    - key_b64: ZA==
+      val_b64: c2Vjb25k
+      headers: []
+      partition: 1
+      offset_rel: 0
 - id: sentinel
   outcome: ok
   conn_alive_after: true

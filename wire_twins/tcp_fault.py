@@ -70,6 +70,34 @@ class Peer:
         self.tls_context = tls_context
         self.bad_cert = bad_cert
         self.truncate_at = truncate_at
+        self.sockets = None
+
+    def next_request(self, *, eof_ok):
+        if self.sockets is None:
+            return True
+        while self.sockets or not eof_ok:
+            timeout = max(0, self.deadline - time.monotonic())
+            readable, _, _ = select.select([*self.sockets, self.listener], [], [], timeout)
+            if not readable:
+                raise TimeoutError("waiting for Kafka request")
+            for conn in readable:
+                if conn == self.listener:
+                    self.sockets.append(accept(self.listener, self.deadline))
+                    continue
+                try:
+                    ready = conn.recv(1, socket.MSG_PEEK)
+                except ConnectionResetError:
+                    ready = b""
+                if ready:
+                    self.sock = conn
+                    return True
+                self.sockets.remove(conn)
+                conn.close()
+        return False
+
+    def close_request_socket(self):
+        self.sockets.remove(self.sock)
+        self.sock.close()
 
     def _set_timeout(self):
         remaining = self.deadline - time.monotonic()
@@ -269,7 +297,7 @@ def accept(listener, deadline):
 
 
 def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
-          tls_dir=None, truncate_at=None, bad_cert=False):
+          tls_dir=None, truncate_at=None, bad_cert=False, go_oracle=False):
     trace = Trace(twin.twin_id)
     try:
         with ExitStack() as resources:
@@ -284,7 +312,8 @@ def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
 
             listener = resources.enter_context(socket.socket())
             listener.bind((HOST, port))
-            listener.listen(1)
+            go_script = twin.go_script if go_oracle else None
+            listener.listen(8 if go_script else 1)
             deadline = time.monotonic() + timeout
             atomic_json(ready_file, {
                 "host": HOST,
@@ -295,19 +324,23 @@ def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
             })
 
             conn = accept(listener, deadline)
-            if not twin.reconnect:
+            if not twin.reconnect and not go_script:
                 listener.close()
-            peer = Peer(conn, trace, fragment_pattern, deadline, listener=listener if twin.reconnect else None,
+            peer = Peer(conn, trace, fragment_pattern, deadline, listener=listener if twin.reconnect or go_script else None,
                         tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at)
+            if go_script:
+                peer.sockets = [conn]
             try:
                 if tls and not twin.starttls:
                     peer.start_tls()
                 if truncate_at == 0 and not twin.starttls:
                     peer.truncate_response()
-                twin.script(peer)
+                (go_script or twin.script)(peer)
                 trace.check("script_completed", True)
             finally:
                 peer.sock.close()
+                for conn in peer.sockets or ():
+                    conn.close()
     except FaultComplete:
         pass
     except WireError:
