@@ -43,6 +43,11 @@ TWIN_IDS = {
     "mysql.commit_disconnect_ambiguity",
     "kafka.api_versions_and_metadata",
 }
+SPEC_TWIN_IDS = {
+    "kafka.idempotent_duplicate_suppression",
+    "kafka.ordered_headers",
+    "kafka.rebalance_offset_commit",
+}
 
 
 def exact(stream, size):
@@ -117,16 +122,27 @@ class TwinTests(unittest.TestCase):
     def test_cli_list(self):
         result = subprocess.run(CLI + ["list", "--json"], capture_output=True, check=True, timeout=4)
         values = json.loads(result.stdout)
-        self.assertEqual({item["twin_id"] for item in values}, TWIN_IDS)
-        self.assertEqual(len(values), len(TWIN_IDS))
+        self.assertEqual({item["twin_id"] for item in values}, TWIN_IDS | SPEC_TWIN_IDS)
+        self.assertEqual(len(values), len(TWIN_IDS | SPEC_TWIN_IDS))
         for item in values:
-            self.assertEqual(
-                set(item), {"twin_id", "protocol", "description", "supports_go_oracle", "tls"},
-            )
+            fields = {"twin_id", "protocol", "description", "supports_go_oracle", "tls"}
+            if item["twin_id"] in SPEC_TWIN_IDS:
+                fields.add("status")
+                self.assertEqual(item["status"], "spec_ready")
+                self.assertFalse(item["supports_go_oracle"])
+            self.assertEqual(set(item), fields)
             self.assertEqual(item["protocol"], item["twin_id"].split(".")[0])
             self.assertIs(type(item["supports_go_oracle"]), bool)
             self.assertIs(item["tls"], item["twin_id"] == "http.tls_premature_eof")
             self.assertTrue(item["description"])
+
+    def test_pending_twin_refuses_to_serve(self):
+        result = subprocess.run(
+            CLI + ["serve", "--twin", "kafka.ordered_headers", "--ready-file", "unused",
+                   "--trace-file", "unused"], capture_output=True, timeout=4,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"spec_ready", result.stderr)
 
     def test_cli_invalid_transport_options(self):
         for arguments in (

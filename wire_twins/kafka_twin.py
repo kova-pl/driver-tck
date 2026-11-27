@@ -192,4 +192,7 @@ def api_versions_and_metadata(peer):
 
 TWINS = (
     Twin("kafka.api_versions_and_metadata", "Kafka ApiVersions and single-broker Metadata over one socket", api_versions_and_metadata),
+    Twin("kafka.idempotent_duplicate_suppression", "Lost produce acknowledgement and explicit replay of the same producer sequence", None, supports_go_oracle=False),
+    Twin("kafka.ordered_headers", "Ordered produce and fetch with header bytes", None, supports_go_oracle=False),
+    Twin("kafka.rebalance_offset_commit", "Consumer reassignment and offset commit", None, supports_go_oracle=False),
 )
