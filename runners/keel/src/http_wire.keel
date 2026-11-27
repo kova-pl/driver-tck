@@ -21,6 +21,29 @@ pub fn tck_http_alive(client: HttpClientConn) -> bool {
     return client.socket.is_open()
 }
 
+fn tck_http_receive(client: HttpClientConn, method: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+    let head_only = method == "HEAD"
+    while true {
+        let raw = try client.socket.receive(if head_only { 2 } else { 1 })
+        if raw == "" { return Err(HttpErr.Incomplete) }
+        let head = try split_head(raw)
+        let status = try status_from_line(head.line)
+        let mut body = try response_body(raw, head, status, head_only)
+        if status >= 200 || status == 101 {
+            if !head_only && !no_content(status) && !head.fields.chunked && head.fields.content_length < 0 {
+                if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
+                body = try client.socket.receive_to_close()
+            }
+            if head.fields.close_connection || status == 101 { client.socket.disconnect() }
+            return Ok(HttpResponseWithHeaders {
+                response: HttpResponse { status: status, content_type: head.fields.content_type, body: body },
+                extra_headers: head.headers,
+            })
+        }
+    }
+    return Err(HttpErr.Incomplete)
+}
+
 fn tck_http_chunks(head: String, document: String) -> Result[String, HttpErr] {
     let mut writer = StringWriter.create()
     defer writer.close()
@@ -47,7 +70,7 @@ fn tck_http_chunks(head: String, document: String) -> Result[String, HttpErr] {
     return Ok(writer.finish())
 }
 
-pub fn tck_http_request(client: HttpClientConn, input: HttpInput) -> Result[HttpResponse, HttpErr] {
+pub fn tck_http_request(client: HttpClientConn, input: HttpInput, capture_headers: bool) -> Result[HttpResponseWithHeaders, HttpErr] {
     try client.socket.check()
     let mut headers = input.headers
     if header_value(headers, "Host") == None {
@@ -70,7 +93,15 @@ pub fn tck_http_request(client: HttpClientConn, input: HttpInput) -> Result[Http
         try tck_http_chunks(http_slice(raw, 0, byte_len(raw) - 5), input.chunks)
     } else { raw }
     let fields = try inspect_headers(headers)
-    let response = try client.exchange(wire, input.method)
+    let response = if capture_headers {
+        try client.socket.send(wire)
+        tck_http_receive(client, input.method) catch |error| {
+            client.socket.disconnect()
+            return Err(error)
+        }
+    } else {
+        HttpResponseWithHeaders { response: try client.exchange(wire, input.method), extra_headers: "" }
+    }
     if !input.keep || fields.close_connection { client.socket.disconnect() }
     return Ok(response)
 }

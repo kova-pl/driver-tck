@@ -3,11 +3,12 @@ package keel_tck_runner
 import http_wire
 import observation
 import request
+import std.collections.{Vec}
 import std.encoding.{ByteString, base64_encode_bytes}
 import std.fmt.{StringWriter, FormatWriter}
-import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpTimeouts}
+import std.http.{HttpClientConn, HttpErr, HttpResponseWithHeaders, HttpTimeouts}
 import std.json.{JsonBuilder, JsonCursor}
-import std.text.{find_byte_offset, starts_with, to_lower}
+import std.text.{byte_len, byte_slice, find_byte_offset, starts_with, to_lower, trim}
 
 pub fn open_http(target: Target) -> Result[HttpClientConn, HttpErr] {
     let client = if target.tls {
@@ -20,7 +21,44 @@ pub fn open_http(target: Target) -> Result[HttpClientConn, HttpErr] {
     return Ok(client)
 }
 
-fn http_response_value(response: HttpResponse) -> String {
+fn response_headers(raw: String, wanted: Vec[String]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let size = byte_len(raw)
+    let mut start = 0
+    while start < size {
+        let end = find_byte_offset(raw, "\r\n", start) orelse size
+        let colon = find_byte_offset(raw, ":", start) orelse { break }
+        let name = to_lower(byte_slice(raw, start, colon))
+        let mut i = 0
+        while i < wanted.len() {
+            if wanted.get(i) == Some(name) {
+                json.begin_object()
+                json.field_str("name", name)
+                json.field_str("value", trim(byte_slice(raw, colon + 1, end)))
+                json.end_object()
+                break
+            }
+            i += 1
+        }
+        start = end + 2
+    }
+    json.end_array()
+    return json.finish()
+}
+
+fn wanted_headers(raw: String, wanted: Vec[String]) -> Result[void, HttpErr] {
+    let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
+    while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
+        let name = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+        wanted.push(to_lower(name))
+    }
+    return Ok(void)
+}
+
+fn http_response_value(reply: HttpResponseWithHeaders, headers: Option[String]) -> String {
+    let response = reply.response
     let body = ByteString.from_str(response.body)
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -30,6 +68,7 @@ fn http_response_value(response: HttpResponse) -> String {
     json.field_str("content_type", response.content_type)
     json.field_str("body", body.as_text() orelse "")
     json.field_str("body_b64", base64_encode_bytes(body))
+    if let Some(fields) = headers { json.field_raw("headers", fields) }
     json.end_object()
     return json.finish()
 }
@@ -112,12 +151,23 @@ pub fn http_step(client: HttpClientConn, op: String, step: String) -> Observatio
         obs.alive = true
         return obs
     }
-    let response = tck_http_request(client, input) catch |error| {
+    let requested = get_raw(step, "headers_wanted")
+    let wanted = Vec[String].create()
+    defer wanted.destroy()
+    if let Some(raw) = requested {
+        wanted_headers(raw, wanted) catch |error| {
+            let mut obs = http_failure(error)
+            obs.alive = true
+            return obs
+        }
+    }
+    let response = tck_http_request(client, input, requested != None) catch |error| {
         let mut obs = http_failure(error)
         obs.alive = tck_http_alive(client)
         return obs
     }
-    let mut obs = observed(http_response_value(response))
+    let fields: Option[String] = if requested != None { Some(response_headers(response.extra_headers, wanted)) } else { None }
+    let mut obs = observed(http_response_value(response, fields))
     obs.alive = tck_http_alive(client)
     return obs
 }
