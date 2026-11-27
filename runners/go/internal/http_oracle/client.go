@@ -172,6 +172,9 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		return nil, nil, err
 	}
 	if step.Op == "http.sse_stream" {
+		if req.Close || resp.Close {
+			defer s.socket.Close()
+		}
 		defer resp.Body.Close()
 		return readSSE(resp, step.MaxEvents)
 	}
