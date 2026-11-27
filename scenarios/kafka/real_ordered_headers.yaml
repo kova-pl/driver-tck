@@ -1,6 +1,6 @@
 schema_version: '1.0'
 id: kafka.real_ordered_headers.01
-description: Compare keyed Kafka records and headers in partition order.
+description: Verify broker-cluster interoperability for keyed records and headers in partition order.
 protocol: kafka
 tier: l2
 driver_maturity: spec_ready

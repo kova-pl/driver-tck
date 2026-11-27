@@ -1,6 +1,6 @@
 schema_version: '1.0'
 id: kafka.real_idempotent_produce.01
-description: Produce idempotently and consume exactly the records written to a fresh topic.
+description: Verify broker-cluster interoperability by producing idempotently and consuming exactly the records written to a fresh topic.
 protocol: kafka
 tier: l2
 driver_maturity: spec_ready

@@ -1,13 +1,51 @@
 package kafka_oracle
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
+
+func TestBrokerDataFailureIsTerminalWhileMetadataSocketIsOpen(t *testing.T) {
+	for _, key := range []kmsg.Key{kmsg.Produce, kmsg.Fetch} {
+		t.Run(kmsg.NameForKey(int16(key)), func(t *testing.T) {
+			sockets := new(socketHooks)
+			s := Session{client: new(kgo.Client), sockets: sockets}
+			broker := kgo.BrokerMetadata{}
+			sockets.OnBrokerConnect(broker, 0, nil, nil)
+			sockets.OnBrokerConnect(broker, 0, nil, nil)
+			sockets.OnBrokerE2E(broker, int16(kmsg.Metadata), kgo.BrokerE2E{ReadErr: io.EOF})
+			sockets.OnBrokerE2E(broker, int16(key), kgo.BrokerE2E{ReadErr: context.Canceled})
+			_, _, pollErr := s.dataResult(nil, context.DeadlineExceeded)
+			if !s.Alive() || !errors.Is(pollErr, context.DeadlineExceeded) {
+				t.Fatal("cancellation or empty poll invalidated a healthy data path")
+			}
+			sockets.OnBrokerE2E(broker, int16(key), kgo.BrokerE2E{ReadErr: io.ErrUnexpectedEOF})
+			sockets.OnBrokerDisconnect(broker, nil)
+			_, _, err := s.dataResult(nil, context.DeadlineExceeded)
+			if s.Alive() || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("Alive = %v, data error = %v, want a terminal socket failure", s.Alive(), err)
+			}
+		})
+	}
+}
+
+func TestBrokerReportedNetworkFailureIsTerminal(t *testing.T) {
+	sockets := new(socketHooks)
+	s := Session{client: new(kgo.Client), sockets: sockets}
+	sockets.OnBrokerConnect(kgo.BrokerMetadata{}, 0, nil, nil)
+	_, _, err := s.dataResult(nil, kerr.NetworkException)
+	if s.Alive() || !errors.Is(err, kerr.NetworkException) {
+		t.Fatalf("Alive = %v, data error = %v, want terminal broker failure", s.Alive(), err)
+	}
+}
 
 func TestRecordEncoding(t *testing.T) {
 	key, value := "AAE=", "bnVsbA=="

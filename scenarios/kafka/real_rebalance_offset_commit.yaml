@@ -1,6 +1,6 @@
 schema_version: '1.0'
 id: kafka.real_rebalance_offset_commit.01
-description: A new group member resumes after the previous member commits its first record.
+description: Verify broker-cluster interoperability when a new group member resumes from the previous member's committed offset.
 protocol: kafka
 tier: l2
 driver_maturity: spec_ready

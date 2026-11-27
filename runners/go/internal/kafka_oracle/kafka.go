@@ -27,7 +27,7 @@ type Session struct {
 	idempotent bool
 	setupErr   error
 
-	liveSockets *atomic.Int64
+	sockets     *socketHooks
 	buffered    map[string][]*kgo.Record
 	uncommitted map[string]map[int32]*kgo.Record
 }
@@ -53,16 +53,33 @@ func New(req contract.Request) *Session {
 	return s
 }
 
-type socketHooks struct{ live *atomic.Int64 }
+type brokerFailure struct{ err error }
 
-func (h socketHooks) OnBrokerConnect(_ kgo.BrokerMetadata, _ time.Duration, _ net.Conn, err error) {
+type socketHooks struct {
+	live     atomic.Int64
+	terminal atomic.Pointer[brokerFailure]
+}
+
+func (h *socketHooks) OnBrokerConnect(_ kgo.BrokerMetadata, _ time.Duration, _ net.Conn, err error) {
 	if err == nil {
 		h.live.Add(1)
 	}
 }
 
-func (h socketHooks) OnBrokerDisconnect(_ kgo.BrokerMetadata, _ net.Conn) {
+func (h *socketHooks) OnBrokerDisconnect(_ kgo.BrokerMetadata, _ net.Conn) {
 	h.live.Add(-1)
+}
+
+func (h *socketHooks) OnBrokerE2E(_ kgo.BrokerMetadata, key int16, exchange kgo.BrokerE2E) {
+	if kmsg.Key(key) != kmsg.Produce && kmsg.Key(key) != kmsg.Fetch {
+		return
+	}
+	// Fetch I/O can fail in the background and surface to the caller only
+	// as an expired poll. Retain the socket failure across cluster reconnects.
+	err := exchange.Err()
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		h.terminal.CompareAndSwap(nil, &brokerFailure{err})
+	}
 }
 
 func (s *Session) Connect(ctx context.Context) error {
@@ -78,7 +95,7 @@ func (s *Session) Connect(ctx context.Context) error {
 		return err
 	}
 	timeout := s.target.Timeout()
-	liveSockets := new(atomic.Int64)
+	sockets := new(socketHooks)
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(s.target.Address()), kgo.ClientID("keel-tck-go"),
 		kgo.DialTimeout(timeout), kgo.RequestTimeoutOverhead(timeout),
@@ -87,7 +104,7 @@ func (s *Session) Connect(ctx context.Context) error {
 		kgo.AllowIdempotentProduceCancellation(),
 		kgo.FetchMaxWait(250 * time.Millisecond), kgo.KeepRetryableFetchErrors(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.WithHooks(socketHooks{live: liveSockets}),
+		kgo.WithHooks(sockets),
 	}
 	if !s.idempotent {
 		opts = append(opts, kgo.DisableIdempotentWrite())
@@ -105,7 +122,7 @@ func (s *Session) Connect(ctx context.Context) error {
 	if err != nil {
 		return contract.Failure(contract.ProtocolViolation, err.Error())
 	}
-	s.client, s.liveSockets = client, liveSockets
+	s.client, s.sockets = client, sockets
 	if err := s.probe(ctx, ""); err != nil {
 		_ = s.Close(ctx)
 		return err
@@ -124,11 +141,13 @@ func (s *Session) Close(ctx context.Context) error {
 		err = s.client.LeaveGroupContext(ctx)
 	}
 	s.client.Close()
-	s.client, s.liveSockets, s.buffered, s.uncommitted = nil, nil, nil, nil
+	s.client, s.sockets, s.buffered, s.uncommitted = nil, nil, nil, nil
 	return err
 }
 
-func (s *Session) Alive() bool { return s.client != nil && s.liveSockets.Load() > 0 }
+func (s *Session) Alive() bool {
+	return s.client != nil && s.sockets.terminal.Load() == nil && s.sockets.live.Load() > 0
+}
 
 func (s *Session) topicFor(step contract.Step) string {
 	if step.Topic != "" {
@@ -157,7 +176,7 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	switch step.Op {
 	case "kafka.produce":
 		value, err := s.produce(ctx, topic, step.Records)
-		return value, nil, err
+		return s.dataResult(value, err)
 	case "kafka.consume":
 		if step.TimeoutMS > 0 {
 			var cancel context.CancelFunc
@@ -165,12 +184,24 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			defer cancel()
 		}
 		value, err := s.consume(ctx, topic, step.MaxRecords)
-		return value, nil, err
+		return s.dataResult(value, err)
 	case "kafka.commit":
 		return nil, nil, s.commit(ctx, topic)
 	default:
 		return nil, nil, s.probe(ctx, topic)
 	}
+}
+
+func (s *Session) dataResult(value contract.Value, err error) (contract.Value, []contract.Value, error) {
+	category, _ := s.Classify(err)
+	switch category {
+	case contract.TransportError, contract.TLSError, contract.Closed:
+		s.sockets.terminal.CompareAndSwap(nil, &brokerFailure{err})
+	}
+	if terminal := s.sockets.terminal.Load(); terminal != nil {
+		return nil, nil, terminal.err
+	}
+	return value, nil, err
 }
 
 func (s *Session) probe(ctx context.Context, topic string) error {
@@ -379,6 +410,8 @@ func (s *Session) Classify(err error) (string, string) {
 		}
 	case errors.Is(err, kgo.ErrClientClosed):
 		return contract.Closed, ""
+	case errors.Is(err, kgo.ErrRecordTimeout):
+		return contract.Timeout, ""
 	case err != nil:
 		message := err.Error()
 		switch {
