@@ -1,0 +1,67 @@
+schema_version: '1.0'
+id: mysql.real_prepared_null_binary.01
+description: Compare MySQL 8.4 server-side prepared queries with rotating NULL and binary parameters.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: null_first
+  op: mysql.prepare_query
+  sql: SELECT ? AS first, ? AS second
+  params:
+  - &id001
+    kind: 'null'
+  - kind: bytes_b64
+    val: YQBiDQpj
+- id: null_second
+  op: mysql.prepare_query
+  sql: SELECT ? AS first, ? AS second
+  params:
+  - kind: bytes_b64
+    val: YQBiDQpj
+  - *id001
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: null_first
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - first
+    - second
+    rows:
+    - - *id001
+      - kind: bytes_b64
+        val: YQBiDQpj
+- id: null_second
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: ''
+    affected_rows: 0
+    columns:
+    - first
+    - second
+    rows:
+    - - kind: bytes_b64
+        val: YQBiDQpj
+      - *id001
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

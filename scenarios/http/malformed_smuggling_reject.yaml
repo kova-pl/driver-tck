@@ -1,0 +1,25 @@
+schema_version: '1.0'
+id: http.malformed_smuggling_reject.01
+description: Reject a response with conflicting Content-Length and Transfer-Encoding.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.malformed_smuggling_reject
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: get
+  op: http.request
+  method: GET
+  path: /
+- id: close
+  op: close
+expected:
+- id: get
+  outcome: err
+  error_category: protocol_violation
+  conn_alive_after: false

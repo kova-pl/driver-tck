@@ -1,0 +1,40 @@
+schema_version: '1.0'
+id: http.go_client_keel_close.01
+description: Verify the go client sees the keel server close the HTTP connection.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: keel
+runners:
+- go
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: server_close
+  op: http.request
+  method: GET
+  path: /close
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 200
+    body: ok
+    body_b64: b2s=
+    media_type: text/plain
+- id: server_close
+  outcome: ok
+  conn_alive_after: false
+  http_response:
+    status: 200
+    body: bye
+    body_b64: Ynll
+    media_type: text/plain

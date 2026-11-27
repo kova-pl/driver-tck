@@ -1,0 +1,369 @@
+"""Exercise the TCK CLI, contracts, and report semantics without external services."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+from tck.cli import main
+from tck.diff import Failure, PACKET_LIMIT, compact_json, compare, failure_packet
+from tck.models import ROOT, load_scenarios
+from tck.runner_bridge import InfraError, Suite, _trace, write_json
+from tck.targets import resolve_target
+from tck.validator import SchemaError, validate
+
+
+def cli(*args):
+    return subprocess.run([str(ROOT / "bin/tck"), *args], cwd=ROOT,
+                          capture_output=True, text=True, timeout=20)
+
+
+def invoke(*args):
+    output = StringIO()
+    with redirect_stdout(output):
+        status = main([*args, "--format", "json"])
+    return status, json.loads(output.getvalue())
+
+
+def observation(runner, request, expected=()):
+    projections = {entry["id"]: entry for entry in expected}
+    steps = []
+    for step in request["steps"]:
+        steps.append({
+            "id": step["id"], "op": step["op"], "outcome": "ok", "error_category": "none",
+            "protocol_code": "", "error_message": "", "tx_status": "none", "elapsed_ms": 1.0,
+            "value": {"kind": "void"}, "pushes": [], "conn_alive_after": step["op"] != "close",
+            **projections.get(step["id"], {}),
+        })
+    return {
+        "schema_version": "1.0", "runner": runner, "scenario_id": request["scenario_id"],
+        "protocol": request["protocol"], "status": "completed", "steps": steps,
+        "audit": {"supported": True, "fd_before": 5, "fd_after": 5, "fd_delta": 0,
+                  "live_alloc_delta": 0, "rss_kb_after": 2048},
+    }
+
+
+class CatalogTests(unittest.TestCase):
+    def test_validate_catalog_through_shim(self):
+        result = cli("validate", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        data = json.loads(result.stdout)
+        self.assertTrue(data["valid"])
+        self.assertGreaterEqual(data["scenario_count"], 25)
+
+    def test_discover_catalog_and_filter(self):
+        result = cli("discover", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        all_scenarios = json.loads(result.stdout)
+        self.assertEqual(len(all_scenarios), len({item["scenario_id"] for item in all_scenarios}))
+        self.assertEqual({item["protocol"] for item in all_scenarios}, {"http", "pg", "redis", "mysql", "kafka"})
+        for item in all_scenarios:
+            if item["protocol"] in {"mysql", "kafka"}:
+                self.assertEqual(item["driver_maturity"], "spec_ready")
+        filtered = cli("discover", "--tier", "crosstalk", "--protocol", "http", "--format=json")
+        self.assertEqual(filtered.returncode, 0, filtered.stderr)
+        scenarios = json.loads(filtered.stdout)
+        self.assertGreaterEqual(len(scenarios), 2)
+        self.assertEqual({(item["protocol"], item["tier"]) for item in scenarios}, {("http", "crosstalk")})
+        self.assertEqual({tuple(item["runners"]) for item in scenarios}, {("go",), ("keel",)})
+
+    def test_env_json(self):
+        result = cli("env", "--keelc", sys.executable, "--format", "json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
+        self.assertEqual(payload["driver_target"], resolve_target().name)
+        self.assertTrue(payload["pyyaml"]["available"])
+        self.assertTrue(payload["keelc"]["available"])
+        for key in ("python", "go", "docker", "compose"):
+            self.assertIs(type(payload[key]["available"]), bool)
+
+    def test_target_overrides(self):
+        with patch.dict(os.environ, {"TCK_DRIVER_TARGET": "keel-x", "TCK_KEELC": sys.executable}):
+            selected = resolve_target()
+            self.assertEqual(selected.name, "keel-x")
+            self.assertEqual(selected.keelc.resolve(), Path(sys.executable).resolve())
+            self.assertEqual(selected.driver_packages, {
+                "http": "std.http", "pg": "x.pg", "redis": "x.redis", "mysql": "x.mysql", "kafka": "x.kafka",
+            })
+            compat = resolve_target("keel-stdlib-compat", "./missing-keelc")
+            self.assertEqual(compat.keelc, ROOT / "missing-keelc")
+            self.assertEqual(compat.keel_runner, ROOT / "runners/keel/src/main.keel")
+            self.assertEqual(compat.driver_packages, {"http": "std.http", "pg": "std.pg", "redis": "std.redis"})
+
+    def test_staged_x_binding_rewrites_imports_and_package_extensions(self):
+        with TemporaryDirectory() as directory:
+            staged = resolve_target("keel-x").stage_keel_runner(Path(directory))
+            self.assertIn("import x.pg.", (staged.parent / "pg_runner.keel").read_text())
+            self.assertIn("package x.pg", (staged.parent / "pg_state.keel").read_text())
+            self.assertIn("import x.redis.", (staged.parent / "redis_runner.keel").read_text())
+            self.assertIn("package x.redis", (staged.parent / "redis_state.keel").read_text())
+            self.assertIn("import std.http.", (staged.parent / "http_runner.keel").read_text())
+
+    def test_bad_scenario_is_schema_error(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "duplicate.yaml").write_text("id: first\nid: second\n", encoding="utf-8")
+            with self.assertRaisesRegex(SchemaError, "duplicate mapping key"):
+                load_scenarios(path)
+            (path / "duplicate.yaml").write_text("protocol: pg\n", encoding="utf-8")
+            with self.assertRaisesRegex(SchemaError, "required property"):
+                load_scenarios(path)
+
+    def test_namespace_does_not_change_catalog(self):
+        fixture = next(item for item in load_scenarios() if item.id == "redis.real_resp2_commands.01")
+        endpoint = {"host": "127.0.0.1", "port": 12345}
+        first = fixture.request(endpoint, "tck_one")
+        second = fixture.request(endpoint, "tck_two")
+
+        def keys(request):
+            return [step["key"] for step in request["steps"] if "key" in step]
+
+        self.assertTrue(all(key.startswith("tck_one:") for key in keys(first)))
+        self.assertTrue(all(key.startswith("tck_two:") for key in keys(second)))
+        self.assertTrue(all(key.startswith("${namespace}:") for key in keys({"steps": fixture.steps})))
+
+
+class DiffTests(unittest.TestCase):
+    def setUp(self):
+        self.scenario = next(item for item in load_scenarios() if item.id == "pg.extended_error_recovery.01")
+        self.request = self.scenario.request({"host": "127.0.0.1", "port": 5432}, "test")
+        self.expected = self.scenario.data["expected"]
+        self.results = {runner: observation(runner, self.request, self.expected) for runner in ("keel", "go")}
+
+    def failure(self):
+        return compare(self.request, self.results, self.expected)
+
+    def test_exact_match_ignores_diagnostic_fields(self):
+        self.results["go"]["steps"][1].update(elapsed_ms=40.0, error_message="other driver wording")
+        self.assertIsNone(self.failure())
+
+    def test_recovery_observation_fields_are_strict(self):
+        for field, value in (
+            ("outcome", "ok"), ("error_category", "timeout"), ("protocol_code", "23503"),
+            ("tx_status", "failed_tx"), ("conn_alive_after", False),
+            ("value", {"kind": "null"}), ("pushes", [{"kind": "int", "val": 1}]),
+        ):
+            with self.subTest(field=field):
+                keel = self.results["keel"]["steps"][1]
+                old = keel[field]
+                keel[field] = value
+                failure = self.failure()
+                self.assertEqual(failure.kind, "observation_mismatch")
+                self.assertTrue(failure.detail["path"].startswith(field))
+                keel[field] = old
+
+    def test_canonical_order_and_types(self):
+        left, right = (self.results[runner]["steps"][0] for runner in ("keel", "go"))
+        right["value"] = {"kind": "array", "items": [{"val": 1, "kind": "int"}, {"kind": "null"}]}
+        left["value"] = {"items": [{"kind": "int", "val": 1}, {"kind": "null"}], "kind": "array"}
+        self.assertIsNone(self.failure())
+        left["value"]["items"][0]["val"] = True
+        self.assertEqual(self.failure().detail["path"], "value.items[0].val")
+        left["value"]["items"][0]["val"] = 1
+        left["value"]["items"].reverse()
+        self.assertEqual(self.failure().detail["path"], "value.items[0].kind")
+
+    def test_sentinel_desync_even_when_both_runners_match(self):
+        for item in self.results.values():
+            item["steps"][2].update(outcome="err", error_category="closed", conn_alive_after=False)
+        failure = self.failure()
+        self.assertEqual(failure.kind, "sentinel_desync")
+        self.assertEqual(failure.detail["step"], "sentinel")
+        self.assertEqual(failure.layer, "session")
+
+    def test_successful_terminal_probe_still_compares_liveness(self):
+        expected = [entry for entry in self.expected if entry["id"] != "sentinel"]
+        for result in self.results.values():
+            result["steps"][2]["conn_alive_after"] = False
+        self.assertIsNone(compare(self.request, self.results, expected))
+        self.results["keel"]["steps"][2]["conn_alive_after"] = True
+        failure = compare(self.request, self.results, expected)
+        self.assertEqual(failure.kind, "sentinel_desync")
+        self.assertEqual(failure.detail["path"], "conn_alive_after")
+
+    def test_keel_audit_is_a_veto_even_with_matching_results(self):
+        self.results["go"]["audit"]["fd_delta"] = 3
+        self.assertIsNone(self.failure())
+        for field, delta in (("fd_delta", 1), ("live_alloc_delta", -2)):
+            with self.subTest(field=field):
+                self.results["keel"]["audit"][field] = delta
+                failure = self.failure()
+                self.assertEqual(failure.kind, "audit_leak")
+                self.assertEqual(failure.detail["path"], f"audit.{field}")
+                self.results["keel"]["audit"][field] = 0
+
+    def test_packet_budget_with_huge_unicode_fields(self):
+        difference = Failure("observation_mismatch", "pg", {"value": "💣" * 100_000})
+        artifacts = {"request": "scenario/keel/request.json", "keel_result": "scenario/keel/keel.result.json"}
+        packet = failure_packet(self.scenario, difference, "./bin/tck run --scenario 'pg.*'", artifacts)
+        self.assertLessEqual(len(compact_json(packet).encode("utf-8")), PACKET_LIMIT)
+        self.assertEqual(packet["artifacts"], artifacts)
+        self.assertIn("minimal_diff", packet)
+        self.assertIn("repro_cmd", packet)
+
+    def test_observation_rejects_bad_typed_values(self):
+        broken = deepcopy(self.results["keel"])
+        broken["steps"][0]["value"] = {"kind": "int", "val": False}
+        with self.assertRaisesRegex(SchemaError, "expected integer"):
+            validate(broken, "observation")
+        broken["steps"][0]["value"] = {"kind": "bytes_b64", "val": "x"}
+        with self.assertRaisesRegex(SchemaError, "base64"):
+            validate(broken, "observation")
+
+    def test_binary_diff_points_to_first_differing_character(self):
+        self.results["keel"]["steps"][0]["value"] = {"kind": "bytes_b64", "val": "a" * 200 + "b" * 40}
+        self.results["go"]["steps"][0]["value"] = {"kind": "bytes_b64", "val": "a" * 200 + "c" * 40}
+        failure = self.failure()
+        self.assertEqual(failure.detail["offset"], 200)
+        self.assertIn("c", failure.detail["expected"]["preview"])
+        self.assertIn("b", failure.detail["actual"]["preview"])
+
+    def test_cross_talk_media_type_preserves_exact_differential_values(self):
+        request = {"scenario_id": "http.test.01", "protocol": "http",
+                   "steps": [{"id": "health", "op": "http.sentinel"}]}
+        value = {"kind": "http_response", "status": 200, "body": "ok", "body_b64": "b2s="}
+        expectation = [{"id": "health", "http_response": {
+            "status": 200, "body": "ok", "body_b64": "b2s=", "media_type": "text/plain",
+        }}]
+        keel, go = (observation(runner, request) for runner in ("keel", "go"))
+        keel["steps"][0]["value"] = value | {"content_type": "text/plain"}
+        go["steps"][0]["value"] = value | {"content_type": "text/plain; charset=utf-8"}
+        for report in (keel, go):
+            self.assertIsNone(compare(request, {report["runner"]: report}, expectation))
+        failure = compare(request, {"keel": keel, "go": go}, expectation)
+        self.assertEqual(failure.detail["path"], "value.content_type")
+        for content_type in ("", "text/plain; charset=", "text/html"):
+            with self.subTest(content_type=content_type):
+                go["steps"][0]["value"]["content_type"] = content_type
+                failure = compare(request, {"go": go}, expectation)
+                self.assertEqual(failure.detail["path"], "value.media_type")
+
+
+class ExitCodeTests(unittest.TestCase):
+    SCENARIO = "pg.extended_error_recovery.01"
+
+    def test_pass_driver_fail_and_infra_fail(self):
+        for status in (0, 1, 2):
+            with self.subTest(exit_code=status), TemporaryDirectory() as directory:
+                root = Path(directory)
+                junit = root / "junit.xml"
+
+                def fixture(suite, scenario, runner, namespace, runner_dir):
+                    request = scenario.request({"host": "127.0.0.1", "port": 5432}, namespace)
+                    result = observation(runner, request, scenario.data["expected"])
+                    if status == 1:
+                        result["audit"]["fd_delta"] = 1
+                    if status == 2:
+                        raise InfraError("runner crashed")
+                    for name, data in (("request.json", request), ("keel.result.json", result)):
+                        (runner_dir / name).write_text(compact_json(data), encoding="utf-8")
+                    return request, result, None
+
+                with patch.object(Suite, "check_capabilities", return_value=True), patch.object(
+                    Suite, "_run_twin", autospec=True, side_effect=fixture
+                ):
+                    code, report = invoke("run", "--scenario", self.SCENARIO, "--runner", "keel",
+                                          "--artifacts-dir", str(root), "--junit", str(junit))
+                self.assertEqual(code, status)
+                self.assertEqual(report["exit_code"], status)
+                validate(report, "report")
+                self.assertEqual(json.loads((root / "report.json").read_text()), report)
+                xml = ET.parse(junit).getroot()
+                self.assertEqual(xml.attrib["failures"], str(int(status == 1)))
+                self.assertEqual(xml.attrib["errors"], str(int(status == 2)))
+                if status != 2:
+                    case = report["scenarios"][0]
+                    self.assertTrue((root / case["artifacts"]["request"]).is_file())
+                    self.assertTrue((root / case["artifacts"]["keel_result"]).is_file())
+                if status:
+                    self.assertLessEqual(len(compact_json(report["scenarios"][0]).encode()), PACKET_LIMIT)
+
+    def test_invalid_cli_exit_three(self):
+        for arguments in (("run", "--tier", "invalid"), ("run", "--scenario", "does-not-match"),
+                          ("run", "--driver-target", "unknown")):
+            with self.subTest(arguments=arguments):
+                result = cli(*arguments, "--format", "json")
+                self.assertEqual(result.returncode, 3)
+                self.assertEqual(json.loads(result.stdout)["error_kind"], "schema_or_cli")
+
+    def test_missing_compiler_is_infrastructure(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            code, report = invoke("run", "--scenario", self.SCENARIO, "--runner", "keel",
+                                  "--artifacts-dir", str(root), "--keelc", str(root / "missing-keelc"))
+            self.assertEqual(code, 2)
+            self.assertEqual(report["scenarios"][0]["failure_kind"], "infrastructure")
+
+    def test_not_implemented_skips_only_when_requested(self):
+        for allow in (False, True):
+            with self.subTest(allow=allow), TemporaryDirectory() as directory, patch.object(
+                Suite, "check_capabilities", return_value=False
+            ):
+                flags = ["--allow-not-implemented"] if allow else []
+                code, report = invoke("run", "--scenario", "mysql.handshake_and_query.01",
+                                      "--artifacts-dir", directory, *flags)
+                self.assertEqual(code, 0 if allow else 1)
+                self.assertEqual(report["scenarios"][0]["status"], "skipped" if allow else "failed")
+
+    def test_unavailable_active_fixture_does_not_skip(self):
+        with TemporaryDirectory() as directory, patch.object(Suite, "check_capabilities", return_value=False):
+            code, report = invoke("run", "--scenario", self.SCENARIO, "--allow-not-implemented",
+                                  "--artifacts-dir", directory)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["scenarios"][0]["failure_kind"], "not_implemented")
+
+    def test_wire_assertion_fails_even_when_projections_agree(self):
+        def fixture(suite, scenario, runner, namespace, directory):
+            request = scenario.request({"host": "127.0.0.1", "port": 5432}, namespace)
+            result = observation(runner, request, scenario.data["expected"])
+            return request, result, {"name": "same_socket", "detail": "peer disconnected"}
+
+        with TemporaryDirectory() as directory, patch.object(Suite, "check_capabilities", return_value=True), (
+            patch.object(Suite, "_run_twin", autospec=True, side_effect=fixture)
+        ):
+            code, report = invoke("run", "--scenario", self.SCENARIO, "--runner", "keel",
+                                  "--artifacts-dir", directory)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["scenarios"][0]["failure_kind"], "wire_assertion")
+
+    def test_twin_assertion_exit_is_distinct_from_invalid_trace(self):
+        with TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            failed = {"name": "same_socket", "ok": False, "detail": "unexpected disconnect"}
+            write_json(trace, {"twin_id": "pg.twin", "ok": False, "assertions": [failed],
+                               "bytes_rx": 1, "bytes_tx": 2})
+            self.assertEqual(_trace(trace, "pg.twin", 1), failed)
+            with self.assertRaisesRegex(InfraError, "invalid trace or exited 0"):
+                _trace(trace, "pg.twin", 0)
+
+    def test_existing_artifacts_are_preserved(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "build").mkdir()
+            existing = root / "report.json"
+            existing.write_text("old evidence", encoding="utf-8")
+            code, report = invoke("run", "--scenario", self.SCENARIO, "--artifacts-dir", directory)
+            self.assertEqual(code, 2)
+            self.assertEqual(report["error_kind"], "infrastructure")
+            self.assertEqual(existing.read_text(), "old evidence")
+
+    def test_junit_cannot_replace_json_report(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            code, report = invoke("run", "--scenario", self.SCENARIO, "--artifacts-dir", str(root),
+                                  "--junit", str(root / "report.json"))
+        self.assertEqual(code, 3)
+        self.assertEqual(report["error_kind"], "schema_or_cli")
+
+
+if __name__ == "__main__":
+    unittest.main()

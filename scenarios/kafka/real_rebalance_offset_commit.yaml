@@ -1,0 +1,76 @@
+schema_version: '1.0'
+id: kafka.real_rebalance_offset_commit.01
+description: A new group member resumes after the previous member commits its first record.
+protocol: kafka
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: kafka
+  setup:
+  - id: produce
+    op: kafka.produce
+    idempotent: true
+    records:
+    - key_b64: a2V5
+      val_b64: Zmlyc3Q=
+      headers:
+      - k: source
+        v_b64: dGNr
+    - key_b64: a2V5
+      val_b64: c2Vjb25k
+      headers: &id001
+      - k: source
+        v_b64: dGNr
+    - key_b64: a2V5
+      val_b64: dGhpcmQ=
+      headers: &id002
+      - k: source
+        v_b64: dGNr
+  - id: first
+    op: kafka.consume
+    max_records: 1
+    timeout_ms: 7000
+  - id: commit
+    op: kafka.commit
+runners:
+- keel
+- go
+target:
+  timeout_ms: 10000
+steps:
+- id: connect
+  op: connect
+- id: resume
+  op: kafka.consume
+  max_records: 2
+  timeout_ms: 5000
+- id: commit
+  op: kafka.commit
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: resume
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: a2V5
+      val_b64: c2Vjb25k
+      headers: *id001
+      partition: 0
+      offset_rel: 0
+    - key_b64: a2V5
+      val_b64: dGhpcmQ=
+      headers: *id002
+      partition: 0
+      offset_rel: 1
+- id: commit
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

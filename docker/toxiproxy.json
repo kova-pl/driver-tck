@@ -1,0 +1,6 @@
+[
+  {"name": "pg", "listen": "0.0.0.0:25432", "upstream": "pg:5432", "enabled": true},
+  {"name": "redis", "listen": "0.0.0.0:26379", "upstream": "redis:6379", "enabled": true},
+  {"name": "mysql", "listen": "0.0.0.0:23306", "upstream": "mysql:3306", "enabled": true},
+  {"name": "kafka", "listen": "0.0.0.0:29092", "upstream": "kafka:29092", "enabled": true}
+]

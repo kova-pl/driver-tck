@@ -1,0 +1,29 @@
+schema_version: '1.0'
+id: pg.real_startup_timeout.01
+description: A downstream Toxiproxy stall must time out the PostgreSQL handshake.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+  fault:
+    type: timeout
+    stream: downstream
+    attributes:
+      timeout: 0
+runners:
+- keel
+- go
+target:
+  timeout_ms: 800
+steps:
+- id: connect
+  op: connect
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: err
+  error_category: timeout
+  conn_alive_after: false

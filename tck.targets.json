@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "default": "keel-stdlib-compat",
+  "targets": {
+    "keel-stdlib-compat": {
+      "keel_root": "/Users/jihuayu/code/keel",
+      "keelc": "${keel_root}/build/macos-arm64-release/keelc",
+      "keel_runner": "runners/keel/src/main.keel",
+      "go_runner": "runners/go",
+      "driver_packages": {
+        "http": "std.http",
+        "pg": "std.pg",
+        "redis": "std.redis"
+      }
+    },
+    "keel-x": {
+      "keel_root": "/Users/jihuayu/code/keel",
+      "keelc": "${keel_root}/build/macos-arm64-release/keelc",
+      "keel_runner": "runners/keel/src/main.keel",
+      "go_runner": "runners/go",
+      "driver_packages": {
+        "http": "std.http",
+        "pg": "x.pg",
+        "redis": "x.redis",
+        "mysql": "x.mysql",
+        "kafka": "x.kafka"
+      }
+    }
+  }
+}

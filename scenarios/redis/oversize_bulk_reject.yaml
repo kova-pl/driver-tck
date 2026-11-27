@@ -1,0 +1,24 @@
+schema_version: '1.0'
+id: redis.oversize_bulk_reject.01
+description: Reject a 16 MiB plus one bulk declaration before allocation.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.oversize_bulk_reject
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: frame
+  op: redis.get_bytes
+  key: tck
+- id: close
+  op: close
+expected:
+- id: frame
+  outcome: err
+  error_category: frame_too_large
+  conn_alive_after: false

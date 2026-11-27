@@ -1,0 +1,30 @@
+schema_version: '1.0'
+id: mysql.handshake_and_query.01
+description: Authenticate against a MySQL v10 peer and preserve the connection for a sentinel.
+protocol: mysql
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: mysql.handshake_and_query
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: mysql.query
+  sql: SELECT 1 AS n
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: query
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

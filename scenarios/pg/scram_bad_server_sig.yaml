@@ -1,0 +1,22 @@
+schema_version: '1.0'
+id: pg.scram_bad_server_sig.01
+description: Reject a bad SCRAM server signature and send no queries.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.scram_bad_server_sig
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: err
+  error_category: auth_failed
+  conn_alive_after: false

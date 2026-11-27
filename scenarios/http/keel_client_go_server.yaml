@@ -1,0 +1,135 @@
+schema_version: '1.0'
+id: http.keel_client_go_server.01
+description: Exercise a keel HTTP client against a go server on one keep-alive connection.
+protocol: http
+tier: crosstalk
+driver_maturity: active
+fixture:
+  kind: http_server
+  runner: go
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: echo
+  op: http.request
+  method: GET
+  path: /echo?k=v
+  headers:
+  - name: X-TCK-Echo
+    value: ping
+- id: length
+  op: http.request
+  method: POST
+  path: /echo-body
+  content_type: application/octet-stream
+  body: "a\r\nb"
+- id: chunks
+  op: http.request
+  method: POST
+  path: /echo-body
+  content_type: text/plain
+  chunks:
+  - alpha
+  - beta
+- id: chunked
+  op: http.request
+  method: GET
+  path: /chunked
+- id: head
+  op: http.request
+  method: HEAD
+  path: /head-check
+- id: empty
+  op: http.request
+  method: GET
+  path: /status/204
+- id: missing
+  op: http.request
+  method: GET
+  path: /status/404
+- id: shutdown
+  op: http.request
+  method: POST
+  path: /shutdown
+- id: close
+  op: close
+expected:
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 200
+    body: ok
+    body_b64: b2s=
+    media_type: text/plain
+- id: echo
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 200
+    body: GET /echo?k=v|ping
+    body_b64: R0VUIC9lY2hvP2s9dnxwaW5n
+    media_type: text/plain
+- id: length
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: application/octet-stream
+    body: "a\r\nb"
+    body_b64: YQ0KYg==
+- id: chunks
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: alphabeta
+    body_b64: YWxwaGFiZXRh
+- id: chunked
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: alphabetagamma
+    body_b64: YWxwaGFiZXRhZ2FtbWE=
+- id: head
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 200
+    body: ''
+    body_b64: ''
+    media_type: text/plain
+- id: empty
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 204
+    body: ''
+    body_b64: ''
+- id: missing
+  outcome: ok
+  conn_alive_after: true
+  http_response:
+    status: 404
+    body: not_found
+    body_b64: bm90X2ZvdW5k
+    media_type: text/plain
+- id: shutdown
+  outcome: ok
+  conn_alive_after: false
+  http_response:
+    status: 200
+    body: stopping
+    body_b64: c3RvcHBpbmc=
+    media_type: text/plain

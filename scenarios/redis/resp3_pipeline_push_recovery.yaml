@@ -1,0 +1,122 @@
+schema_version: '1.0'
+id: redis.resp3_pipeline_push_recovery.01
+description: Decode binary bulk data, drain an interleaved RESP3 push, and recover from a middle pipeline
+  error.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.resp3_pipeline_push_recovery
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: hello
+  op: redis.hello
+  version: 3
+- id: ping
+  op: redis.ping
+- id: set
+  op: redis.set
+  key: binary
+  value_b64: YQBiDQpj
+- id: get
+  op: redis.get_bytes
+  key: binary
+- id: pipeline
+  op: redis.pipeline
+  commands:
+  - - kind: text
+      val: PING
+  - - kind: text
+      val: ECHO
+    - kind: text
+      val: second
+  - - kind: text
+      val: HGET
+    - kind: text
+      val: binary
+    - kind: text
+      val: field
+  - - kind: text
+      val: INCR
+    - kind: text
+      val: count
+  - - kind: text
+      val: GET
+    - kind: text
+      val: missing
+- id: push
+  op: redis.take_pushes
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: hello
+  outcome: ok
+  conn_alive_after: true
+- id: ping
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: PONG
+- id: set
+  outcome: ok
+  conn_alive_after: true
+- id: get
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: bytes_b64
+    val: YQBiDQpj
+- id: pipeline
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: pipeline
+    items:
+    - outcome: ok
+      error_category: none
+      value:
+        kind: text
+        val: PONG
+    - outcome: ok
+      error_category: none
+      value:
+        kind: text
+        val: second
+    - outcome: err
+      error_category: server_rejected
+      value:
+        kind: error
+        val: WRONGTYPE Operation against a key holding the wrong kind of value
+    - outcome: ok
+      error_category: none
+      value:
+        kind: int
+        val: 1
+    - outcome: ok
+      error_category: none
+      value:
+        kind: 'null'
+- id: push
+  outcome: ok
+  conn_alive_after: true
+  pushes:
+  - kind: array
+    items:
+    - kind: text
+      val: notice
+    - kind: text
+      val: push1
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

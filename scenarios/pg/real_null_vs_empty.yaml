@@ -1,0 +1,73 @@
+schema_version: '1.0'
+id: pg.real_null_vs_empty.01
+description: Preserve the difference between SQL NULL and empty text in both query modes.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: simple
+  op: pg.query
+  sql: SELECT NULL::text AS absent, ''::text AS empty
+- id: extended
+  op: pg.query_params
+  sql: SELECT $1::text AS absent, $2::text AS empty
+  params:
+  - &id001
+    kind: 'null'
+  - kind: text
+    val: ''
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: simple
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - absent
+    - empty
+    rows:
+    - - *id001
+      - kind: text
+        val: ''
+- id: extended
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - absent
+    - empty
+    rows:
+    - - *id001
+      - kind: text
+        val: ''
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

@@ -1,0 +1,89 @@
+name: keel-driver-tck
+
+services:
+  pg:
+    image: ${TCK_PG_IMAGE:-postgres:17-alpine}
+    profiles: [core, all]
+    environment:
+      POSTGRES_USER: tck
+      POSTGRES_PASSWORD: tck
+      POSTGRES_DB: tck
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=tck psql -h 127.0.0.1 -U tck -d tck -Atqc 'SELECT 1'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  redis:
+    image: ${TCK_REDIS_IMAGE:-redis:7.4-alpine}
+    profiles: [core, all]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "tck"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=tck redis-cli ping | grep -qx PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: ${TCK_MYSQL_IMAGE:-mysql:8.4}
+    profiles: [all]
+    command: ["--max-allowed-packet=64M"]
+    environment:
+      MYSQL_ROOT_PASSWORD: tck
+      MYSQL_USER: tck
+      MYSQL_PASSWORD: tck
+      MYSQL_DATABASE: tck
+    ports:
+      - "127.0.0.1:13306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=tck mysql --protocol=tcp -h 127.0.0.1 -u tck -D tck -Nse 'SELECT 1'"]
+      interval: 2s
+      timeout: 3s
+      retries: 50
+      start_period: 10s
+
+  kafka:
+    image: ${TCK_KAFKA_IMAGE:-redpandadata/redpanda:v24.3.1}
+    profiles: [all]
+    environment:
+      RP_BOOTSTRAP_USER: tck:tck
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092,proxy://0.0.0.0:29092
+      - --advertise-kafka-addr=internal://kafka:9092,external://127.0.0.1:19092,proxy://127.0.0.1:29092
+    ports:
+      - "127.0.0.1:19092:19092"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "-X", "brokers=127.0.0.1:9092"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  toxiproxy:
+    image: ${TCK_TOXIPROXY_IMAGE:-ghcr.io/shopify/toxiproxy:2.9.0}
+    profiles: [core, all]
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "127.0.0.1:25432:25432"
+      - "127.0.0.1:26379:26379"
+      - "127.0.0.1:23306:23306"
+      - "127.0.0.1:29092:29092"
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

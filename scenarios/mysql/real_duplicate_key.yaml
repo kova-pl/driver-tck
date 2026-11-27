@@ -1,0 +1,48 @@
+schema_version: '1.0'
+id: mysql.real_duplicate_key.01
+description: Trigger real MySQL 1062 and verify same-session recovery.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: create
+  op: mysql.exec
+  sql: CREATE TEMPORARY TABLE tck_keys (id INTEGER PRIMARY KEY)
+- id: insert
+  op: mysql.prepare_exec
+  sql: INSERT INTO tck_keys VALUES (?)
+  params:
+  - kind: int
+    val: '1'
+- id: duplicate
+  op: mysql.prepare_exec
+  sql: INSERT INTO tck_keys VALUES (?)
+  params:
+  - kind: int
+    val: '1'
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: create
+  outcome: ok
+- id: insert
+  outcome: ok
+- id: duplicate
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+  protocol_code: '1062'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

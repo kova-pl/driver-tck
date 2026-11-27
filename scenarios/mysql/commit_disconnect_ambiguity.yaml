@@ -1,0 +1,38 @@
+schema_version: '1.0'
+id: mysql.commit_disconnect_ambiguity.01
+description: The peer accepts COMMIT and closes before its result, leaving the commit outcome unknown.
+protocol: mysql
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: mysql.commit_disconnect_ambiguity
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: begin
+  op: mysql.begin
+- id: write
+  op: mysql.exec
+  sql: INSERT INTO tck_keys VALUES (1)
+- id: commit
+  op: mysql.commit
+- id: close
+  op: close
+expected:
+- id: begin
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: write
+  outcome: ok
+  conn_alive_after: true
+  tx_status: in_tx
+- id: commit
+  outcome: err
+  error_category: transport_error
+  conn_alive_after: false
+  tx_status: none

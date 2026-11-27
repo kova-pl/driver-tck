@@ -1,0 +1,26 @@
+schema_version: '1.0'
+id: http.tls_premature_eof.01
+description: A TLS close after a partial HTTP body fails the request.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.tls_premature_eof
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: get
+  op: http.request
+  method: GET
+  path: /
+- id: close
+  op: close
+expected:
+- id: get
+  outcome: err
+  error_category: transport_error
+  conn_alive_after: false

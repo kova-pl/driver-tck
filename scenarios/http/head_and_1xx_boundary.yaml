@@ -1,0 +1,42 @@
+schema_version: '1.0'
+id: http.head_and_1xx_boundary.01
+description: Consume an interim 100 and a bodyless HEAD response before the next request.
+protocol: http
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: http.head_and_1xx_boundary
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: head
+  op: http.request
+  method: HEAD
+  path: /head-check
+- id: sentinel
+  op: http.sentinel
+  path: /healthz
+- id: close
+  op: close
+expected:
+- id: head
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ''
+    body_b64: ''
+- id: sentinel
+  outcome: ok
+  value:
+    kind: http_response
+    status: 200
+    content_type: text/plain
+    body: ok
+    body_b64: b2s=

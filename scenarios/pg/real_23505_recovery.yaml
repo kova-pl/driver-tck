@@ -1,0 +1,59 @@
+schema_version: '1.0'
+id: pg.real_23505_recovery.01
+description: Trigger a unique violation with extended protocol and probe session reuse.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: create
+  op: pg.exec
+  sql: CREATE TEMP TABLE tck_keys (id text PRIMARY KEY)
+- id: insert
+  op: pg.exec_params
+  sql: INSERT INTO tck_keys VALUES ($1)
+  params:
+  - kind: text
+    val: a
+- id: duplicate
+  op: pg.exec_params
+  sql: INSERT INTO tck_keys VALUES ($1)
+  params:
+  - kind: text
+    val: a
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: create
+  outcome: ok
+- id: insert
+  outcome: ok
+- id: duplicate
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+  protocol_code: '23505'
+  tx_status: idle
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

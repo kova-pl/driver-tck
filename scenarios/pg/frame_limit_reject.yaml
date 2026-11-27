@@ -1,0 +1,24 @@
+schema_version: '1.0'
+id: pg.frame_limit_reject.01
+description: Reject the 4097th RowDescription field and close the connection.
+protocol: pg
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: pg.frame_limit_reject
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: oversize
+  op: pg.query
+  sql: SELECT 1
+- id: close
+  op: close
+expected:
+- id: oversize
+  outcome: err
+  error_category: frame_too_large
+  conn_alive_after: false

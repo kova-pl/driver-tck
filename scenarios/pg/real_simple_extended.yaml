@@ -1,0 +1,67 @@
+schema_version: '1.0'
+id: pg.real_simple_extended.01
+description: Compare simple and extended queries against PostgreSQL 17.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: pg
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: simple
+  op: pg.query
+  sql: SELECT 'same' AS value
+- id: extended
+  op: pg.query_params
+  sql: SELECT $1::text AS value
+  params:
+  - kind: text
+    val: same
+- id: sentinel
+  op: pg.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: simple
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - value
+    rows:
+    - - kind: text
+        val: same
+- id: extended
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - value
+    rows:
+    - - kind: text
+        val: same
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  tx_status: idle
+  value:
+    kind: rows
+    command_tag: SELECT 1
+    affected_rows: 0
+    columns:
+    - sentinel
+    rows:
+    - - kind: text
+        val: keel_sync_ok

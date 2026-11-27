@@ -1,0 +1,107 @@
+schema_version: '1.0'
+id: redis.real_resp3_commands.01
+description: Compare Redis 7.4 RESP3 replies and binary round-trips.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+target:
+  protocol_version: 3
+steps:
+- id: connect
+  op: connect
+- id: auth
+  op: redis.auth
+  user: default
+  password: tck
+- id: resp3_double
+  op: redis.command
+  args:
+  - kind: text
+    val: EVAL
+  - kind: text
+    val: 'return {double = 1.5}'
+  - kind: text
+    val: '0'
+- id: ping
+  op: redis.ping
+- id: set
+  op: redis.set
+  key: ${namespace}:binary
+  value_b64: YQBiDQpj
+- id: get
+  op: redis.get_bytes
+  key: ${namespace}:binary
+- id: set_empty
+  op: redis.set
+  key: ${namespace}:empty
+  value: ''
+- id: get_empty
+  op: redis.get
+  key: ${namespace}:empty
+- id: get_missing
+  op: redis.get
+  key: ${namespace}:missing
+- id: del_binary
+  op: redis.del
+  key: ${namespace}:binary
+- id: del_empty
+  op: redis.del
+  key: ${namespace}:empty
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: auth
+  outcome: ok
+  conn_alive_after: true
+- id: resp3_double
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: double
+    val: '1.5'
+- id: ping
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: PONG
+- id: set
+  outcome: ok
+- id: set_empty
+  outcome: ok
+- id: get
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: bytes_b64
+    val: YQBiDQpj
+- id: get_empty
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: ''
+- id: get_missing
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: 'null'
+- id: del_binary
+  outcome: ok
+- id: del_empty
+  outcome: ok
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok

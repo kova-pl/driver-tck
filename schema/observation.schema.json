@@ -1,0 +1,514 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keel-driver-tck.dev/schema/observation.schema.json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "runner",
+    "scenario_id",
+    "protocol",
+    "status",
+    "steps",
+    "audit"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "runner": {
+      "enum": [
+        "keel",
+        "go"
+      ]
+    },
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "protocol": {
+      "enum": [
+        "http",
+        "pg",
+        "redis",
+        "mysql",
+        "kafka"
+      ]
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "not_implemented",
+        "harness_error"
+      ]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "op",
+          "outcome",
+          "error_category",
+          "protocol_code",
+          "tx_status",
+          "conn_alive_after",
+          "value",
+          "pushes",
+          "error_message",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "op": {
+            "type": "string",
+            "minLength": 1
+          },
+          "outcome": {
+            "enum": [
+              "ok",
+              "err"
+            ]
+          },
+          "error_category": {
+            "enum": [
+              "none",
+              "server_rejected",
+              "auth_failed",
+              "protocol_violation",
+              "frame_too_large",
+              "transport_error",
+              "tls_error",
+              "timeout",
+              "closed",
+              "oom",
+              "not_implemented"
+            ]
+          },
+          "protocol_code": {
+            "type": "string"
+          },
+          "tx_status": {
+            "enum": [
+              "none",
+              "idle",
+              "in_tx",
+              "failed_tx"
+            ]
+          },
+          "conn_alive_after": {
+            "type": "boolean"
+          },
+          "value": {
+            "$ref": "#/$defs/value"
+          },
+          "pushes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/value"
+            }
+          },
+          "error_message": {
+            "type": "string"
+          },
+          "elapsed_ms": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "audit": {
+      "type": "object",
+      "required": [
+        "supported",
+        "fd_before",
+        "fd_after",
+        "fd_delta",
+        "live_alloc_delta",
+        "rss_kb_after"
+      ],
+      "properties": {
+        "supported": {
+          "type": "boolean"
+        },
+        "fd_before": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fd_after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fd_delta": {
+          "type": "integer"
+        },
+        "live_alloc_delta": {
+          "type": "integer"
+        },
+        "rss_kb_after": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "value": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "void"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "null"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bool"
+            },
+            "val": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "int"
+            },
+            "val": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bytes_b64"
+            },
+            "val": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+              "contentEncoding": "base64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "double"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bignum"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "val"
+          ],
+          "properties": {
+            "kind": {
+              "const": "error"
+            },
+            "val": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "status",
+            "content_type",
+            "body",
+            "body_b64"
+          ],
+          "properties": {
+            "kind": {
+              "const": "http_response"
+            },
+            "status": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 599
+            },
+            "content_type": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "body_b64": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+              "contentEncoding": "base64"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "command_tag",
+            "affected_rows",
+            "columns",
+            "rows"
+          ],
+          "properties": {
+            "kind": {
+              "const": "rows"
+            },
+            "command_tag": {
+              "type": "string"
+            },
+            "affected_rows": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/value"
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "items"
+          ],
+          "properties": {
+            "kind": {
+              "const": "array"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "items"
+          ],
+          "properties": {
+            "kind": {
+              "const": "pipeline"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "outcome",
+                  "error_category",
+                  "value"
+                ],
+                "properties": {
+                  "outcome": {
+                    "enum": [
+                      "ok",
+                      "err"
+                    ]
+                  },
+                  "error_category": {
+                    "enum": [
+                      "none",
+                      "server_rejected",
+                      "auth_failed",
+                      "protocol_violation",
+                      "frame_too_large",
+                      "transport_error",
+                      "tls_error",
+                      "timeout",
+                      "closed",
+                      "oom",
+                      "not_implemented"
+                    ]
+                  },
+                  "value": {
+                    "$ref": "#/$defs/value"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "records"
+          ],
+          "properties": {
+            "kind": {
+              "const": "kafka_records"
+            },
+            "records": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "key_b64",
+                  "val_b64",
+                  "headers",
+                  "partition",
+                  "offset_rel"
+                ],
+                "properties": {
+                  "key_b64": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                    "contentEncoding": "base64"
+                  },
+                  "val_b64": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                    "contentEncoding": "base64"
+                  },
+                  "headers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "k",
+                        "v_b64"
+                      ],
+                      "properties": {
+                        "k": {
+                          "type": "string"
+                        },
+                        "v_b64": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+                          "contentEncoding": "base64"
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "partition": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "offset_rel": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

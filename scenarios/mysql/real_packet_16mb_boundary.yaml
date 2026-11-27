@@ -1,0 +1,32 @@
+schema_version: '1.0'
+id: mysql.real_packet_16mb_boundary.01
+description: Return a length-encoded row which fills a 0xFFFFFF MySQL packet.
+protocol: mysql
+tier: l2
+driver_maturity: spec_ready
+fixture:
+  kind: compose
+  service: mysql
+runners:
+- keel
+- go
+target:
+  timeout_ms: 20000
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: mysql.query
+  sql: SELECT CAST(REPEAT('a', 16777211) AS BINARY) AS payload
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: query
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

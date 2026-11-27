@@ -1,0 +1,33 @@
+schema_version: '1.0'
+id: mysql.packet_16mb_boundary.01
+description: Read exact 0xFFFFFF payload, zero-length terminator, and a second continued row.
+protocol: mysql
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: mysql.packet_16mb_boundary
+  timeout_sec: 30
+runners:
+- keel
+- go
+target:
+  timeout_ms: 20000
+steps:
+- id: connect
+  op: connect
+- id: query
+  op: mysql.query
+  sql: SELECT payload
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: query
+  outcome: ok
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

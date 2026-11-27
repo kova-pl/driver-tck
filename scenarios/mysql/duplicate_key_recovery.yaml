@@ -1,0 +1,35 @@
+schema_version: '1.0'
+id: mysql.duplicate_key_recovery.01
+description: Consume wire error 1062 and show the same MySQL socket still answers.
+protocol: mysql
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: mysql.duplicate_key_recovery
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: duplicate
+  op: mysql.prepare_exec
+  sql: INSERT INTO tck_keys VALUES (?)
+  params:
+  - kind: int
+    val: '1'
+- id: sentinel
+  op: mysql.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: duplicate
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+  protocol_code: '1062'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

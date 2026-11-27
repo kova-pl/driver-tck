@@ -1,0 +1,71 @@
+schema_version: '1.0'
+id: kafka.idempotent_duplicate_suppression.01
+description: The peer loses one produce acknowledgement and replays the same producer sequence before
+  delivery.
+protocol: kafka
+tier: l1
+driver_maturity: spec_ready
+fixture:
+  kind: twin
+  twin_id: kafka.idempotent_duplicate_suppression
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: produce
+  op: kafka.produce
+  idempotent: true
+  records:
+  - key_b64: a2V5
+    val_b64: Zmlyc3Q=
+    headers: &id001
+    - k: source
+      v_b64: dGNr
+  - key_b64: a2V5
+    val_b64: c2Vjb25k
+    headers: &id002
+    - k: source
+      v_b64: dGNr
+  - key_b64: a2V5
+    val_b64: dGhpcmQ=
+    headers: &id003
+    - k: source
+      v_b64: dGNr
+- id: consume
+  op: kafka.consume
+  max_records: 3
+  timeout_ms: 3500
+- id: sentinel
+  op: kafka.sentinel
+- id: close
+  op: close
+expected:
+- id: produce
+  outcome: ok
+  conn_alive_after: true
+- id: consume
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: kafka_records
+    records:
+    - key_b64: a2V5
+      val_b64: Zmlyc3Q=
+      headers: *id001
+      partition: 0
+      offset_rel: 0
+    - key_b64: a2V5
+      val_b64: c2Vjb25k
+      headers: *id002
+      partition: 0
+      offset_rel: 1
+    - key_b64: a2V5
+      val_b64: dGhpcmQ=
+      headers: *id003
+      partition: 0
+      offset_rel: 2
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true

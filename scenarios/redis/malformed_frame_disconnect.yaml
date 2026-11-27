@@ -1,0 +1,24 @@
+schema_version: '1.0'
+id: redis.malformed_frame_disconnect.01
+description: Reject a malformed RESP2 bulk string terminator.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.malformed_frame_disconnect
+runners:
+- keel
+steps:
+- id: connect
+  op: connect
+- id: frame
+  op: redis.get_bytes
+  key: tck
+- id: close
+  op: close
+expected:
+- id: frame
+  outcome: err
+  error_category: protocol_violation
+  conn_alive_after: false

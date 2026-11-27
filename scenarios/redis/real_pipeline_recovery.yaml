@@ -1,0 +1,105 @@
+schema_version: '1.0'
+id: redis.real_pipeline_recovery.01
+description: Compare five Redis replies with a server error in the middle and probe the same connection.
+protocol: redis
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: redis
+runners:
+- keel
+- go
+target:
+  protocol_version: 3
+steps:
+- id: connect
+  op: connect
+- id: auth
+  op: redis.auth
+  user: default
+  password: tck
+- id: set
+  op: redis.set
+  key: ${namespace}:binary
+  value_b64: YQBiDQpj
+- id: pipeline
+  op: redis.pipeline
+  commands:
+  - - kind: text
+      val: PING
+  - - kind: text
+      val: ECHO
+    - kind: text
+      val: second
+  - - kind: text
+      val: HGET
+    - kind: text
+      val: ${namespace}:binary
+    - kind: text
+      val: field
+  - - kind: text
+      val: INCR
+    - kind: text
+      val: ${namespace}:count
+  - - kind: text
+      val: GET
+    - kind: text
+      val: ${namespace}:missing
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: del_binary
+  op: redis.del
+  key: ${namespace}:binary
+- id: del_count
+  op: redis.del
+  key: ${namespace}:count
+- id: close
+  op: close
+expected:
+- id: auth
+  outcome: ok
+  conn_alive_after: true
+- id: set
+  outcome: ok
+- id: pipeline
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: pipeline
+    items:
+    - outcome: ok
+      error_category: none
+      value:
+        kind: text
+        val: PONG
+    - outcome: ok
+      error_category: none
+      value:
+        kind: text
+        val: second
+    - outcome: err
+      error_category: server_rejected
+      value:
+        kind: error
+        val: WRONGTYPE Operation against a key holding the wrong kind of value
+    - outcome: ok
+      error_category: none
+      value:
+        kind: int
+        val: 1
+    - outcome: ok
+      error_category: none
+      value:
+        kind: 'null'
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok
+- id: del_binary
+  outcome: ok
+- id: del_count
+  outcome: ok

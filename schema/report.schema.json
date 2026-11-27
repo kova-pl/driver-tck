@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keel-driver-tck.dev/schema/report.schema.json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "driver_target",
+    "artifacts_dir",
+    "exit_code",
+    "summary",
+    "scenarios"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "driver_target": {
+      "type": "string",
+      "minLength": 1
+    },
+    "artifacts_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "scenarios": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "scenario_id",
+          "protocol",
+          "tier",
+          "status",
+          "artifacts"
+        ],
+        "properties": {
+          "scenario_id": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^(http|pg|redis|mysql|kafka)(\\.[a-z0-9_]+)+$"
+          },
+          "protocol": {
+            "enum": [
+              "http",
+              "pg",
+              "redis",
+              "mysql",
+              "kafka"
+            ]
+          },
+          "tier": {
+            "enum": [
+              "l1",
+              "l2",
+              "crosstalk"
+            ]
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped"
+            ]
+          },
+          "artifacts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "failure_kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "suspected_layer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minimal_diff": {
+            "type": "object"
+          },
+          "repro_cmd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "failure_kind",
+                "suspected_layer",
+                "minimal_diff",
+                "repro_cmd"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "skipped"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "reason"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "junit_error": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "additionalProperties": false
+}

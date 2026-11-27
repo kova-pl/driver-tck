@@ -1,0 +1,36 @@
+schema_version: '1.0'
+id: redis.server_error_sync.01
+description: In RESP2, recover a server error and prove the same socket is synchronized.
+protocol: redis
+tier: l1
+driver_maturity: active
+fixture:
+  kind: twin
+  twin_id: redis.server_error_sync
+runners:
+- keel
+- go
+steps:
+- id: connect
+  op: connect
+- id: unknown
+  op: redis.command
+  args:
+  - kind: text
+    val: TCK_UNKNOWN
+- id: sentinel
+  op: redis.sentinel
+  token: keel_sync_ok
+- id: close
+  op: close
+expected:
+- id: unknown
+  outcome: err
+  error_category: server_rejected
+  conn_alive_after: true
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value:
+    kind: text
+    val: keel_sync_ok
