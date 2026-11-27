@@ -26,6 +26,11 @@ TWIN_IDS = {
     "http.head_and_1xx_boundary",
     "http.malformed_smuggling_reject",
     "http.tls_premature_eof",
+    "http.ws_fragmented_ping_interleave",
+    "http.sse_utf8_crlf_split",
+    "http.multi_header_and_304",
+    "http.tls_bad_cert_and_sni",
+    "http.expect_100_continue",
     "pg.scram_auth_and_query",
     "pg.scram_bad_server_sig",
     "pg.extended_error_recovery",
@@ -48,6 +53,7 @@ SPEC_TWIN_IDS = {
     "kafka.ordered_headers",
     "kafka.rebalance_offset_commit",
 }
+TLS_TWIN_IDS = {"http.tls_premature_eof", "http.tls_bad_cert_and_sni"}
 
 
 def exact(stream, size):
@@ -135,7 +141,7 @@ class TwinTests(unittest.TestCase):
             self.assertEqual(set(item), fields)
             self.assertEqual(item["protocol"], item["twin_id"].split(".")[0])
             self.assertIs(type(item["supports_go_oracle"]), bool)
-            self.assertIs(item["tls"], item["twin_id"] == "http.tls_premature_eof")
+            self.assertIs(item["tls"], item["twin_id"] in TLS_TWIN_IDS)
             self.assertTrue(item["description"])
 
     def test_pending_twin_refuses_to_serve(self):
@@ -347,6 +353,88 @@ class TwinTests(unittest.TestCase):
                 client.unwrap().close()
             self.assertTrue(ready["tls"])
         self.assertIn("TLS close_notify", {frame["name"] for frame in trace["frames"]})
+
+    def test_http_websocket_fragment_ping_and_masked_client_frames(self):
+        def masked(flags, payload):
+            mask = b"mask"
+            return bytes([flags, 0x80 | len(payload)]) + mask + bytes(
+                value ^ mask[index % 4] for index, value in enumerate(payload)
+            )
+
+        for pong, success in ((b"tck-ping", True), (b"wrong", False)):
+            with self.subTest(pong=pong):
+                with self.start("http.ws_fragmented_ping_interleave", success=success) as (ready, trace):
+                    with self.connect(ready) as (client, stream):
+                        client.sendall(
+                            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\n"
+                            b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                        )
+                        headers = self.http_head(stream, b"HTTP/1.1 101 Switching Protocols")
+                        self.assertEqual(headers[b"sec-websocket-accept"], b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                        for flags, payload in ((1, b"fragmented "), (0x89, b"tck-ping"), (0x80, "猫🚀".encode())):
+                            self.assertEqual(exact(stream, 2 + len(payload)), bytes([flags, len(payload)]) + payload)
+                        client.sendall(masked(0x82, b"a\0b"))
+                        self.assertEqual(exact(stream, 5), b"\x82\x03a\0b")
+                        client.sendall(masked(0x8A, pong))
+                        if success:
+                            client.sendall(masked(0x88, b"\x03\xe8"))
+                            self.assertEqual(exact(stream, 4), b"\x88\x02\x03\xe8")
+                        self.assertEqual(stream.read(1), b"")
+                self.assertIn("http.ws_normal_close" if success else "http.ws_pong_payload",
+                              {item["name"] for item in trace["assertions"]})
+
+    def test_http_sse_split_crlf_and_utf8(self):
+        with self.start("http.sse_utf8_crlf_split", pattern="4096") as (ready, trace):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+                self.assertEqual(headers[b"content-type"], b"text/event-stream; charset=utf-8")
+                data = exact(stream, int(headers[b"content-length"])).decode("utf-8")
+                self.assertEqual(data.split("\r\n\r\n"), [
+                    "id: 1\r\nevent: greeting\r\ndata: Keel 猫\r\ndata: launch 🚀\r\nretry: 1500",
+                    "id: 2\r\ndata: second", "id: 3\r\nevent: done\r\ndata: third", "",
+                ])
+                self.assertEqual(stream.read(), b"")
+        segments = [bytes.fromhex(frame["head_hex"]) for frame in trace["frames"] if "SSE segment" in frame["name"]]
+        self.assertTrue(segments[0].endswith(b"\r") and segments[1].startswith(b"\n"))
+        for left, character, split in ((1, "猫", 1), (2, "🚀", 2)):
+            utf8 = character.encode()
+            self.assertTrue(segments[left].endswith(utf8[:split]))
+            self.assertTrue(segments[left + 1].startswith(utf8[split:]))
+
+    def test_http_repeated_headers_and_bodyless_304(self):
+        with self.start("http.multi_header_and_304") as (ready, _):
+            with self.connect(ready) as (client, stream):
+                client.sendall(b"GET /multi-cookie HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertEqual(response.headers.get_all("Set-Cookie"), ["a=1; Path=/", "b=2; Path=/"])
+                    self.assertEqual(response.read(), b"ok")
+                client.sendall(b"GET /status/304 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                self.assertEqual(self.http_head(stream, b"HTTP/1.1 304 Not Modified"), {b"etag": b'"tck"'})
+                self.http_sentinel(client, stream)
+
+    def test_http_bad_certificate_and_sni(self):
+        with self.start("http.tls_bad_cert_and_sni", expect_traffic=False) as (ready, trace):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                with self.connect(ready):
+                    self.fail("TLS accepted the wrong hostname")
+        self.assertEqual((trace["bytes_rx"], trace["bytes_tx"]), (0, 0))
+        self.assertIn({"name": "tls_sni", "ok": True, "detail": "'localhost'"}, trace["assertions"])
+
+    def test_http_expect_interim_before_body_and_sentinel(self):
+        for framing, body in ((b"Content-Length: 6", b"onetwo"),
+                              (b"Transfer-Encoding: chunked", b"3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")):
+            with self.subTest(framing=framing), self.start("http.expect_100_continue") as (ready, _):
+                with self.connect(ready) as (client, stream):
+                    client.sendall(b"POST /echo-body HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n"
+                                   + framing + b"\r\n\r\n")
+                    self.assertEqual(self.http_head(stream, b"HTTP/1.1 100 Continue"), {})
+                    client.sendall(body)
+                    headers = self.http_head(stream, b"HTTP/1.1 200 OK")
+                    self.assertEqual(exact(stream, int(headers[b"content-length"])), b"ok")
+                    self.http_sentinel(client, stream)
 
     @staticmethod
     def pg_message(tag, data=b""):
