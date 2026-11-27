@@ -38,6 +38,9 @@ TWIN_IDS = {
     "redis.nesting_limit_reject",
     "mysql.handshake_and_query",
     "mysql.packet_16mb_boundary",
+    "mysql.duplicate_key_recovery",
+    "mysql.prepared_null_binary",
+    "mysql.commit_disconnect_ambiguity",
     "kafka.api_versions_and_metadata",
 }
 

@@ -1,4 +1,4 @@
-"""MySQL v10 login and text-protocol resultset scripts."""
+"""MySQL v10 login, transaction, and resultset scripts."""
 
 import hashlib
 import hmac
@@ -132,10 +132,10 @@ def query(peer, expected=None):
     return sql, sequence
 
 
-def column(name, field_type, length):
+def column(name, field_type, length, charset=45):
     strings = (b"def", b"", b"", b"", name, b"")
     return b"".join(lenenc(len(value)) + value for value in strings) + struct.pack(
-        "<BHIBHBH", 12, 45, length, field_type, 0, 0, 0,
+        "<BHIBHBH", 12, charset, length, field_type, 0, 0, 0,
     )
 
 
@@ -173,7 +173,79 @@ def packet_16mb_boundary(peer):
     sentinel(peer)
 
 
+def prepare(peer, sql, statement_id, params, columns):
+    message, sequence = receive_message(peer, 0)
+    peer.check("mysql.com_stmt_prepare", message == b"\x16" + sql, repr(message))
+    header = struct.pack("<BIHHBH", 0, statement_id, len(columns), len(params), 0, 0)
+    sequence = send_message(peer, header, sequence, "prepare OK")
+    for definitions in (params, columns):
+        for definition in definitions:
+            sequence = send_message(peer, definition, sequence, "prepare definition")
+        if definitions:
+            sequence = send_message(peer, EOF_PACKET, sequence, "prepare EOF")
+
+
+def execute(peer, statement_id, null_bitmap):
+    message, sequence = receive_message(peer, 0)
+    prefix = struct.pack("<BIBIBB", 0x17, statement_id, 0, 1, null_bitmap, 1)
+    peer.check("mysql.com_stmt_execute", message.startswith(prefix), repr(message[:len(prefix)]))
+    return message[len(prefix):], sequence
+
+
+def close_statement(peer, statement_id):
+    message, _ = receive_message(peer, 0)
+    peer.check("mysql.com_stmt_close", message == struct.pack("<BI", 0x19, statement_id))
+
+
+def duplicate_key_recovery(peer):
+    login(peer)
+    prepare(peer, b"INSERT INTO tck_keys VALUES (?)", 1, [column(b"?", 8, 20)], [])
+    parameters, sequence = execute(peer, 1, 0)
+    peer.check("mysql.duplicate_key_parameter", parameters == b"\x08\x00" + struct.pack("<q", 1))
+    error = b"\xff" + struct.pack("<H", 1062) + b"#23000Duplicate entry '1' for key 'PRIMARY'"
+    send_message(peer, error, sequence, "duplicate key error")
+    close_statement(peer, 1)
+    sentinel(peer)
+
+
+def prepared_null_binary(peer):
+    login(peer)
+    payload = b"a\0b\r\nc"
+    parameter = column(b"?", 252, len(payload), charset=63)
+    columns = [column(name, 252, len(payload), charset=63) for name in (b"first", b"second")]
+    for position in (0, 1):
+        statement_id = position + 1
+        prepare(peer, b"SELECT ? AS first, ? AS second", statement_id, [parameter] * 2, columns)
+        parameters, sequence = execute(peer, statement_id, 1 << position)
+        wire_value = lenenc(len(payload)) + payload
+        peer.check("mysql.prepared_binary_parameter", len(parameters) == 4 + len(wire_value)
+                   and parameters[2 * (1 - position)] in (15, 249, 250, 251, 252, 253, 254)
+                   and parameters[4:] == wire_value, repr(parameters))
+        sequence = send_message(peer, b"\x02", sequence, "column count")
+        for definition in columns:
+            sequence = send_message(peer, definition, sequence, "column definition")
+        sequence = send_message(peer, EOF_PACKET, sequence, "column EOF")
+        row = bytes([0, 1 << (position + 2)]) + wire_value
+        sequence = send_message(peer, row, sequence, "binary row")
+        send_message(peer, EOF_PACKET, sequence, "rows EOF")
+        close_statement(peer, statement_id)
+    sentinel(peer)
+
+
+def commit_disconnect_ambiguity(peer):
+    login(peer)
+    _, sequence = query(peer, b"START TRANSACTION")
+    send_message(peer, b"\x00\x00\x00\x03\x00\x00\x00", sequence, "transaction started")
+    _, sequence = query(peer, b"INSERT INTO tck_keys VALUES (1)")
+    send_message(peer, b"\x00\x01\x00\x03\x00\x00\x00", sequence, "row inserted")
+    query(peer, b"COMMIT")
+    # Return without sending a reply to leave COMMIT's outcome ambiguous.
+
+
 TWINS = (
     Twin("mysql.handshake_and_query", "MySQL v10 authentication, COM_QUERY, and same-socket sentinel", handshake_and_query),
     Twin("mysql.packet_16mb_boundary", "Exact 0xFFFFFF row and continued row, then same-socket sentinel", packet_16mb_boundary),
+    Twin("mysql.duplicate_key_recovery", "Prepared write rejected with error 1062 before a sentinel", duplicate_key_recovery),
+    Twin("mysql.prepared_null_binary", "Rotate prepared NULL and binary parameters", prepared_null_binary),
+    Twin("mysql.commit_disconnect_ambiguity", "Disconnect after receiving COMMIT and before its reply", commit_disconnect_ambiguity),
 )
