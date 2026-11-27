@@ -1,0 +1,178 @@
+// Stream one event at a time over the native HTTP connection.
+package std.http
+
+import std.collections.{Vec}
+import std.text.{byte_len, find_byte_offset, starts_with, to_lower}
+
+struct TckSseBody {
+    socket: HttpSocket,
+    pending: String,
+    eof: bool,
+}
+
+impl TckSseBody {
+    fn fill(mut self) -> Result[void, HttpErr] {
+        if self.eof { return Ok(void) }
+        let handle = self.socket.handle.raw()
+        let piece = unsafe { keel_http_wire_recv_tail(handle, tcp_chunk_bytes()) }
+        if unsafe { keel_http_wire_empty(piece) } != 0 {
+            let status = unsafe { keel_http_wire_error(handle) } as i64
+            if status < 0 { return Err(http_wire_error(status)) }
+            self.eof = true
+        } else {
+            self.pending = self.pending ++ piece
+        }
+        return Ok(void)
+    }
+
+    fn take(mut self, count: i64) -> String {
+        let piece = http_slice(self.pending, 0, count)
+        self.pending = http_slice(self.pending, count, byte_len(self.pending))
+        return piece
+    }
+
+    fn line(mut self) -> Result[String, HttpErr] {
+        while true {
+            if let Some(end) = find_byte_offset(self.pending, "\r\n", 0) {
+                let line = http_slice(self.pending, 0, end)
+                self.take(end + 2)
+                return Ok(line)
+            }
+            if self.eof { return Err(HttpErr.Incomplete) }
+            if byte_len(self.pending) >= max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+            try self.fill()
+        }
+        return Err(HttpErr.Incomplete)
+    }
+}
+
+struct TckSseParser {
+    events: Vec[SseEvent],
+    pending: String,
+    block: String,
+    last_id: String,
+    has_data: bool,
+    first_line: bool,
+    skip_lf: bool,
+}
+
+impl TckSseParser {
+    fn feed(mut self, piece: String, limit: i64) -> void {
+        self.pending = self.pending ++ piece
+        let size = byte_len(self.pending)
+        let mut pos = 0
+        while pos < size && (limit == 0 || self.events.len() < limit) {
+            if self.skip_lf && http_byte(self.pending, pos) == 10 { pos += 1 }
+            self.skip_lf = false
+            let line = sse_line_at(self.pending, pos) orelse { break }
+            let terminator = pos + byte_len(line.text)
+            if terminator == size { break }
+            self.skip_lf = http_byte(self.pending, terminator) == 13 && line.next == size && terminator + 1 == size
+            pos = line.next
+            let mut text = line.text
+            if self.first_line {
+                self.first_line = false
+                if starts_with(text, "﻿") { text = http_slice(text, 3, byte_len(text)) }
+            }
+            if text == "" {
+                let parsed = sse_parse(self.block ++ "\n")
+                defer parsed.destroy()
+                if let Some(event) = parsed.get(0) {
+                    if self.has_data {
+                        self.events.push(SseEvent {
+                            event: if event.event == "" { "message" } else { event.event },
+                            id: self.last_id, data: event.data, retry_ms: event.retry_ms,
+                        })
+                    }
+                }
+                self.block = ""
+                self.has_data = false
+            } else {
+                let colon = find_byte_offset(text, ":", 0) orelse byte_len(text)
+                let field = http_slice(text, 0, colon)
+                if field == "data" { self.has_data = true }
+                if field == "id" {
+                    let start = if colon < byte_len(text) { colon + 1 } else { colon }
+                    let value = http_slice(text, start, byte_len(text))
+                    self.last_id = if starts_with(value, " ") { http_slice(value, 1, byte_len(value)) } else { value }
+                }
+                self.block = self.block ++ text ++ "\n"
+            }
+        }
+        self.pending = http_slice(self.pending, pos, size)
+    }
+}
+
+fn tck_sse_read(client: HttpClientConn, head: WireHead, limit: i64, events: Vec[SseEvent]) -> Result[bool, HttpErr] {
+    let mut body = TckSseBody { socket: client.socket, pending: "", eof: false }
+    let mut parser = TckSseParser {
+        events: events, pending: "", block: "", last_id: "", has_data: false, first_line: true, skip_lf: false,
+    }
+    let chunked = head.fields.chunked
+    let mut remaining = head.fields.content_length
+    let mut total = 0
+    while true {
+        if remaining == 0 {
+            if !chunked { return Ok(true) }
+            if total > 0 {
+                if limit > 0 && events.len() >= limit && byte_len(body.pending) < 2 { return Ok(false) }
+                let terminator = try body.line()
+                if terminator != "" { return Err(HttpErr.Malformed) }
+            }
+        }
+        if limit > 0 && events.len() >= limit {
+            // A buffered final chunk can be consumed without waiting for the peer.
+            if !chunked || remaining != 0 || !starts_with(body.pending, "0\r\n\r\n") { return Ok(false) }
+        }
+        if chunked && remaining <= 0 {
+            let line = try body.line()
+            remaining = try read_chunk_size(line, 0, byte_len(line), max_body_bytes() - total)
+            if remaining == 0 {
+                let mut trailers = ""
+                while true {
+                    let field = try body.line()
+                    trailers = trailers ++ field ++ "\r\n"
+                    if byte_len(trailers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+                    if field == "" { break }
+                }
+                try http_check_trailers(trailers, 0, byte_len(trailers))
+                return Ok(true)
+            }
+        }
+        if body.pending == "" { try body.fill() }
+        if body.eof {
+            if remaining < 0 { return Ok(true) }
+            return Err(HttpErr.Incomplete)
+        }
+        let size = byte_len(body.pending)
+        let count = if remaining < 0 || size < remaining { size } else { remaining }
+        total += count
+        if total > max_body_bytes() { return Err(HttpErr.MessageTooLarge) }
+        parser.feed(body.take(count), limit)
+        if remaining >= 0 { remaining -= count }
+    }
+    return Ok(false)
+}
+
+pub fn tck_http_sse(client: HttpClientConn, path: String, limit: i64, events: Vec[SseEvent]) -> Result[void, HttpErr] {
+    let parts = split_target(path)
+    if !valid_target("GET", parts.path, parts.query) { return Err(HttpErr.Malformed) }
+    let headers = try client.request_head("")
+    try client.socket.send("GET " ++ path ++ " HTTP/1.1\r\n" ++ headers ++ "\r\nAccept: text/event-stream\r\n\r\n")
+    let mut keep = false
+    defer { if !keep { client.socket.disconnect() } }
+    while true {
+        let head = try split_head(try client.socket.receive(2))
+        let status = try status_from_line(head.line)
+        if status < 200 && status != 101 { continue }
+        let content_type = head.fields.content_type
+        let end = find_byte_offset(content_type, ";", 0) orelse byte_len(content_type)
+        if status != 200 || to_lower(trim_ows(http_slice(content_type, 0, end))) != "text/event-stream" {
+            return Err(HttpErr.Malformed)
+        }
+        let complete = try tck_sse_read(client, head, limit, events)
+        keep = complete && !head.fields.close_connection && (head.fields.chunked || head.fields.content_length >= 0)
+        return Ok(void)
+    }
+    return Err(HttpErr.Incomplete)
+}

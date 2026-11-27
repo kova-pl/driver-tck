@@ -1,12 +1,13 @@
 package keel_tck_runner
 
 import http_wire
+import http_sse
 import observation
 import request
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_encode_bytes}
 import std.fmt.{StringWriter, FormatWriter}
-import std.http.{HttpClientConn, HttpErr, HttpResponseWithHeaders, HttpTimeouts}
+import std.http.{HttpClientConn, HttpErr, HttpResponseWithHeaders, HttpTimeouts, SseEvent}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_len, byte_slice, find_byte_offset, starts_with, to_lower, trim}
 
@@ -140,7 +141,37 @@ fn http_input(op: String, step: String) -> Result[HttpInput, HttpErr] {
     })
 }
 
+fn http_sse_step(client: HttpClientConn, step: String) -> Observation {
+    let path = get_text(step, "path") orelse "/sse"
+    let limit = get_int(step, "max_events") orelse 0
+    let events = Vec[SseEvent].create()
+    defer events.destroy()
+    let mut obs = observed(void_value())
+    tck_http_sse(client, path, limit, events) catch |error| { obs = http_failure(error) }
+    if obs.category == "none" {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_array()
+        let mut i = 0
+        while i < events.len() {
+            let event = events.get(i) orelse { break }
+            json.begin_object()
+            json.field_str("event", event.event)
+            json.field_str("id", event.id)
+            json.field_str("data", event.data)
+            json.field_i64("retry", event.retry_ms orelse -1)
+            json.end_object()
+            i += 1
+        }
+        json.end_array()
+        obs.value = "{\"kind\":\"sse_events\",\"events\":" ++ json.finish() ++ "}"
+    }
+    obs.alive = tck_http_alive(client)
+    return obs
+}
+
 pub fn http_step(client: HttpClientConn, op: String, step: String) -> Observation {
+    if op == "http.sse_stream" { return http_sse_step(client, step) }
     if op != "http.request" && op != "http.sentinel" {
         let mut obs = failed("not_implemented", "unknown HTTP operation")
         obs.alive = true
