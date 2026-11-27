@@ -19,8 +19,11 @@ steps:
 - id: begin_commit
   op: pg.begin
 - id: insert_commit
-  op: pg.exec
-  sql: INSERT INTO tck_tx VALUES ('committed')
+  op: pg.query_params
+  sql: INSERT INTO tck_tx VALUES ($1) RETURNING id
+  params:
+  - kind: text
+    val: committed
 - id: commit
   op: pg.commit
 - id: begin_rollback
@@ -43,8 +46,20 @@ expected:
   outcome: ok
 - id: insert_commit
   outcome: ok
+  value:
+    kind: rows
+    command_tag: INSERT 0 1
+    affected_rows: 1
+    columns: [id]
+    rows: [[{kind: text, val: committed}]]
 - id: insert_rollback
   outcome: ok
+  value:
+    kind: rows
+    command_tag: INSERT 0 1
+    affected_rows: 1
+    columns: []
+    rows: []
 - id: begin_commit
   outcome: ok
   conn_alive_after: true

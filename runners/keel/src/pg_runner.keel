@@ -54,7 +54,13 @@ pub fn pg_failure(error: PgError) -> Observation {
 }
 
 fn affected_rows(tag: String) -> i64 {
-    let mut start = 0
+    let first_space = find_byte_offset(tag, " ", 0) orelse { return 0 }
+    let command = byte_slice(tag, 0, first_space)
+    if command != "INSERT" && command != "UPDATE" && command != "DELETE" &&
+        command != "MERGE" && command != "COPY" && command != "MOVE" && command != "FETCH" {
+        return 0
+    }
+    let mut start = first_space + 1
     while true {
         let separator = find_byte_offset(tag, " ", start) orelse { break }
         start = separator + 1
@@ -69,7 +75,7 @@ fn rows_value(rows: PgRows, include_data: bool) -> String {
     let tag = rows.command_tag()
     json.field_str("kind", "rows")
     json.field_str("command_tag", tag)
-    json.field_i64("affected_rows", if include_data { 0 } else { affected_rows(tag) })
+    json.field_i64("affected_rows", affected_rows(tag))
     let mut columns = JsonBuilder.create()
     defer columns.close()
     columns.begin_array()
