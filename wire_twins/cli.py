@@ -40,6 +40,16 @@ def port_number(value):
     raise argparse.ArgumentTypeError("expected a TCP port from 0 to 65535")
 
 
+def truncate_at(value):
+    try:
+        count = int(value)
+        if count >= 0:
+            return count
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a non-negative byte count")
+
+
 def registry():
     from . import http_twin, kafka_twin, mysql_twin, pg_twin, redis_twin
 
@@ -57,7 +67,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     list_parser = commands.add_parser("list", help="list scripted peers")
     list_parser.add_argument("--json", action="store_true")
-    serve_parser = commands.add_parser("serve", help="serve one scripted connection")
+    serve_parser = commands.add_parser("serve", help="serve a scripted wire exchange")
     serve_parser.add_argument("--twin", choices=twins, required=True)
     serve_parser.add_argument("--port", type=port_number, default=0)
     serve_parser.add_argument("--ready-file", required=True)
@@ -65,6 +75,8 @@ def main(argv=None):
     serve_parser.add_argument("--tls-dir", help="existing parent directory for temporary TLS files")
     serve_parser.add_argument("--fragment-pattern", type=fragment_pattern, default=(1, 2, 3))
     serve_parser.add_argument("--timeout-sec", type=timeout_seconds, default=15)
+    serve_parser.add_argument("--truncate-at", type=truncate_at, help="close after this many response bytes")
+    serve_parser.add_argument("--bad-cert", action="store_true", help="present a certificate for the wrong hostname")
     args = parser.parse_args(argv)
     if args.command == "list":
         if args.json:
@@ -81,6 +93,7 @@ def main(argv=None):
         return 0 if serve(
             twin, args.port, args.ready_file, args.trace_file,
             args.fragment_pattern, args.timeout_sec, tls_dir=args.tls_dir,
+            truncate_at=args.truncate_at, bad_cert=args.bad_cert,
         ) else 1
     except InterruptedError:
         return 1

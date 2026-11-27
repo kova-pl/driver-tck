@@ -59,14 +59,15 @@ def exact(stream, size):
 
 class TwinTests(unittest.TestCase):
     @contextmanager
-    def start(self, twin_id, *, pattern="1,2,3", timeout="8", success=True):
+    def start(self, twin_id, *, pattern="1,2,3", timeout="8", success=True,
+              expect_traffic=True, options=()):
         with tempfile.TemporaryDirectory() as directory:
             ready_path = Path(directory, "ready.json")
             trace_path = Path(directory, "trace.json")
             with subprocess.Popen(
                 CLI + ["serve", "--twin", twin_id, "--port", "0",
                        "--ready-file", str(ready_path), "--trace-file", str(trace_path),
-                       "--fragment-pattern", pattern, "--timeout-sec", timeout],
+                       "--fragment-pattern", pattern, "--timeout-sec", timeout, *options],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as process:
                 try:
@@ -93,8 +94,9 @@ class TwinTests(unittest.TestCase):
                     self.assertTrue(trace["assertions"])
                     self.assertFalse(trace_path.with_suffix(".json.tmp").exists())
                     if success:
-                        self.assertGreater(trace["bytes_rx"], 0)
-                        self.assertGreater(trace["bytes_tx"], 0)
+                        if expect_traffic:
+                            self.assertGreater(trace["bytes_rx"], 0)
+                            self.assertGreater(trace["bytes_tx"], 0)
                         self.assertEqual(
                             trace["bytes_tx"], sum(frame["bytes"] for frame in trace["frames"] if frame["direction"] == "tx")
                         )
@@ -148,6 +150,7 @@ class TwinTests(unittest.TestCase):
         for arguments in (
             ["--fragment-pattern", "1,0,3"], ["--fragment-pattern", "1,"],
             ["--timeout-sec", "nan"], ["--timeout-sec", "0"], ["--port", "65536"],
+            ["--truncate-at", "-1"], ["--truncate-at", "one"],
         ):
             with self.subTest(arguments=arguments):
                 result = subprocess.run(
@@ -182,6 +185,62 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(sock.fragments, [1, 2, 1, 3, 2, 1, 1])
         self.assertEqual(sock.received, b"1234567")
         self.assertEqual(trace.bytes_tx, 7)
+
+    def test_prefix_truncation_all_protocols(self):
+        cases = (
+            ("http.head_and_1xx_boundary", b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+             b"HTTP/1.1 100 Continue\r\n\r\nHTT"),
+            ("pg.scram_auth_and_query", struct.pack("!II", 8, 80877103), b"N"),
+            ("redis.malformed_frame_disconnect", self.redis_request(b"GET", b"key"), b"$3\r"),
+            ("mysql.handshake_and_query", b"", b"S\0\0\0\n8."),
+            ("kafka.api_versions_and_metadata",
+             struct.pack("!ihhih", 10, 18, 0, 42, 0), b"\0\0\0\x16\0\0"),
+        )
+        for twin_id, request, prefix in cases:
+            with self.subTest(twin=twin_id):
+                with self.start(twin_id, options=("--truncate-at", str(len(prefix))),
+                                expect_traffic=bool(request)) as (ready, trace):
+                    with self.connect(ready) as (client, stream):
+                        if request:
+                            client.sendall(request)
+                        self.assertEqual(stream.read(), prefix)
+                self.assertEqual(trace["bytes_tx"], len(prefix))
+                self.assertEqual(trace["assertions"][-1]["name"], "prefix_truncated")
+
+    def test_prefix_zero_and_tls_close_notify(self):
+        for twin_id, prefix in (
+            ("http.head_and_1xx_boundary", b""),
+            ("http.tls_premature_eof", b""),
+            ("http.tls_premature_eof", b"HTTP/1."),
+        ):
+            with self.subTest(twin=twin_id, prefix=prefix), self.start(
+                twin_id, options=("--truncate-at", str(len(prefix))), expect_traffic=bool(prefix),
+            ) as (ready, trace):
+                with self.connect(ready) as (client, stream):
+                    if prefix:
+                        client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    self.assertEqual(stream.read(), prefix)
+            if ready["tls"]:
+                self.assertIn("TLS close_notify", {frame["name"] for frame in trace["frames"]})
+
+    def test_bad_cert_flag_rejects_hostname(self):
+        with self.start("http.tls_premature_eof", options=("--bad-cert",),
+                        expect_traffic=False) as (ready, trace):
+            self.assertTrue(ready["tls"])
+            with self.assertRaisesRegex(ssl.SSLCertVerificationError, "Hostname mismatch"):
+                with self.connect(ready):
+                    self.fail("TLS accepted the wrong hostname")
+        self.assertEqual((trace["bytes_rx"], trace["bytes_tx"]), (0, 0))
+        self.assertFalse(Path(ready["ca_file"]).exists())
+
+    def test_bad_cert_detects_client_accepting_wrong_identity(self):
+        with self.start("http.tls_premature_eof", options=("--bad-cert",),
+                        success=False) as (ready, trace):
+            context = ssl.create_default_context(cafile=ready["ca_file"])
+            with socket.create_connection((ready["host"], ready["port"]), timeout=4) as raw:
+                with context.wrap_socket(raw, server_hostname="wrong.example.invalid") as client:
+                    self.assertEqual(client.getpeercert()["subjectAltName"], (("DNS", "wrong.example.invalid"),))
+        self.assertEqual(trace["assertions"][-1]["name"], "tls_handshake")
 
     def test_tls_raw_tcp_eof(self):
         def script(peer):

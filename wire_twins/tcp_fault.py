@@ -6,9 +6,9 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import ssl
-import subprocess
 import tempfile
 import time
 
@@ -17,6 +17,10 @@ HOST = "127.0.0.1"
 
 class WireError(Exception):
     """A wire assertion failed."""
+
+
+class FaultComplete(Exception):
+    """The selected transport fault ended the script successfully."""
 
 
 @dataclass
@@ -52,7 +56,8 @@ class Trace:
 
 
 class Peer:
-    def __init__(self, sock, trace, fragment_pattern, deadline):
+    def __init__(self, sock, trace, fragment_pattern, deadline, *, listener=None,
+                 tls_context=None, bad_cert=False, truncate_at=None):
         self.sock = sock
         self.trace = trace
         self.check = trace.check
@@ -60,6 +65,10 @@ class Peer:
         self.read_size = max(fragment_pattern)
         self.deadline = deadline
         self.buffer = bytearray()
+        self.listener = listener
+        self.tls_context = tls_context
+        self.bad_cert = bad_cert
+        self.truncate_at = truncate_at
 
     def _set_timeout(self):
         remaining = self.deadline - time.monotonic()
@@ -115,6 +124,8 @@ class Peer:
 
     def send(self, data, name, *, bulk=False):
         view = memoryview(data)
+        if self.truncate_at is not None:
+            view = view[:self.truncate_at - self.trace.bytes_tx]
         sent = 0
         try:
             while sent < len(view):
@@ -129,6 +140,51 @@ class Peer:
                     sent += count
         finally:
             self.trace.frame("tx", name, view[:sent])
+        if self.trace.bytes_tx == self.truncate_at:
+            self.truncate_response()
+
+    def truncate_response(self):
+        if isinstance(self.sock, ssl.SSLSocket):
+            self.sock.setblocking(False)
+            try:
+                # Send close_notify without waiting for the client's reply.
+                self.sock = self.sock.unwrap()
+            except ssl.SSLWantReadError:
+                pass
+            self.trace.frame("event", "TLS close_notify", b"")
+        socket.socket.shutdown(self.sock, socket.SHUT_WR)
+        self.sock.close()
+        self.check("prefix_truncated", True, f"{self.trace.bytes_tx} response bytes")
+        raise FaultComplete
+
+    def reconnect(self):
+        self.check("reconnect_available", self.listener is not None and not self.buffer)
+        self.sock.close()
+        self.trace.frame("event", "TCP dropped before response", b"")
+        self.sock = accept(self.listener, self.deadline)
+        self.trace.frame("event", "TCP reconnected", b"")
+        if self.tls_context is not None:
+            self.start_tls()
+
+    def start_tls(self, *, expected_sni=None):
+        self.check("tls_upgrade_ready", self.tls_context is not None and not self.buffer)
+        self._set_timeout()
+        self.sock = self.tls_context.wrap_socket(self.sock, server_side=True, do_handshake_on_connect=False)
+        prior_rx = self.trace.bytes_rx
+        try:
+            self.sock.do_handshake()
+        except ssl.SSLError as error:
+            if not self.bad_cert:
+                raise
+            self.check("tls_certificate_rejected", error.reason in {
+                "SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+                "TLSV1_ALERT_UNKNOWN_CA",
+            }, str(error))
+            self.check("tls_zero_application_bytes", self.trace.bytes_rx == prior_rx)
+            if expected_sni is not None:
+                self.check("tls_sni", self.sock.tck_sni == expected_sni, repr(self.sock.tck_sni))
+            raise FaultComplete from None
+        self.check("tls_handshake", not self.bad_cert, "client accepted the bad certificate" if self.bad_cert else self.sock.version())
 
     def expect_disconnect(self, name="peer_disconnect"):
         if self.buffer:
@@ -173,58 +229,74 @@ def atomic_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def localhost_tls(directory, timeout):
-    cert = Path(directory) / "localhost.pem"
-    key = Path(directory) / "localhost-key.pem"
-    subprocess.run(
-        [
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-keyout", str(key), "-out", str(cert), "-days", "1",
-            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-        ],
-        check=True, capture_output=True, timeout=timeout,
-    )
+def localhost_tls(directory, *, bad_cert=False):
+    # Public, loopback-only test credentials. The exported trust anchor exists
+    # for the lifetime of this run, including when it has the wrong identity.
+    fixtures = Path(__file__).with_name("test_certs")
+    name = "wrong-host.pem" if bad_cert else "localhost.pem"
+    cert = shutil.copyfile(fixtures / name, Path(directory) / name)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
+    context.load_cert_chain(cert, fixtures / "server-key.pem")
+
+    def store_sni(sock, hostname, _context):
+        sock.tck_sni = hostname
+
+    context.sni_callback = store_sni
     return context, str(cert)
 
 
-def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *, tls_dir=None):
+def accept(listener, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("twin deadline expired")
+    listener.settimeout(remaining)
+    conn, _ = listener.accept()
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return conn
+
+
+def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
+          tls_dir=None, truncate_at=None, bad_cert=False):
     trace = Trace(twin.twin_id)
     try:
         with ExitStack() as resources:
+            bad_cert = bad_cert or twin.bad_cert
+            tls = twin.tls or bad_cert
             context, ca_file = None, ""
-            if twin.tls:
+            if tls:
                 directory = resources.enter_context(
                     tempfile.TemporaryDirectory(prefix="keel-tck-tls-", dir=tls_dir)
                 )
-                context, ca_file = localhost_tls(directory, timeout)
+                context, ca_file = localhost_tls(directory, bad_cert=bad_cert)
 
             listener = resources.enter_context(socket.socket())
             listener.bind((HOST, port))
             listener.listen(1)
-            listener.settimeout(timeout)
             deadline = time.monotonic() + timeout
             atomic_json(ready_file, {
                 "host": HOST,
                 "port": listener.getsockname()[1],
-                "tls": twin.tls,
+                "tls": tls,
                 "ca_file": ca_file,
                 "twin_id": twin.twin_id,
             })
 
-            conn, _ = listener.accept()
-            resources.enter_context(conn)
-            listener.close()
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            if context is not None:
-                conn.settimeout(max(0.001, deadline - time.monotonic()))
-                conn = resources.enter_context(context.wrap_socket(conn, server_side=True))
-            twin.script(Peer(conn, trace, fragment_pattern, deadline))
-            trace.check("script_completed", True)
+            peer = Peer(accept(listener, deadline), trace, fragment_pattern, deadline,
+                        listener=listener, tls_context=context, bad_cert=bad_cert, truncate_at=truncate_at)
+            try:
+                if tls and not twin.starttls:
+                    peer.start_tls()
+                if truncate_at == 0 and not twin.starttls:
+                    peer.truncate_response()
+                twin.script(peer)
+                trace.check("script_completed", True)
+            finally:
+                peer.sock.close()
+    except FaultComplete:
+        pass
     except WireError:
         pass
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError) as error:
         trace.assertions.append({
             "name": "transport_or_framing", "ok": False,
             "detail": f"{type(error).__name__}: {error}",
