@@ -1,0 +1,45 @@
+schema_version: '1.0'
+id: http.real_keepalive.01
+description: A delayed Nginx origin confirms GET, HEAD, and a sentinel reuse one HTTP connection.
+protocol: http
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: http
+  fault:
+    type: latency
+    stream: downstream
+    attributes:
+      latency: 25
+      jitter: 0
+runners: [keel, go]
+steps:
+- id: connect
+  op: connect
+- id: get
+  op: http.request
+  method: GET
+  path: /healthz
+- id: head
+  op: http.request
+  method: HEAD
+  path: /healthz
+- id: sentinel
+  op: http.sentinel
+  path: /requests
+- id: close
+  op: close
+expected:
+- id: get
+  outcome: ok
+  conn_alive_after: true
+  value: {kind: http_response, status: 200, content_type: text/plain, body: ok, body_b64: b2s=}
+- id: head
+  outcome: ok
+  conn_alive_after: true
+  value: {kind: http_response, status: 200, content_type: text/plain, body: '', body_b64: ''}
+- id: sentinel
+  outcome: ok
+  conn_alive_after: true
+  value: {kind: http_response, status: 200, content_type: text/plain, body: '3', body_b64: Mw==}

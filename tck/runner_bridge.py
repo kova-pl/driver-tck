@@ -22,8 +22,8 @@ from .models import ROOT
 from .validator import SchemaError, require_json, validate
 
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker/docker-compose.yml")]
-PORTS = {"pg": 15432, "redis": 16379, "mysql": 13306, "kafka": 19092}
-PROXY_PORTS = {"pg": 25432, "redis": 26379, "mysql": 23306, "kafka": 29092}
+PORTS = {"http": 18080, "pg": 15432, "redis": 16379, "mysql": 13306, "kafka": 19092}
+PROXY_PORTS = {"http": 28080, "pg": 25432, "redis": 26379, "mysql": 23306, "kafka": 29092}
 TOXIPROXY = "http://127.0.0.1:8474"
 
 

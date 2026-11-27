@@ -1,0 +1,34 @@
+schema_version: '1.0'
+id: http.real_response_timeout.01
+description: A Toxiproxy stall after TCP connection must time out the Nginx response and close the session.
+protocol: http
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: http
+  fault:
+    type: timeout
+    stream: downstream
+    attributes:
+      timeout: 0
+runners: [keel, go]
+target:
+  timeout_ms: 800
+steps:
+- id: connect
+  op: connect
+- id: stalled
+  op: http.request
+  method: GET
+  path: /healthz
+- id: close
+  op: close
+expected:
+- id: connect
+  outcome: ok
+  conn_alive_after: true
+- id: stalled
+  outcome: err
+  error_category: timeout
+  conn_alive_after: false

@@ -91,6 +91,7 @@
             },
             "service": {
               "enum": [
+                "http",
                 "pg",
                 "redis",
                 "mysql",

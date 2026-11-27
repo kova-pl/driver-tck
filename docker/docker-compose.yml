@@ -1,6 +1,19 @@
 name: keel-driver-tck
 
 services:
+  http:
+    image: ${TCK_HTTP_IMAGE:-nginx:1.28-alpine}
+    profiles: [core, all]
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:18080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz | grep -qx ok"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   pg:
     image: ${TCK_PG_IMAGE:-postgres:17-alpine}
     profiles: [core, all]
@@ -78,6 +91,7 @@ services:
       - ./toxiproxy.json:/config/toxiproxy.json:ro
     ports:
       - "127.0.0.1:8474:8474"
+      - "127.0.0.1:28080:28080"
       - "127.0.0.1:25432:25432"
       - "127.0.0.1:26379:26379"
       - "127.0.0.1:23306:23306"
