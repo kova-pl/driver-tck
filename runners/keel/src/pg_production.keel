@@ -40,7 +40,10 @@ fn pg_pool_observation(client: PgClient, target: Target, op: String, step: Strin
         discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: pg_pool_failure,
     }
     if op == "pg.pool_recycle" {
-        return pg_pool_recycle(adapter, client, step, resources)
+        let checked = try pg_pool_recycle(adapter, client, step, resources)
+        let mut obs = pg_observed(client, checked.value)
+        obs.pushes = checked.pushes
+        return Ok(obs)
     }
     let value = if op == "pg.pool_wait" {
         try pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)

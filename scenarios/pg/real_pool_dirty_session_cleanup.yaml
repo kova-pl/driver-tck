@@ -10,10 +10,12 @@ steps:
   - {id: connect, op: connect}
   - {id: create, op: pg.exec, sql: 'CREATE TABLE ${namespace}_dirty (id integer PRIMARY KEY)'}
   - {id: seed, op: pg.exec, sql: 'INSERT INTO ${namespace}_dirty VALUES (1)'}
+  - {id: begin_primary, op: pg.begin}
   - id: transaction
     op: pg.pool_recycle
     dirty_sql: [BEGIN, 'INSERT INTO ${namespace}_dirty VALUES (2)']
     sql: 'SELECT id FROM ${namespace}_dirty ORDER BY id'
+  - {id: rollback_primary, op: pg.rollback}
   - id: notification
     op: pg.pool_recycle
     dirty_sql: ['LISTEN ${namespace}_dirty']
@@ -28,7 +30,7 @@ expected:
   - id: transaction
     outcome: ok
     conn_alive_after: true
-    tx_status: idle
+    tx_status: in_tx
     value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [id], rows: [[{kind: text, val: '1'}]]}
   - id: notification
     outcome: ok

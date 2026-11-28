@@ -16,7 +16,8 @@ pub fn open_pg(target: Target) -> Result[PgClient, PgError] {
 
 pub fn pg_observed(client: PgClient, value: String) -> Observation {
     let mut obs = observed(value)
-    obs.alive = true
+    obs.alive = client.is_open()
+    if !obs.alive { return obs }
     obs.tx = match client.transaction_status() {
         PgTxStatus.Idle => "idle",
         PgTxStatus.InTransaction => "in_tx",
