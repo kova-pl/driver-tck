@@ -87,9 +87,11 @@ func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 	waitParent, cancelWaiter := context.WithCancelCause(ctx)
 	defer cancelWaiter(nil)
 	go func() {
-		waitCtx, cancel := context.WithTimeoutCause(waitParent, time.Duration(step.AcquireTimeoutMS)*time.Millisecond, errAcquireTimeout)
-		defer cancel()
 		started := time.Now()
+		timeout := time.Duration(step.AcquireTimeoutMS) * time.Millisecond
+		deadline := started.Add(timeout)
+		waitCtx, cancel := context.WithDeadlineCause(waitParent, deadline, errAcquireTimeout)
+		defer cancel()
 		conn, err := db.Conn(waitCtx)
 		result <- poolLeaseResult{
 			conn: conn, err: err, elapsed: time.Since(started), cause: context.Cause(waitCtx),
