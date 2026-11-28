@@ -54,19 +54,21 @@ type poolLeaseResult struct {
 	queued  bool
 }
 
-func (res poolLeaseResult) failure(timeoutMS int) error {
+func (res poolLeaseResult) failure(step Step) error {
 	switch {
 	case res.err == nil:
 		_ = res.conn.Close()
 		return Failure(ProtocolViolation, "full pool granted an additional connection")
+	case step.CancelWaiter && errors.Is(res.err, context.Canceled) && !errors.Is(res.cause, errWaiterCancelled):
+		return Failure(ProtocolViolation, "pool waiter cancelled before parent issued cancel")
 	case errors.Is(res.cause, errAcquireTimeout):
 		if !res.queued {
 			return Failure(ProtocolViolation, "pool waiter did not queue")
 		}
-		if res.elapsed < minimumPoolWait(timeoutMS) {
+		if res.elapsed < minimumPoolWait(step.AcquireTimeoutMS) {
 			return Failure(ProtocolViolation, fmt.Sprintf(
 				"full pool timed out after %dms, before the configured %dms wait deadline",
-				res.elapsed/time.Millisecond, timeoutMS,
+				res.elapsed/time.Millisecond, step.AcquireTimeoutMS,
 			))
 		}
 		return preservedAcquireTimeoutError{}
@@ -101,12 +103,12 @@ func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 			select {
 			case <-timer.C:
 			case res := <-result:
-				return res.failure(step.AcquireTimeoutMS)
+				return res.failure(step)
 			}
 		}
 		cancelWaiter(errWaiterCancelled)
 	}
-	return (<-result).failure(step.AcquireTimeoutMS)
+	return (<-result).failure(step)
 }
 
 func minimumPoolWait(timeoutMS int) time.Duration {

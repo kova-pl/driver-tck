@@ -134,6 +134,9 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             failure.preserve_category = !step_expired
         },
         PoolErr[E].Canceled => {
+            if cancel_waiter && (cancel_issued_ns == 0 || waiter.finished_ns < cancel_issued_ns) {
+                return Err(pool_unexpected("pool waiter cancelled before parent issued cancel"))
+            }
             // The waiter can publish its result after a timely explicit cancellation.
             let cancelled_before_deadline = cancel_issued_ns > 0 &&
                 (step_deadline == 0 || cancel_issued_ns < step_deadline)

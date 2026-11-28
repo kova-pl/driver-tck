@@ -187,6 +187,17 @@ func TestPoolWaitRejectsTimeoutWithoutQueuing(t *testing.T) {
 	})
 }
 
+func TestPoolWaitRejectsUnsolicitedCancellation(t *testing.T) {
+	db := SingleConnectionPool(sql.OpenDB(failingPoolConnector{err: context.Canceled}))
+	defer db.Close()
+
+	step := Step{Op: "pg.pool_wait", AcquireTimeoutMS: 1000, CancelWaiter: true}
+	err := waitForPoolLease(t.Context(), db, step)
+	if category, _ := CommonError(err); category != ProtocolViolation || err.Error() != "pool waiter cancelled before parent issued cancel" {
+		t.Fatalf("pool wait error = %v (%s), want protocol_violation for unsolicited cancellation", err, category)
+	}
+}
+
 type delayedPoolWaitSession struct{ *poolWaitSession }
 
 func (s delayedPoolWaitSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {
