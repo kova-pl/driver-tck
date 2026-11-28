@@ -5,7 +5,7 @@ import request
 import std.json.{JsonCursor}
 import std.io.{Reactor}
 import std.mem.{UnsafeCell}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 import x.sql.{PoolErr, PoolStats}
 
 pub struct TckPool[P, L, E] {
@@ -40,6 +40,11 @@ fn pool_min_wait_ns(timeout_ms: i64) -> i64 {
     return (if minimum > 1 { minimum } else { 1 }) * 1000000
 }
 
+struct PoolWaitResult {
+    status: i64,
+    finished_ns: i64,
+}
+
 pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
                           timeout_ms: i64) -> Result[String, Observation] {
     let pool = adapter.pool
@@ -54,13 +59,16 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
 
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
+    let step_deadline = current_deadline()
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
     let scope = TaskScope.create(tasks, deadline)
     defer scope.destroy()
     let started = monotonic_now_ns()
-    let result = UnsafeCell[i64].create(0)
+    let result = UnsafeCell[PoolWaitResult].create(PoolWaitResult { status: 0, finished_ns: 0 })
     scope.spawn(move || {
-        let status = match acquire(pool) {
+        let acquisition = acquire(pool)
+        let finished_ns = monotonic_now_ns()
+        let status = match acquisition {
             Err(PoolErr[E].AcquireTimeout) => 1,
             Err(PoolErr[E].Canceled) => 2,
             Ok(lease) => {
@@ -69,8 +77,15 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             },
             _ => -1,
         }
-        result.set(status)
-    }) catch |_| { return Err(pool_unexpected("cannot spawn pool waiter")) }
+        result.set(PoolWaitResult { status: status, finished_ns: finished_ns })
+    }) catch |error| {
+        if let SpawnErr.ShuttingDown = error {
+            if step_deadline > 0 && monotonic_now_ns() >= step_deadline {
+                return Err(failed("timeout", "step deadline expired before spawning pool waiter"))
+            }
+        }
+        return Err(pool_unexpected("cannot spawn pool waiter"))
+    }
 
     if cancel_waiter {
         let timer = Reactor.create()
@@ -81,20 +96,35 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         if stats(pool).waiting != 1 { return Err(pool_unexpected("pool waiter did not queue")) }
         scope.cancel()
     }
-    let _ = scope.join()
+    let joined = scope.join()
     let waited_ns = monotonic_now_ns() - started
     let current = stats(pool)
     if current.waiting != 0 || current.active != 1 || current.idle != 0 {
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
-    return match result.get() {
+    let waiter = result.get()
+    // The child can time out at the inherited deadline before the scope cancels it.
+    let step_expired = step_deadline > 0 && waiter.finished_ns >= step_deadline
+    return match waiter.status {
+        0 => {
+            if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
+                return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+            }
+            Err(pool_unexpected("pool waiter did not run"))
+        },
         1 => {
-            if !cancel_waiter && waited_ns < pool_min_wait_ns(timeout_ms) {
+            if !cancel_waiter && !step_expired && waited_ns < pool_min_wait_ns(timeout_ms) {
                 return Err(pool_unexpected("pool acquisition timed out before the configured wait deadline"))
             }
-            Err(failed("timeout", "pool acquisition timed out"))
+            let mut failure = failed("timeout", "pool acquisition timed out")
+            failure.preserve_category = !step_expired
+            Err(failure)
         },
-        2 => Err(failed("cancelled", "pool acquisition cancelled")),
+        2 => {
+            let mut failure = failed("cancelled", "pool acquisition cancelled")
+            failure.preserve_category = !step_expired
+            Err(failure)
+        },
         _ => Err(pool_unexpected("pool waiter returned an unexpected result")),
     }
 }

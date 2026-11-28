@@ -6,6 +6,23 @@ import std.json.{JsonCursor, JsonDecodeErr}
 import std.task.{monotonic_now_ns}
 import std.tls.{TlsClientConfig}
 
+// On Stage-1's 64-bit runtime, deadline_ns is the token's second aligned word.
+extern "c" fn keel_cancel_current() -> i64
+
+pub fn current_deadline() -> i64 {
+    let token = unsafe { keel_cancel_current() }
+    if token == 0 { return 0 }
+    return unsafe { ptr_load[i64](token, 1) }
+}
+
+pub fn set_deadline(deadline: i64) -> i64 {
+    let token = unsafe { keel_cancel_current() }
+    if token == 0 { return 0 }
+    let previous = unsafe { ptr_load[i64](token, 1) }
+    unsafe { ptr_store[i64](token, 1, deadline) }
+    return previous
+}
+
 pub fn read_file(path: String) -> Result[String, FsErr] {
     let fs = try OsFs.open(path_dirname(path))
     defer fs.destroy()

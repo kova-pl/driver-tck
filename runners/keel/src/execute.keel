@@ -22,19 +22,7 @@ import std.task.{monotonic_now_ns}
 
 extern "c" fn keel_current_frame() -> i64
 extern "c" fn keel_cancel_init(token: *mut u8, parent: i64, deadline_ns: i64) -> void
-// Stage-1's runtime exposes the task token but no deadline setter. On
-// the 64-bit targets, its deadline_ns is the second aligned word. Access
-// only that field so cancellation flags and subscriptions are preserved.
-extern "c" fn keel_cancel_current() -> i64
 extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
-
-fn set_deadline(deadline: i64) -> i64 {
-    let token = unsafe { keel_cancel_current() }
-    if token == 0 { return 0 }
-    let previous = unsafe { ptr_load[i64](token, 1) }
-    unsafe { ptr_store[i64](token, 1, deadline) }
-    return previous
-}
 
 enum Session {
     Closed,
@@ -227,9 +215,8 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
         }
         let elapsed = monotonic_now_ns() - started
         // TCP and PG can collapse reactor deadline expiry into generic I/O.
-        if !obs.preserve_category && (obs.category == "timeout" ||
-            (obs.category == "cancelled" && (cancel_first || elapsed >= step_target.timeout_ns)) ||
-            (elapsed >= step_target.timeout_ns && obs.category == "transport_error")) {
+        if !obs.preserve_category && elapsed >= step_target.timeout_ns &&
+            (obs.category == "timeout" || obs.category == "cancelled" || obs.category == "transport_error") {
             obs.category = if cancel_first { "cancelled" } else { "timeout" }
             obs.message = if cancel_first { "step cancellation deadline exceeded" } else { "step timed out" }
         }

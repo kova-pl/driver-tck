@@ -12,19 +12,23 @@ runners: [keel, go]
 steps:
   - {id: connect, op: connect}
   - {id: timeout, op: sqlite.pool_wait, acquire_timeout_ms: 60}
+  - {id: acquire_deadline_first, op: sqlite.pool_wait, acquire_timeout_ms: 60, cancel_after_ms: 1000}
   - {id: timeout_sentinel, op: sqlite.sentinel}
   - {id: cancel, op: sqlite.pool_wait, acquire_timeout_ms: 1500, cancel_waiter: true}
+  - {id: cancellation_deadline_first, op: sqlite.pool_wait, acquire_timeout_ms: 1000, cancel_after_ms: 100}
   - {id: cancel_sentinel, op: sqlite.sentinel}
   - {id: lease_cycle, op: sqlite.pool_lease_cycle}
   - {id: lease_sentinel, op: sqlite.sentinel}
   - {id: close, op: close}
 expected:
   - {id: timeout, outcome: err, error_category: timeout, value: {kind: void}, conn_alive_after: true}
+  - {id: acquire_deadline_first, outcome: err, error_category: timeout, value: {kind: void}, conn_alive_after: true}
   - id: timeout_sentinel
     outcome: ok
     conn_alive_after: true
     value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
   - {id: cancel, outcome: err, error_category: cancelled, value: {kind: void}, conn_alive_after: true}
+  - {id: cancellation_deadline_first, outcome: err, error_category: cancelled, value: {kind: void}, conn_alive_after: true}
   - id: cancel_sentinel
     outcome: ok
     conn_alive_after: true
