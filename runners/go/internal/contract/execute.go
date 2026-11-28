@@ -105,17 +105,20 @@ func observe(ctx context.Context, timeout time.Duration, session Session, step S
 		var acquireTimeout preservedAcquireTimeoutError
 		setupFailed := errors.As(err, &setup)
 		acquireTimedOut := errors.As(err, &acquireTimeout)
+		waiterCancelled := errors.Is(err, errWaiterCancelled)
 		switch {
 		case acquireTimedOut:
 			obs.ErrorCategory = Timeout
+		case waiterCancelled:
+			obs.ErrorCategory = Cancelled
 		case setupFailed && (errors.Is(setup.cause, context.DeadlineExceeded) || errors.Is(setup.cause, context.Canceled)):
 			obs.ErrorCategory = TransportError
 		default:
 			obs.ErrorCategory, obs.ProtocolCode = session.Classify(err)
 		}
-		// Drivers can report a socket timeout or close in response to the
-		// deadline. Preserve setup failures, acquisition timeouts, and protocol errors.
-		if !setupFailed && !acquireTimedOut {
+		// Drivers can report a socket timeout or close in response to the deadline.
+		// Preserve setup failures and the outcome of completed pool waits.
+		if !setupFailed && !acquireTimedOut && !waiterCancelled {
 			switch obs.ErrorCategory {
 			case Cancelled, Timeout, Closed, TransportError:
 				if errors.Is(context.Cause(ctx), context.Canceled) ||

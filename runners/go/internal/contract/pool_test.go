@@ -205,3 +205,21 @@ func TestObservePreservesAcquisitionTimeoutAfterStepCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestObservePreservesExplicitWaiterCancellationAfterStepDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := SingleConnectionPool(sql.OpenDB(idlePoolConnector{}))
+		defer db.Close()
+		session := delayedPoolWaitSession{&poolWaitSession{db: db}}
+		step := Step{ID: "wait", Op: "pg.pool_wait", AcquireTimeoutMS: 1000, CancelWaiter: true}
+		timeout := 100 * time.Millisecond
+
+		obs := observe(context.Background(), timeout, session, step)
+		if obs.Outcome != "err" || obs.ErrorCategory != Cancelled || obs.ProtocolCode != "" || obs.ElapsedMS < float64(timeout/time.Millisecond) {
+			t.Fatalf("observation = %+v, want explicit waiter cancellation reported after the step deadline", obs)
+		}
+		if stats := db.Stats(); stats.WaitCount != 1 || stats.InUse != 0 {
+			t.Fatalf("expected one queued acquisition and no remaining leases: %+v", stats)
+		}
+	})
+}

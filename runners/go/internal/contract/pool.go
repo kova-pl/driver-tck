@@ -34,11 +34,17 @@ func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 }
 
 var errAcquireTimeout = errors.New("pool acquisition timed out")
+var errWaiterCancelled = preservedWaiterCancelledError{}
 
 type preservedAcquireTimeoutError struct{}
 
 func (preservedAcquireTimeoutError) Error() string { return context.DeadlineExceeded.Error() }
 func (preservedAcquireTimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
+type preservedWaiterCancelledError struct{}
+
+func (preservedWaiterCancelledError) Error() string { return context.Canceled.Error() }
+func (preservedWaiterCancelledError) Unwrap() error { return context.Canceled }
 
 type poolLeaseResult struct {
 	conn    *sql.Conn
@@ -64,6 +70,8 @@ func (res poolLeaseResult) failure(timeoutMS int) error {
 			))
 		}
 		return preservedAcquireTimeoutError{}
+	case errors.Is(res.cause, errWaiterCancelled):
+		return errWaiterCancelled
 	case errors.Is(res.cause, context.Canceled):
 		return context.Canceled
 	default:
@@ -74,8 +82,8 @@ func (res poolLeaseResult) failure(timeoutMS int) error {
 func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 	beforeWaitCount := db.Stats().WaitCount
 	result := make(chan poolLeaseResult, 1)
-	waitParent, cancelWaiter := context.WithCancel(ctx)
-	defer cancelWaiter()
+	waitParent, cancelWaiter := context.WithCancelCause(ctx)
+	defer cancelWaiter(nil)
 	go func() {
 		waitCtx, cancel := context.WithTimeoutCause(waitParent, time.Duration(step.AcquireTimeoutMS)*time.Millisecond, errAcquireTimeout)
 		defer cancel()
@@ -96,7 +104,7 @@ func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 				return res.failure(step.AcquireTimeoutMS)
 			}
 		}
-		cancelWaiter()
+		cancelWaiter(errWaiterCancelled)
 	}
 	return (<-result).failure(step.AcquireTimeoutMS)
 }
