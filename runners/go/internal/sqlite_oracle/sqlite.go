@@ -47,6 +47,33 @@ func (s *Session) dsn() (string, error) {
 	return dsn, nil
 }
 
+func (s *Session) poolDSN(recycle bool) (string, error) {
+	dsn, err := s.dsn()
+	if err != nil {
+		return "", err
+	}
+	memory := dsn == ":memory:"
+	if memory {
+		dsn = "file::memory:"
+	}
+	uri, err := url.Parse(dsn)
+	if err != nil {
+		return "", err
+	}
+	options := uri.Query()
+	if s.target.BusyTimeoutMS > 0 {
+		options.Add("_pragma", "busy_timeout("+strconv.Itoa(s.target.BusyTimeoutMS)+")")
+	}
+	if recycle {
+		options.Add("_pragma", "foreign_keys(1)")
+	}
+	if memory && s.target.ReadOnly {
+		options.Add("_pragma", "query_only(1)")
+	}
+	uri.RawQuery = options.Encode()
+	return uri.String(), nil
+}
+
 func (s *Session) Connect(ctx context.Context) (err error) {
 	dsn, err := s.dsn()
 	if err != nil {
@@ -183,22 +210,9 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 	case "sqlite.stmt_stream":
 		return s.streamStatement(ctx, step)
 	case "sqlite.pool_wait", "sqlite.pool_lease_cycle", "sqlite.pool_recycle":
-		dsn, err := s.dsn()
+		dsn, err := s.poolDSN(step.Op == "sqlite.pool_recycle")
 		if err != nil {
 			return nil, err
-		}
-		if step.Op == "sqlite.pool_recycle" {
-			if dsn == ":memory:" {
-				dsn = "file::memory:"
-			}
-			uri, err := url.Parse(dsn)
-			if err != nil {
-				return nil, err
-			}
-			options := uri.Query()
-			options.Add("_pragma", "foreign_keys(1)")
-			uri.RawQuery = options.Encode()
-			dsn = uri.String()
 		}
 		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
@@ -214,8 +228,9 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 				return encodeRows(conn.QueryContext(ctx, step.SQL))
 			})
 		}
-		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT last_insert_rowid()",
-			"BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")
+		// This connection-local flag also works when query_only forbids TEMP DDL.
+		return nil, contract.PoolLeaseCycle(ctx, db, "PRAGMA reverse_unordered_selects",
+			"PRAGMA reverse_unordered_selects = ON")
 
 	case "sqlite.exec":
 		return s.affectedRows(ctx, func() (sql.Result, error) {

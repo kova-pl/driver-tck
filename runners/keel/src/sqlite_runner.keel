@@ -5,6 +5,7 @@ import driver_ffi
 import observation
 import pool_runner
 import request
+import sqlite_pool
 import sqlite_state
 import sqlite_storage
 import std.bytes.{Bytes}
@@ -17,7 +18,7 @@ import std.json.{JsonBuilder}
 import std.mem.{UnsafeCell}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, repeat, replace_all, starts_with, to_lower}
-import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteLease, SqlitePool, SqliteRows, SqliteStmt, SqliteValue,
+import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteLease, SqliteRows, SqliteStmt, SqliteValue,
     tck_sqlite_changes, tck_sqlite_run_stmt, tck_sqlite_stmt_has_columns, tck_sqlite_total_changes}
 import x.sql.{PoolErr}
 
@@ -33,6 +34,7 @@ struct SqlitePrepared {
 pub struct SqliteSession {
     db: SqliteDb,
     config: SqliteConfig,
+    read_only_memory: bool,
     cached: UnsafeCell[Option[SqlitePrepared]],
     explicit_stmt: UnsafeCell[Option[SqlitePrepared]],
     sync_dir: String,
@@ -113,7 +115,7 @@ pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, 
         return Err(error)
     }
     return Ok(SqliteSession {
-        db: db, config: config,
+        db: db, config: config, read_only_memory: read_only && memory,
         cached: UnsafeCell[Option[SqlitePrepared]].create(None),
         explicit_stmt: UnsafeCell[Option[SqlitePrepared]].create(None),
         sync_dir: get_text(target_doc, "sqlite_sync_dir") orelse "",
@@ -376,7 +378,7 @@ fn sqlite_value(session: SqliteSession, op: String, step: String, resources: Res
     if op == "sqlite.blob_io" { return sqlite_blob_value(session.db, step, resources) }
     if op == "sqlite.stmt_stream" { return sqlite_stream_value(session.db, step, resources) }
     if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" || op == "sqlite.pool_recycle" {
-        return sqlite_pool_value(session.config, op, step)
+        return sqlite_pool_value(session.config, session.read_only_memory, op, step)
     }
     let sql = get_text(step, "sql") orelse ""
     let use_cache = op == "sqlite.exec_params" || op == "sqlite.query_params"
@@ -504,34 +506,42 @@ fn sqlite_pool_failure(error: PoolErr[SqliteError]) -> Observation {
     return pool_failure[SqliteError](error, sqlite_failure)
 }
 
-fn sqlite_pool_identity(pool: SqlitePool, lease: SqliteLease, seed: bool) -> Result[i64, Observation] {
-    return pool.with_writer[Result[i64, Observation]](lease, |db| {
-        // The last inserted rowid belongs to the SQLite handle, even after rollback.
+fn sqlite_pool_identity(pool: SqliteRunnerPool, lease: SqliteLease, seed: bool) -> Result[i64, Observation] {
+    return pool.with_conn[Result[i64, Observation]](lease, |db| {
+        // This connection-local flag also works when query_only forbids TEMP DDL.
         if seed {
-            db.exec("BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")
+            db.exec("PRAGMA reverse_unordered_selects = ON")
                 catch |error| { return Err(sqlite_failure(error)) }
         }
-        let rows = db.query("SELECT last_insert_rowid()") catch |error| { return Err(sqlite_failure(error)) }
+        let rows = db.pragma("PRAGMA reverse_unordered_selects") catch |error| { return Err(sqlite_failure(error)) }
         defer rows.destroy()
         let id = rows.get_i64(0, 0) orelse { return Err(failed("protocol_violation", "missing SQLite connection marker")) }
-        if seed && id != 42 { return Err(failed("protocol_violation", "SQLite connection marker was not set")) }
+        if seed && id != 1 { return Err(failed("protocol_violation", "SQLite connection marker was not set")) }
         return Ok(id)
     }) catch |error| { Err(sqlite_pool_failure(error)) }
 }
 
-fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Result[String, Observation] {
+fn sqlite_pool_value(mut config: SqliteConfig, read_only_memory: bool,
+                     op: String, step: String) -> Result[String, Observation] {
     if op == "sqlite.pool_recycle" { config.foreign_keys = true }
     let timeout = get_int(step, "acquire_timeout_ms") orelse 0
-    let pool = SqlitePool.open_with_timeout(config, 1, timeout) catch |error| { return Err(sqlite_pool_failure(error)) }
+    let pool = SqliteRunnerPool.open(config, read_only_memory, timeout) catch |error| {
+        let cause = sqlite_pool_failure(error)
+        // The file pool prewarms connections during open.
+        if op == "sqlite.pool_wait" {
+            return Err(failed("transport_error", "pool contention setup failed to open pool: " ++ cause.message))
+        }
+        return Err(cause)
+    }
     defer { pool.destroy() catch |_| {} }
-    let adapter = TckPool[SqlitePool, SqliteLease, SqliteError] {
-        pool: pool, acquire: |p| p.acquire_writer(), release: |p, lease| p.release_writer(lease),
-        discard: |p, lease| p.discard_writer(lease), stats: |p| p.stats().writer, failure: sqlite_pool_failure,
+    let adapter = TckPool[SqliteRunnerPool, SqliteLease, SqliteError] {
+        pool: pool, acquire: |p| p.acquire(), release: |p, lease| p.release(lease),
+        discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: sqlite_pool_failure,
     }
     if op == "sqlite.pool_recycle" {
-        return pool_recycle[SqlitePool, SqliteLease, SqliteError, String](adapter,
+        return pool_recycle[SqliteRunnerPool, SqliteLease, SqliteError, String](adapter,
             |pool, lease| {
-                return pool.with_writer[Result[void, Observation]](lease, |db| {
+                return pool.with_conn[Result[void, Observation]](lease, |db| {
                     return pool_dirty_sql(step, |sql| {
                         db.exec(sql) catch |error| { return Err(sqlite_failure(error)) }
                         return Ok(void)
@@ -539,7 +549,7 @@ fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Resu
                 }) catch |error| { Err(sqlite_pool_failure(error)) }
             },
             |pool, lease| {
-                return pool.with_writer[Result[String, Observation]](lease, |db| {
+                return pool.with_conn[Result[String, Observation]](lease, |db| {
                     if !(db.autocommit() catch |error| { return Err(sqlite_failure(error)) }) {
                         return Err(failed("protocol_violation", "SQLite writer retained an open transaction"))
                     }
@@ -550,9 +560,9 @@ fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Resu
             })
     }
     if op == "sqlite.pool_wait" {
-        return pool_wait[SqlitePool, SqliteLease, SqliteError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+        return pool_wait[SqliteRunnerPool, SqliteLease, SqliteError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
     }
-    return pool_lease_cycle[SqlitePool, SqliteLease, SqliteError](adapter, sqlite_pool_identity)
+    return pool_lease_cycle[SqliteRunnerPool, SqliteLease, SqliteError](adapter, sqlite_pool_identity)
 }
 
 struct SqliteStreamPass {

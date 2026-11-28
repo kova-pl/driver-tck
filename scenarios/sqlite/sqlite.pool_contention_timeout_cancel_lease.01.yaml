@@ -8,8 +8,6 @@ fixture:
   kind: sqlite
   mode: file
   wal: true
-  setup:
-    - {id: schema, op: sqlite.exec, sql: CREATE TABLE pool_identity (id INTEGER PRIMARY KEY)}
 runners: [keel, go]
 steps:
   - {id: connect, op: connect}
