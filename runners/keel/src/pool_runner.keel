@@ -32,6 +32,14 @@ fn pool_unexpected(message: String) -> Observation {
     return failed("protocol_violation", message)
 }
 
+fn pool_min_wait_ns(timeout_ms: i64) -> i64 {
+    let timeout = if timeout_ms > 0 { timeout_ms } else { 0 }
+    let quarter = timeout / 4
+    let tolerance = if quarter > 5 { quarter } else { 5 }
+    let minimum = timeout - tolerance
+    return (if minimum > 1 { minimum } else { 1 }) * 1000000
+}
+
 pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
                           timeout_ms: i64) -> Result[String, Observation] {
     let pool = adapter.pool
@@ -49,6 +57,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
     let scope = TaskScope.create(tasks, deadline)
     defer scope.destroy()
+    let started = monotonic_now_ns()
     let result = UnsafeCell[i64].create(0)
     scope.spawn(move || {
         let status = match acquire(pool) {
@@ -73,12 +82,18 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         scope.cancel()
     }
     let _ = scope.join()
+    let waited_ns = monotonic_now_ns() - started
     let current = stats(pool)
     if current.waiting != 0 || current.active != 1 || current.idle != 0 {
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
     return match result.get() {
-        1 => Err(failed("timeout", "pool acquisition timed out")),
+        1 => {
+            if !cancel_waiter && waited_ns < pool_min_wait_ns(timeout_ms) {
+                return Err(pool_unexpected("pool acquisition timed out before the configured wait deadline"))
+            }
+            Err(failed("timeout", "pool acquisition timed out"))
+        },
         2 => Err(failed("cancelled", "pool acquisition cancelled")),
         _ => Err(pool_unexpected("pool waiter returned an unexpected result")),
     }

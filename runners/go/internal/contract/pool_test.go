@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 )
 
 type failingPoolConnector struct{ err error }
@@ -19,6 +22,21 @@ func (deadlinePoolConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return nil, ctx.Err()
 }
 func (deadlinePoolConnector) Driver() driver.Driver { return nil }
+
+type idlePoolConnector struct{}
+
+func (idlePoolConnector) Connect(context.Context) (driver.Conn, error) { return idlePoolConn{}, nil }
+func (idlePoolConnector) Driver() driver.Driver                        { return idlePoolDriver{} }
+
+type idlePoolDriver struct{}
+
+func (idlePoolDriver) Open(string) (driver.Conn, error) { return idlePoolConn{}, nil }
+
+type idlePoolConn struct{}
+
+func (idlePoolConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (idlePoolConn) Close() error                        { return nil }
+func (idlePoolConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
 
 type deadlinePoolSession struct{}
 
@@ -75,5 +93,28 @@ func TestExecutePreservesInitialLeaseFailureAtStepDeadline(t *testing.T) {
 	wantPrefix := "pool contention setup failed to acquire initial lease:"
 	if len(observation.ErrorMessage) < len(wantPrefix) || observation.ErrorMessage[:len(wantPrefix)] != wantPrefix {
 		t.Fatalf("error message = %q, want prefix %q", observation.ErrorMessage, wantPrefix)
+	}
+}
+
+func TestPoolWaitRejectsTimeoutBeforeConfiguredDeadline(t *testing.T) {
+	db := SingleConnectionPool(sql.OpenDB(idlePoolConnector{}))
+	defer db.Close()
+	held, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	err = waitForPoolLease(waitCtx, db, Step{AcquireTimeoutMS: 60})
+	if category, _ := CommonError(err); category != ProtocolViolation {
+		t.Fatalf("early full-pool timeout classified as %q: %v", category, err)
+	}
+	if !strings.Contains(err.Error(), "before the configured 60ms wait deadline") {
+		t.Fatalf("error = %q, want early-deadline diagnostic", err)
+	}
+	if stats := db.Stats(); stats.InUse != 1 || stats.WaitCount == 0 {
+		t.Fatalf("pool did not retain the full-pool contention state: %+v", stats)
 	}
 }

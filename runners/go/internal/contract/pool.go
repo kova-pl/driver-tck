@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -21,8 +22,13 @@ func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 	}
 	defer held.Close()
 
+	return waitForPoolLease(ctx, db, step)
+}
+
+func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(step.AcquireTimeoutMS)*time.Millisecond)
 	defer cancel()
+	started := time.Now()
 	startWaitCount := db.Stats().WaitCount
 	result := make(chan error, 1)
 	go func() {
@@ -45,7 +51,34 @@ func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 		}
 		cancel()
 	}
-	return <-result
+	err := <-result
+	if !step.CancelWaiter && errors.Is(err, context.DeadlineExceeded) {
+		elapsed := time.Since(started)
+		minimum := minimumPoolWait(step.AcquireTimeoutMS)
+		if elapsed < minimum {
+			return Failure(ProtocolViolation, fmt.Sprintf(
+				"full pool timed out after %dms, before the configured %dms wait deadline",
+				elapsed/time.Millisecond, step.AcquireTimeoutMS,
+			))
+		}
+	}
+	return err
+}
+
+func minimumPoolWait(timeoutMS int) time.Duration {
+	if timeoutMS <= 0 {
+		return time.Millisecond
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	tolerance := timeout / 4
+	if tolerance < 5*time.Millisecond {
+		tolerance = 5 * time.Millisecond
+	}
+	minimum := timeout - tolerance
+	if minimum < time.Millisecond {
+		minimum = time.Millisecond
+	}
+	return minimum
 }
 
 func DiscardPoolConn(conn *sql.Conn) error {
