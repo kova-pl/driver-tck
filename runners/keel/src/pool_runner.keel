@@ -40,8 +40,8 @@ fn pool_min_wait_ns(timeout_ms: i64) -> i64 {
     return (if minimum > 1 { minimum } else { 1 }) * 1000000
 }
 
-struct PoolWaitResult {
-    status: i64,
+struct PoolWaitResult[E] {
+    error: Option[PoolErr[E]],
     finished_ns: i64,
     waited_ns: i64,
 }
@@ -65,21 +65,21 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
     let scope = TaskScope.create(tasks, deadline)
     defer scope.destroy()
-    let result = UnsafeCell[PoolWaitResult].create(PoolWaitResult { status: 0, finished_ns: 0, waited_ns: 0 })
+    let result = UnsafeCell[Option[PoolWaitResult[E]]].create(None)
     scope.spawn(move || {
         let started_ns = monotonic_now_ns()
         let acquisition = acquire(pool)
         let finished_ns = monotonic_now_ns()
-        let status = match acquisition {
-            Err(PoolErr[E].AcquireTimeout) => 1,
-            Err(PoolErr[E].Canceled) => 2,
+        let error: Option[PoolErr[E]] = match acquisition {
             Ok(lease) => {
                 discard(pool, lease) catch |_| {}
-                -1
+                None
             },
-            _ => -1,
+            Err(error) => Some(error),
         }
-        result.set(PoolWaitResult { status: status, finished_ns: finished_ns, waited_ns: finished_ns - started_ns })
+        result.set(Some(PoolWaitResult[E] {
+            error: error, finished_ns: finished_ns, waited_ns: finished_ns - started_ns,
+        }))
         completed.complete()
     }) catch |error| {
         if let SpawnErr.ShuttingDown = error {
@@ -112,31 +112,31 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     if current.waiting != 0 || current.active != 1 || current.idle != 0 {
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
-    let waiter = result.get()
+    let waiter = result.get() orelse {
+        if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
+            return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+        }
+        return Err(pool_unexpected("pool waiter did not run"))
+    }
     // The child can time out at the inherited deadline before the scope cancels it.
     let step_expired = step_deadline > 0 && waiter.finished_ns >= step_deadline
-    return match waiter.status {
-        0 => {
-            if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
-                return Err(failed("timeout", "step deadline expired before pool waiter ran"))
-            }
-            Err(pool_unexpected("pool waiter did not run"))
-        },
-        1 => {
+    let error = waiter.error orelse {
+        return Err(pool_unexpected("full pool granted an additional connection"))
+    }
+    let mut failure = adapter.failure(error)
+    match error {
+        PoolErr[E].AcquireTimeout => {
             if !step_expired && waiter.waited_ns < pool_min_wait_ns(timeout_ms) {
                 return Err(pool_unexpected("pool acquisition timed out before the configured wait deadline"))
             }
-            let mut failure = failed("timeout", "pool acquisition timed out")
             failure.preserve_category = !step_expired
-            Err(failure)
         },
-        2 => {
-            let mut failure = failed("cancelled", "pool acquisition cancelled")
+        PoolErr[E].Canceled => {
             failure.preserve_category = !step_expired
-            Err(failure)
         },
-        _ => Err(pool_unexpected("pool waiter returned an unexpected result")),
+        _ => {},
     }
+    return Err(failure)
 }
 
 pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
