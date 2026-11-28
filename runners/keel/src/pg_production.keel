@@ -9,6 +9,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_encode_bytes}
 import std.json.{JsonCursor}
+import std.text.{byte_len, byte_slice}
 import x.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgLease, PgPool, PgTxStatus}
 import x.sql.{PoolConfig, PoolErr}
 
@@ -70,11 +71,21 @@ fn pg_pool_recycle(adapter: TckPool[PgPool, PgLease, PgError], notifier: PgClien
                 if client.transaction_status() != PgTxStatus.Idle {
                     return Err(failed("protocol_violation", "PostgreSQL borrower retained an open transaction"))
                 }
+                let mut notifier_pushes = "[]"
                 if get_text(step, "channel") != None {
                     let sent = pg_step(notifier, "pg.notify", step, resources)
                     if sent.category != "none" { return Err(sent) }
+                    notifier_pushes = sent.pushes
                 }
-                let checked = pg_step(client, "pg.query", step, resources)
+                let mut checked = pg_step(client, "pg.query", step, resources)
+                if notifier_pushes != "[]" {
+                    if checked.pushes == "[]" { checked.pushes = notifier_pushes }
+                    else {
+                        // Both strings are JSON arrays produced by pg_pushes.
+                        checked.pushes = byte_slice(notifier_pushes, 0, byte_len(notifier_pushes) - 1) ++
+                            "," ++ byte_slice(checked.pushes, 1, byte_len(checked.pushes))
+                    }
+                }
                 if checked.category != "none" { return Err(checked) }
                 return Ok(checked)
             }) catch |error| { Err(pg_pool_failure(error)) }

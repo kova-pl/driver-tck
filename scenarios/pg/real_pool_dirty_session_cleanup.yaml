@@ -1,6 +1,6 @@
 schema_version: "1.0"
 id: pg.real_pool_dirty_session_cleanup.01
-description: A returned PostgreSQL lease rolls back uncommitted writes and removes LISTEN registrations before reborrow.
+description: A returned PostgreSQL lease rolls back uncommitted writes and removes LISTEN registrations while the primary still receives its notification.
 protocol: pg
 tier: l2
 driver_maturity: active
@@ -16,6 +16,7 @@ steps:
     dirty_sql: [BEGIN, 'INSERT INTO ${namespace}_dirty VALUES (2)']
     sql: 'SELECT id FROM ${namespace}_dirty ORDER BY id'
   - {id: rollback_primary, op: pg.rollback}
+  - {id: listen_primary, op: pg.listen, channel: '${namespace}_dirty'}
   - id: notification
     op: pg.pool_recycle
     dirty_sql: ['LISTEN ${namespace}_dirty']
@@ -36,6 +37,10 @@ expected:
     outcome: ok
     conn_alive_after: true
     tx_status: idle
-    pushes: []
+    pushes:
+      - kind: array
+        items:
+          - {kind: text, val: '${namespace}_dirty'}
+          - {kind: text, val: must not reach the next borrower}
     value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [listeners], rows: [[{kind: text, val: '0'}]]}
   - {id: drop, outcome: ok}
