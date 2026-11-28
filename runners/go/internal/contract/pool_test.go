@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"strings"
 	"testing"
-	"time"
 )
 
 type failingPoolConnector struct{ err error }
@@ -38,19 +36,17 @@ func (idlePoolConn) Prepare(string) (driver.Stmt, error) { return nil, errors.Ne
 func (idlePoolConn) Close() error                        { return nil }
 func (idlePoolConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
 
-type deadlinePoolSession struct{}
+type poolWaitSession struct{ db *sql.DB }
 
-func (*deadlinePoolSession) Connect(context.Context) error { return nil }
-func (*deadlinePoolSession) Close(context.Context) error   { return nil }
-func (*deadlinePoolSession) Alive() bool                   { return true }
-func (*deadlinePoolSession) TxStatus() string              { return "none" }
-func (*deadlinePoolSession) Classify(err error) (string, string) {
+func (*poolWaitSession) Connect(context.Context) error { return nil }
+func (*poolWaitSession) Close(context.Context) error   { return nil }
+func (*poolWaitSession) Alive() bool                   { return true }
+func (*poolWaitSession) TxStatus() string              { return "none" }
+func (*poolWaitSession) Classify(err error) (string, string) {
 	return CommonError(err)
 }
-func (*deadlinePoolSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {
-	db := SingleConnectionPool(sql.OpenDB(deadlinePoolConnector{}))
-	defer db.Close()
-	return nil, nil, PoolWait(ctx, db, step)
+func (s *poolWaitSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {
+	return nil, nil, PoolWait(ctx, s.db, step)
 }
 
 func TestPoolWaitReportsInitialLeaseFailure(t *testing.T) {
@@ -71,12 +67,14 @@ func TestPoolWaitReportsInitialLeaseFailure(t *testing.T) {
 }
 
 func TestExecutePreservesInitialLeaseFailureAtStepDeadline(t *testing.T) {
+	db := SingleConnectionPool(sql.OpenDB(deadlinePoolConnector{}))
+	defer db.Close()
 	req := Request{
 		Target: Target{TimeoutMS: 20},
 		Steps:  []Step{{ID: "timeout", Op: "pg.pool_wait", AcquireTimeoutMS: 60}},
 	}
 	result := Result{}
-	if err := executeSteps(context.Background(), req, &deadlinePoolSession{}, &result); err != nil {
+	if err := executeSteps(context.Background(), req, &poolWaitSession{db: db}, &result); err != nil {
 		t.Fatal(err)
 	}
 	if len(result.Steps) != 1 {
@@ -96,25 +94,37 @@ func TestExecutePreservesInitialLeaseFailureAtStepDeadline(t *testing.T) {
 	}
 }
 
-func TestPoolWaitRejectsTimeoutBeforeConfiguredDeadline(t *testing.T) {
-	db := SingleConnectionPool(sql.OpenDB(idlePoolConnector{}))
-	defer db.Close()
-	held, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
+func TestExecutePoolWaitDeadlineOrdering(t *testing.T) {
+	tests := []struct {
+		name                                  string
+		timeoutMS, acquireTimeoutMS, cancelMS int
+		want                                  string
+	}{
+		{"step cancellation first", 2000, 1000, 100, Cancelled},
+		{"acquisition timeout first", 2000, 60, 1000, Timeout},
+		{"step timeout first", 100, 1000, 0, Timeout},
 	}
-	defer held.Close()
-
-	waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err = waitForPoolLease(waitCtx, db, Step{AcquireTimeoutMS: 60})
-	if category, _ := CommonError(err); category != ProtocolViolation {
-		t.Fatalf("early full-pool timeout classified as %q: %v", category, err)
-	}
-	if !strings.Contains(err.Error(), "before the configured 60ms wait deadline") {
-		t.Fatalf("error = %q, want early-deadline diagnostic", err)
-	}
-	if stats := db.Stats(); stats.InUse != 1 || stats.WaitCount == 0 {
-		t.Fatalf("pool did not retain the full-pool contention state: %+v", stats)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := SingleConnectionPool(sql.OpenDB(idlePoolConnector{}))
+			defer db.Close()
+			req := Request{
+				Target: Target{TimeoutMS: tt.timeoutMS},
+				Steps: []Step{{
+					ID: "wait", Op: "pg.pool_wait", AcquireTimeoutMS: tt.acquireTimeoutMS,
+					CancelAfterMS: tt.cancelMS, CancelWaiter: false,
+				}},
+			}
+			result := Result{}
+			if err := executeSteps(context.Background(), req, &poolWaitSession{db: db}, &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Steps) != 1 || result.Steps[0].ErrorCategory != tt.want {
+				t.Fatalf("observations = %+v, want one %q observation", result.Steps, tt.want)
+			}
+			if stats := db.Stats(); stats.WaitCount != 1 || stats.InUse != 0 {
+				t.Fatalf("expected one queued acquisition and no remaining leases: %+v", stats)
+			}
+		})
 	}
 }

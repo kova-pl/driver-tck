@@ -52,6 +52,14 @@ func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 		cancel()
 	}
 	err := <-result
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if errors.Is(context.Cause(ctx), context.Canceled) {
+			return context.Canceled
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	if !step.CancelWaiter && errors.Is(err, context.DeadlineExceeded) {
 		elapsed := time.Since(started)
 		minimum := minimumPoolWait(step.AcquireTimeoutMS)
