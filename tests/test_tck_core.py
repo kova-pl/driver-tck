@@ -227,6 +227,16 @@ class PackageRootTests(unittest.TestCase):
         (self.keel_data_root / "x/sql/sql.keel").unlink()
         self.assertEqual(resolve_target("keel-data").missing_packages(), ["x.sql"])
 
+    def test_explicit_x_root_requires_sql_dependency(self):
+        custom_checkout = self.directory / "custom"
+        self.add_package(custom_checkout, "x", "pg")
+        self.add_package(self.keel_data_root, "x", "sql")
+        self.use_binding(driver_packages={"pg": "x.pg"}, package_roots={"x": "custom/x"})
+        target = resolve_target("keel-data")
+        self.assertEqual(target.missing_packages(), ["x.sql"])
+        self.add_package(custom_checkout, "x", "sql")
+        self.assertEqual(target.missing_packages(), [])
+
     def test_invalid_package_root_bindings_raise_schema_error(self):
         original = deepcopy(self.document)
         for key, value in (

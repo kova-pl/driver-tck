@@ -38,8 +38,7 @@ class Target:
         roots = self.resolved_package_roots
         packages = [package for protocol, package in self.driver_packages.items()
                     if protocol in ACTIVE_KEEL_DRIVERS]
-        if (self.keel_data_root is not None and SQL_DRIVERS.intersection(packages)
-                and roots["x"].resolve() == (self.keel_data_root / "x").resolve()):
+        if SQL_DRIVERS.intersection(packages):
             packages.append("x.sql")
 
         missing = []
