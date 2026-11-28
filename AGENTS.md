@@ -6,13 +6,15 @@ This repository is the standalone Driver Technology Compatibility Kit (TCK) for 
 
 - **TCK Repo**: `/Users/jihuayu/code/keel-driver-tck`
 - **Coverage**: **120 scenarios** (`63 l1`, `42 l2`, `11 crosstalk`, `4 soak`) + **44 deterministic wire twins** (`wire_twins/`)
-- **Unit Suites**: `54` Python tests (`tests/`), `57` wire-twin tests (`wire_twins/`), `8` Go test packages (`runners/go/`)
+- **Unit Suites**: `61` Python tests (`tests/`), `57` wire-twin tests (`wire_twins/`), `8` Go test packages (`runners/go/`)
 - **First-Party Keel Drivers** (in `/Users/jihuayu/code/keel`, all 6 **`active`** on `keel-x`):
   - `std.http` (27), `x.pg` (25), `x.redis` (22), `x.mysql` (17), `x.kafka` (15), `x.sqlite` (14)
 - **Target Bindings (`tck.targets.json`)**:
   - `keel-x` *(default)*: binds `http -> std.http`, `pg -> x.pg`, `redis -> x.redis`, `mysql -> x.mysql`, `kafka -> x.kafka`, `sqlite -> x.sqlite`
+  - `keel-data` uses the same bindings, with `keelc` and `std` from `/Users/jihuayu/code/keel` and `x` from `/Users/jihuayu/code/keel-data/x`.
   - `keel-stdlib-compat` *(legacy compat)*: binds `http -> std.http`, `pg -> std.pg`, `redis -> std.redis`
   - Override target via `--driver-target <name>` or env `TCK_DRIVER_TARGET=<name>` (plus `TCK_KEEL_ROOT`, `TCK_KEELC`, `TCK_KEEL_RUNNER`, `TCK_GO_RUNNER`, `TCK_TARGETS_FILE`, `KEELC`).
+  - Set `TCK_KEEL_DATA_ROOT` to the directory containing the standalone `x/` tree. Custom target bindings can set `package_roots.std` or `package_roots.x` with `${keel_root}` and `${keel_data_root}` substitutions. These explicit paths take precedence over checkout-derived roots. `env --format json` reports the resolved `package_roots`.
 
 ## 2. Exit Codes (Strict)
 
@@ -30,6 +32,7 @@ This repository is the standalone Driver Technology Compatibility Kit (TCK) for 
 # Check Python >= 3.14, PyYAML, keelc, Go, Docker, and driver package availability
 ./bin/tck env --format json
 ./bin/tck env --driver-target keel-x --format json
+./bin/tck env --driver-target keel-data --format json
 
 # Validate all 120 scenario YAML files and 44 wire-twin registrations
 ./bin/tck validate --format json
@@ -59,6 +62,7 @@ L1 (`wire_twins` and local `fixture.kind: "sqlite"` temp file/WAL/memory DBs), `
 ./bin/tck run --scenario pg.extended_error_recovery.01 --runner keel --format json
 ./bin/tck run --scenario pg.prefix_truncation_sweep.01 --runner both --format json
 ./bin/tck run --scenario sqlite.wal_concurrent_read_write.01 --driver-target keel-x --runner both --format json
+./bin/tck run --driver-target keel-data --scenario sqlite.memory_crud_and_sentinel.01 --runner both --strict-runtime-audit --format json
 
 # L1 + Cross-Talk across all 6 active protocols with strict runtime heap/handle audit
 ./bin/tck run --driver-target keel-x --tier l1,crosstalk --protocol http,pg,redis,mysql,kafka,sqlite --strict-runtime-audit --format json
