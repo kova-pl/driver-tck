@@ -144,7 +144,7 @@ class CatalogTests(unittest.TestCase):
 class PackageRootTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
-        self.directory = Path(directory)
+        self.directory = Path(directory).resolve()
         self.keel_root = self.directory / "keel"
         self.keel_data_root = self.directory / "keel-data"
         config = ROOT / "tck.targets.json"
@@ -227,6 +227,45 @@ class PackageRootTests(unittest.TestCase):
                 self.use_binding(**{key: value})
                 with self.assertRaisesRegex(SchemaError, key):
                     resolve_target("keel-data")
+
+    def test_env_reports_split_package_roots(self):
+        self.populate_packages()
+        args = ("env", "--driver-target", "keel-data", "--keelc", sys.executable)
+        result = cli(*args, "--format", "json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
+        self.assertEqual(payload["driver_target"], "keel-data")
+        self.assertEqual(payload["keel_root"], str(self.keel_root))
+        self.assertEqual(payload["package_roots"], {
+            "std": str(self.keel_root / "std"), "x": str(self.keel_data_root / "x"),
+        })
+        self.assertTrue(payload["keel_drivers"]["available"])
+        self.assertEqual(payload["keel_drivers"]["missing"], [])
+        self.assertEqual(payload["keel_drivers"]["packages"], resolve_target("keel-data").driver_packages)
+
+        result = cli(*args)
+        self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
+        self.assertIn("keel_drivers: available", result.stdout)
+
+        (self.keel_data_root / "x/sql/sql.keel").unlink()
+        result = cli(*args, "--format", "json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(payload["ready"])
+        self.assertFalse(payload["keel_drivers"]["available"])
+        self.assertEqual(payload["keel_drivers"]["missing"], ["x.sql"])
+
+    def test_missing_package_build_error_uses_split_roots(self):
+        self.populate_packages()
+        (self.keel_root / "std/http/http.keel").unlink()
+        (self.keel_data_root / "x/sqlite/sqlite.keel").unlink()
+        code, report = invoke("run", "--driver-target", "keel-data", "--runner", "keel",
+                              "--scenario", "sqlite.memory_crud_and_sentinel.01",
+                              "--artifacts-dir", str(self.directory / "artifacts"))
+        self.assertEqual(code, 2, report)
+        message = report["scenarios"][0]["minimal_diff"]["message"]
+        self.assertIn(f"std.http in {self.keel_root / 'std'}", message)
+        self.assertIn(f"x.sqlite in {self.keel_data_root / 'x'}", message)
 
 
 class DiffTests(unittest.TestCase):

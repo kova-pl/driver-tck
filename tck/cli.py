@@ -99,7 +99,7 @@ def _dispatch(args):
     if args.command == "env":
         result = environment(resolve_target(args.driver_target, args.keelc))
         lines = [f"{name}: {item.get('version', 'available') if item['available'] else 'unavailable'}"
-                 for name, item in result.items() if isinstance(item, dict)]
+                 for name, item in result.items() if isinstance(item, dict) and "available" in item]
         _emit(result, args.format, [f"Driver target {result['driver_target']}", *lines])
         return 0 if result["ready"] else 2
 

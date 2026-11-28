@@ -491,7 +491,9 @@ class Suite:
         if runner == "keel":
             missing = self.target.missing_packages()
             if missing:
-                raise InfraError(f"{self.target.name} is missing {', '.join(missing)} in {self.target.keel_root}")
+                roots = self.target.resolved_package_roots
+                locations = [f"{package} in {roots[package.partition('.')[0]]}" for package in missing]
+                raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
                 entry = self.target.stage_keel_runner(self.build_dir)
             except OSError as exc:
@@ -1203,6 +1205,7 @@ def environment(target):
         "python": {"path": sys.executable, "version": sys.version.split()[0],
                    "available": sys.version_info >= (3, 14)},
         "driver_target": target.name, "keel_root": str(target.keel_root),
+        "package_roots": {namespace: str(path) for namespace, path in target.resolved_package_roots.items()},
         "keel_runner": str(target.keel_runner), "go_runner": str(target.go_runner),
     }
     try:
