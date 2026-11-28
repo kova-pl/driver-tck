@@ -529,7 +529,7 @@ fn sqlite_pool_value(mut config: SqliteConfig, read_only_memory: bool,
         let cause = sqlite_pool_failure(error)
         // The file pool prewarms connections during open.
         if op == "sqlite.pool_wait" {
-            return Err(setup_failed("pool contention setup failed to open pool: " ++ cause.message))
+            return Err(setup_failed(cause, "pool contention setup failed to open pool: "))
         }
         return Err(cause)
     }
