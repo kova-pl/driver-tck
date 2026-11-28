@@ -8,10 +8,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"unsafe"
 
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"modernc.org/libc"
+	"modernc.org/libc/sys/types"
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var errBackupRecovery = errors.New("SQLite backup destination has recovery sidecar files")
@@ -91,8 +96,6 @@ func (s *Session) blobIO(ctx context.Context, step contract.Step) (_ contract.Va
 	if step.Table == "" || step.Column == "" || strings.ContainsRune(step.Table+step.Column, 0) {
 		return nil, contract.Failure(contract.ProtocolViolation, "invalid SQLite BLOB coordinates")
 	}
-	quote := func(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
-	table, col := "main."+quote(step.Table), quote(step.Column)
 	if _, err := s.conn.ExecContext(ctx, "SAVEPOINT tck_blob_io"); err != nil {
 		return nil, err
 	}
@@ -106,19 +109,98 @@ func (s *Session) blobIO(ctx context.Context, step contract.Step) (_ contract.Va
 		}
 	}()
 
-	// modernc exposes SQL BLOB values through database/sql. Apply the same
-	// fixed-length slice semantics and persist the updated value through SQL.
-	var data []byte
-	var storageType string
-	query := "SELECT " + col + ", typeof(" + col + ") FROM " + table + " WHERE rowid = ?"
-	if err := s.conn.QueryRowContext(ctx, query, step.RowID).Scan(&data, &storageType); err != nil {
+	var items []contract.Value
+	if err := s.conn.Raw(func(driverConn any) error {
+		db, tls, err := sqliteBlobConnection(driverConn)
+		if err != nil {
+			return err
+		}
+		items, err = sqliteBlobIO(ctx, db, tls, step)
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	if storageType != "blob" && storageType != "text" {
-		return nil, contract.Failure(contract.ServerRejected, "value cannot be opened as a SQLite BLOB")
+	if _, err := s.conn.ExecContext(ctx, "RELEASE tck_blob_io"); err != nil {
+		return nil, err
 	}
-	length := int64(len(data))
+	committed = true
+	return contract.Value{"kind": "array", "items": items}, nil
+}
+
+// The pinned modernc driver exposes SQLite's BLOB API through lib, but keeps
+// its connection handle and TLS private. Check the fields before using them.
+// Both are valid only inside the sql.Conn.Raw callback.
+func sqliteBlobConnection(driverConn any) (uintptr, *libc.TLS, error) {
+	conn := reflect.ValueOf(driverConn)
+	if conn.Kind() == reflect.Pointer && !conn.IsNil() && conn.Elem().Kind() == reflect.Struct {
+		conn = conn.Elem()
+		db, tls := conn.FieldByName("db"), conn.FieldByName("tls")
+		if db.Kind() == reflect.Uintptr && db.Uint() != 0 && tls.IsValid() &&
+			tls.Type() == reflect.TypeFor[*libc.TLS]() && !tls.IsNil() {
+			return uintptr(db.Uint()), (*libc.TLS)(tls.UnsafePointer()), nil
+		}
+	}
+	return 0, nil, errors.New("cannot access native handles from modernc SQLite connection")
+}
+
+type sqliteBlobError struct {
+	code    int
+	message string
+}
+
+func (e sqliteBlobError) Code() int     { return e.code }
+func (e sqliteBlobError) Error() string { return e.message }
+
+func sqliteBlobIO(ctx context.Context, db uintptr, tls *libc.TLS, step contract.Step) (_ []contract.Value, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	nativeError := func(rc int32) error {
+		return sqliteBlobError{code: int(rc), message: libc.GoString(sqlite3.Xsqlite3_errmsg(tls, db))}
+	}
+	var names [3]uintptr
+	for i, name := range [...]string{"main", step.Table, step.Column} {
+		ptr, err := libc.CString(name)
+		if err != nil {
+			return nil, sqliteBlobError{code: sqlite3.SQLITE_NOMEM, message: err.Error()}
+		}
+		defer libc.Xfree(tls, ptr)
+		names[i] = ptr
+	}
+	const handleSize = int(unsafe.Sizeof(uintptr(0)))
+	handle := tls.Alloc(handleSize)
+	defer tls.Free(handleSize)
+	var writable int32
+	if len(step.Writes) != 0 {
+		writable = 1
+	}
+	if rc := sqlite3.Xsqlite3_blob_open(tls, db, names[0], names[1], names[2], step.RowID, writable, handle); rc != sqlite3.SQLITE_OK {
+		return nil, nativeError(rc)
+	}
+	blob := *(*uintptr)(unsafe.Pointer(unsafe.SliceData(libc.GoBytes(handle, handleSize))))
+	defer func() {
+		if rc := sqlite3.Xsqlite3_blob_close(tls, blob); rc != sqlite3.SQLITE_OK {
+			err = errors.Join(err, nativeError(rc))
+		}
+	}()
+	length := int64(sqlite3.Xsqlite3_blob_bytes(tls, blob))
+	var buffer uintptr
+	var capacity int
+	defer func() { libc.Xfree(tls, buffer) }()
+	resizeBuffer := func(size int) error {
+		if size > capacity {
+			ptr := libc.Xrealloc(tls, buffer, types.Size_t(size))
+			if ptr == 0 {
+				return sqliteBlobError{code: sqlite3.SQLITE_NOMEM, message: "cannot allocate SQLite BLOB buffer"}
+			}
+			buffer, capacity = ptr, size
+		}
+		return nil
+	}
 	for _, write := range step.Writes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		patch, err := base64.StdEncoding.DecodeString(write.ValueB64)
 		if err != nil {
 			return nil, contract.Failure(contract.ProtocolViolation, "invalid SQLite BLOB data")
@@ -126,26 +208,38 @@ func (s *Session) blobIO(ctx context.Context, step contract.Step) (_ contract.Va
 		if !blobBounds(write.Offset, int64(len(patch)), length) {
 			return nil, errBlobRange
 		}
-		copy(data[write.Offset:], patch)
+		if len(patch) == 0 {
+			continue
+		}
+		if err := resizeBuffer(len(patch)); err != nil {
+			return nil, err
+		}
+		copy(libc.GoBytes(buffer, len(patch)), patch)
+		if rc := sqlite3.Xsqlite3_blob_write(tls, blob, buffer, int32(len(patch)), int32(write.Offset)); rc != sqlite3.SQLITE_OK {
+			return nil, nativeError(rc)
+		}
 	}
 	items := []contract.Value{contract.Scalar("int", length)}
 	for _, read := range step.Reads {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !blobBounds(read.Offset, read.Length, length) {
 			return nil, errBlobRange
 		}
-		items = append(items, contract.Bytes(data[read.Offset:read.Offset+read.Length]))
-	}
-	if len(step.Writes) != 0 {
-		stmt := "UPDATE " + table + " SET " + col + " = CAST(? AS " + storageType + ") WHERE rowid = ?"
-		if _, err := s.conn.ExecContext(ctx, stmt, data, step.RowID); err != nil {
+		if read.Length == 0 {
+			items = append(items, contract.Bytes(nil))
+			continue
+		}
+		if err := resizeBuffer(int(read.Length)); err != nil {
 			return nil, err
 		}
+		if rc := sqlite3.Xsqlite3_blob_read(tls, blob, buffer, int32(read.Length), int32(read.Offset)); rc != sqlite3.SQLITE_OK {
+			return nil, nativeError(rc)
+		}
+		items = append(items, contract.Bytes(libc.GoBytes(buffer, int(read.Length))))
 	}
-	if _, err := s.conn.ExecContext(ctx, "RELEASE tck_blob_io"); err != nil {
-		return nil, err
-	}
-	committed = true
-	return contract.Value{"kind": "array", "items": items}, nil
+	return items, nil
 }
 
 func blobBounds(offset, size, length int64) bool {

@@ -335,7 +335,10 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, stoppedEarly 
 }
 
 func (s *Session) Classify(err error) (string, string) {
-	var failure *sqlite.Error
+	var failure interface {
+		error
+		Code() int
+	}
 	switch {
 	case errors.Is(err, errBackupRecovery):
 		return contract.ServerRejected, strconv.Itoa(sqlite3.SQLITE_BUSY)
