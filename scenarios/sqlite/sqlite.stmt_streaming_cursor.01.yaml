@@ -1,6 +1,6 @@
 schema_version: "1.0"
 id: sqlite.stmt_streaming_cursor.01
-description: Read one row from a SQLite statement, reset it, and drain every row before closing it and running a sentinel.
+description: Replay a SQLite statement stopped after one row and execute completed statements once.
 protocol: sqlite
 tier: l1
 driver_maturity: active
@@ -11,6 +11,8 @@ steps:
   - {id: create, op: sqlite.exec, sql: 'CREATE TABLE stream_rows (id INTEGER PRIMARY KEY, label TEXT, payload BLOB)'}
   - {id: seed, op: sqlite.exec, sql: "INSERT INTO stream_rows VALUES (1, 'café', X'00FF'), (2, NULL, X'78'), (3, '', X'')"}
   - {id: stream, op: sqlite.stmt_stream, sql: 'SELECT id, label, payload FROM stream_rows ORDER BY id', reset_after_rows: 1}
+  - {id: completed_write, op: sqlite.stmt_stream, sql: 'INSERT INTO stream_rows (id) VALUES (4)', reset_after_rows: 1}
+  - {id: completed_read, op: sqlite.stmt_stream, sql: 'SELECT id FROM stream_rows WHERE id = 4', reset_after_rows: 2}
   - {id: sentinel, op: sqlite.sentinel}
   - {id: close, op: close}
 expected:
@@ -34,6 +36,14 @@ expected:
             - [{kind: int, val: 1}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
             - [{kind: int, val: 2}, {kind: 'null'}, {kind: bytes_b64, val: eA==}]
             - [{kind: int, val: 3}, {kind: text, val: ''}, {kind: bytes_b64, val: ''}]
+  - id: completed_write
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [], rows: []}
+  - id: completed_read
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id], rows: [[{kind: int, val: 4}]]}
   - id: sentinel
     conn_alive_after: true
     value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}

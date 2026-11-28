@@ -287,14 +287,15 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return encodeRowsLimit(rows, 0)
+	value, _, err := encodeRowsLimit(rows, 0)
+	return value, err
 }
 
-func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
+func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, stoppedEarly bool, err error) {
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	columns, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cells := make([]any, len(columns))
 	dest := make([]any, len(cells))
@@ -304,7 +305,7 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
 	var data [][]contract.Value
 	for (limit == 0 || len(data) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		row := make([]contract.Value, len(cells))
 		for i, cell := range cells {
@@ -322,12 +323,12 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
 			case time.Time:
 				row[i] = contract.Text(v.Format(time.RFC3339Nano))
 			default:
-				return nil, contract.Failure(contract.ProtocolViolation, fmt.Sprintf("unexpected SQLite cell type %T", v))
+				return nil, false, contract.Failure(contract.ProtocolViolation, fmt.Sprintf("unexpected SQLite cell type %T", v))
 			}
 		}
 		data = append(data, row)
 	}
-	return contract.Rows("", 0, columns, data), rows.Err()
+	return contract.Rows("", 0, columns, data), limit > 0 && len(data) == limit, rows.Err()
 }
 
 func (s *Session) Classify(err error) (string, string) {
@@ -459,8 +460,8 @@ func (s *Session) streamStatement(ctx context.Context, step contract.Step) (_ co
 	if err != nil {
 		return nil, err
 	}
-	first, err := encodeRowsLimit(rows, step.ResetAfterRows)
-	if err != nil || step.ResetAfterRows == 0 {
+	first, stoppedEarly, err := encodeRowsLimit(rows, step.ResetAfterRows)
+	if err != nil || !stoppedEarly {
 		return first, err
 	}
 	replay, err := encodeRows(stmt.QueryContext(ctx))

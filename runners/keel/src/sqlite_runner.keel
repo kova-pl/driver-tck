@@ -555,14 +555,23 @@ fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Resu
     return pool_lease_cycle[SqlitePool, SqliteLease, SqliteError](adapter, sqlite_pool_identity)
 }
 
-fn sqlite_stream_rows(stmt: SqliteStmt, columns: String, count: i64, limit: i64) -> Result[String, Observation] {
+struct SqliteStreamPass {
+    value: String,
+    done: bool,
+}
+
+fn sqlite_stream_rows(stmt: SqliteStmt, columns: String, count: i64, limit: i64) -> Result[SqliteStreamPass, Observation] {
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
     let mut rows = 0
+    let mut done = false
     while limit == 0 || rows < limit {
         let ready = stmt.step() catch |error| { return Err(sqlite_failure(error)) }
-        if !ready { break }
+        if !ready {
+            done = true
+            break
+        }
         let row = stmt.row() catch |error| { return Err(sqlite_failure(error)) }
         defer row.destroy()
         json.begin_array()
@@ -573,7 +582,7 @@ fn sqlite_stream_rows(stmt: SqliteStmt, columns: String, count: i64, limit: i64)
         rows += 1
     }
     json.end_array()
-    return Ok(rowset_value("", 0, columns, json.finish()))
+    return Ok(SqliteStreamPass { value: rowset_value("", 0, columns, json.finish()), done: done })
 }
 
 fn sqlite_stream_value(db: SqliteDb, step: String, resources: ResourceAudit) -> Result[String, Observation] {
@@ -596,11 +605,11 @@ fn sqlite_stream_value(db: SqliteDb, step: String, resources: ResourceAudit) -> 
     let names = columns.finish()
     let limit = get_int(step, "reset_after_rows") orelse 0
     let first = try sqlite_stream_rows(stmt, names, count, limit)
-    let value = if limit > 0 {
+    let value = if first.done { first.value } else {
         stmt.reset() catch |error| { return Err(sqlite_failure(error)) }
         let replay = try sqlite_stream_rows(stmt, names, count, 0)
-        "{\"kind\":\"array\",\"items\":[" ++ first ++ "," ++ replay ++ "]}"
-    } else { first }
+        "{\"kind\":\"array\",\"items\":[" ++ first.value ++ "," ++ replay.value ++ "]}"
+    }
     closed = true
     stmt.close() catch |error| { return Err(sqlite_failure(error)) }
     return Ok(value)
