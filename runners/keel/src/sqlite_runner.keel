@@ -34,6 +34,7 @@ struct SqlitePrepared {
 pub struct SqliteSession {
     db: SqliteDb,
     config: SqliteConfig,
+    wal: bool,
     read_only_memory: bool,
     cached: UnsafeCell[Option[SqlitePrepared]],
     explicit_stmt: UnsafeCell[Option[SqlitePrepared]],
@@ -72,11 +73,11 @@ fn sqlite_oom() -> Observation {
     return obs
 }
 
-fn sqlite_configure(db: SqliteDb, target_doc: String, read_only: bool, memory: bool) -> Result[void, Observation] {
+fn sqlite_configure(db: SqliteDb, wal: bool, read_only: bool, memory: bool) -> Result[void, Observation] {
     if read_only && memory {
         let _result = db.exec("PRAGMA query_only = ON") catch |error| { return Err(sqlite_failure(error)) }
     }
-    if get_bool(target_doc, "wal") orelse false {
+    if wal {
         let rows = db.pragma("PRAGMA journal_mode") catch |error| { return Err(sqlite_failure(error)) }
         defer rows.destroy()
         if rows.get_str(0, 0) != Some("wal") {
@@ -98,6 +99,7 @@ pub fn sqlite_features() -> Option[String] {
 pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, Observation] {
     let memory = target.database == ":memory:"
     let read_only = get_bool(target_doc, "read_only") orelse false
+    let wal = get_bool(target_doc, "wal") orelse false
     let timeout = get_int(target_doc, "busy_timeout_ms") orelse 0
     if target.database == "" || timeout < 0 || timeout > 2147483647 {
         return Err(failed("protocol_violation", "SQLite requires a database and a valid busy_timeout_ms"))
@@ -110,12 +112,12 @@ pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, 
         busy_timeout_ms: timeout, foreign_keys: get_bool(target_doc, "foreign_keys") orelse false,
     }
     let db = SqliteDb.open_with_config(config) catch |error| { return Err(sqlite_failure(error)) }
-    sqlite_configure(db, target_doc, read_only, memory) catch |error| {
+    sqlite_configure(db, wal, read_only, memory) catch |error| {
         db.close() catch |_| {}
         return Err(error)
     }
     return Ok(SqliteSession {
-        db: db, config: config, read_only_memory: read_only && memory,
+        db: db, config: config, wal: wal, read_only_memory: read_only && memory,
         cached: UnsafeCell[Option[SqlitePrepared]].create(None),
         explicit_stmt: UnsafeCell[Option[SqlitePrepared]].create(None),
         sync_dir: get_text(target_doc, "sqlite_sync_dir") orelse "",
@@ -378,7 +380,7 @@ fn sqlite_value(session: SqliteSession, op: String, step: String, resources: Res
     if op == "sqlite.blob_io" { return sqlite_blob_value(session.db, step, resources) }
     if op == "sqlite.stmt_stream" { return sqlite_stream_value(session.db, step, resources) }
     if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" || op == "sqlite.pool_recycle" {
-        return sqlite_pool_value(session.config, session.read_only_memory, op, step)
+        return sqlite_pool_value(session.config, session.wal, session.read_only_memory, op, step)
     }
     let sql = get_text(step, "sql") orelse ""
     let use_cache = op == "sqlite.exec_params" || op == "sqlite.query_params"
@@ -521,13 +523,13 @@ fn sqlite_pool_identity(pool: SqliteRunnerPool, lease: SqliteLease, seed: bool) 
     }) catch |error| { Err(sqlite_pool_failure(error)) }
 }
 
-fn sqlite_pool_value(mut config: SqliteConfig, read_only_memory: bool,
+fn sqlite_pool_value(mut config: SqliteConfig, wal: bool, read_only_memory: bool,
                      op: String, step: String) -> Result[String, Observation] {
     if op == "sqlite.pool_recycle" { config.foreign_keys = true }
     let timeout = get_int(step, "acquire_timeout_ms") orelse 0
-    let pool = SqliteRunnerPool.open(config, read_only_memory, timeout) catch |error| {
+    let pool = SqliteRunnerPool.open(config, wal, read_only_memory, timeout) catch |error| {
         let cause = sqlite_pool_failure(error)
-        // The file pool prewarms connections during open.
+        // The WAL pool prewarms connections during open.
         if op == "sqlite.pool_wait" {
             return Err(setup_failed(cause, "pool contention setup failed to open pool: "))
         }

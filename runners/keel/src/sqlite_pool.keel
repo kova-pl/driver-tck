@@ -47,12 +47,12 @@ enum SqliteRunnerPool {
 }
 
 impl SqliteRunnerPool {
-    fn open(config: SqliteConfig, read_only_memory: bool, timeout: i64) -> Result[SqliteRunnerPool, PoolErr[SqliteError]] {
-        if config.path != ":memory:" && !config.read_only {
+    fn open(config: SqliteConfig, wal: bool, read_only_memory: bool, timeout: i64) -> Result[SqliteRunnerPool, PoolErr[SqliteError]] {
+        if wal && config.path != ":memory:" && !config.read_only {
             return Ok(SqliteRunnerPool.WritableFile(try SqlitePool.open_with_timeout(config, 1, timeout)))
         }
         // SqlitePool needs a writable WAL connection. The single-connection pool
-        // keeps the original access mode each time its manager opens a connection.
+        // opens each connection without changing the fixture's journal mode.
         let mut options = PoolConfig.create(1)
         options.acquire_timeout_ms = timeout
         let pool = try sql_pool_open[SqliteDb, SqliteError, SqliteSinglePoolManager](
