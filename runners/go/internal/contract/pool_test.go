@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -161,4 +162,29 @@ func TestExecutePoolWaitDeadlineOrdering(t *testing.T) {
 			}
 		})
 	}
+}
+
+type delayedPoolWaitSession struct{ *poolWaitSession }
+
+func (s delayedPoolWaitSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {
+	value, pushes, err := s.poolWaitSession.Execute(ctx, step)
+	<-ctx.Done()
+	return value, pushes, err
+}
+
+func TestObservePreservesAcquisitionTimeoutAfterStepCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := SingleConnectionPool(sql.OpenDB(idlePoolConnector{}))
+		defer db.Close()
+		session := delayedPoolWaitSession{&poolWaitSession{db: db}}
+		step := Step{ID: "wait", Op: "pg.pool_wait", AcquireTimeoutMS: 20, CancelAfterMS: 100}
+
+		obs := observe(context.Background(), time.Second, session, step)
+		if obs.ErrorCategory != Timeout || obs.ProtocolCode != "" || obs.ElapsedMS < float64(step.CancelAfterMS) {
+			t.Fatalf("observation = %+v, want acquisition timeout reported after step cancellation", obs)
+		}
+		if stats := db.Stats(); stats.WaitCount != 1 || stats.InUse != 0 {
+			t.Fatalf("expected one queued acquisition and no remaining leases: %+v", stats)
+		}
+	})
 }

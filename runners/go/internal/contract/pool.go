@@ -33,19 +33,50 @@ func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 	return waitForPoolLease(ctx, db, step)
 }
 
+var errAcquireTimeout = errors.New("pool acquisition timed out")
+
+type preservedAcquireTimeoutError struct{}
+
+func (preservedAcquireTimeoutError) Error() string { return context.DeadlineExceeded.Error() }
+func (preservedAcquireTimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
+type poolLeaseResult struct {
+	conn    *sql.Conn
+	err     error
+	elapsed time.Duration
+	cause   error
+}
+
+func (res poolLeaseResult) failure(timeoutMS int) error {
+	switch {
+	case res.err == nil:
+		_ = res.conn.Close()
+		return Failure(ProtocolViolation, "full pool granted an additional connection")
+	case errors.Is(res.cause, errAcquireTimeout):
+		if res.elapsed < minimumPoolWait(timeoutMS) {
+			return Failure(ProtocolViolation, fmt.Sprintf(
+				"full pool timed out after %dms, before the configured %dms wait deadline",
+				res.elapsed/time.Millisecond, timeoutMS,
+			))
+		}
+		return preservedAcquireTimeoutError{}
+	case errors.Is(res.cause, context.Canceled):
+		return context.Canceled
+	default:
+		return res.err
+	}
+}
+
 func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
-	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(step.AcquireTimeoutMS)*time.Millisecond)
-	defer cancel()
-	started := time.Now()
 	startWaitCount := db.Stats().WaitCount
-	result := make(chan error, 1)
+	result := make(chan poolLeaseResult, 1)
+	started := time.Now()
+	waitCtx, cancel := context.WithTimeoutCause(ctx, time.Duration(step.AcquireTimeoutMS)*time.Millisecond, errAcquireTimeout)
+	defer cancel()
 	go func() {
 		conn, err := db.Conn(waitCtx)
-		if err == nil {
-			_ = conn.Close()
-			err = Failure(ProtocolViolation, "full pool granted an additional connection")
-		}
-		result <- err
+		cause := context.Cause(waitCtx)
+		result <- poolLeaseResult{conn: conn, err: err, elapsed: time.Since(started), cause: cause}
 	}()
 	if step.CancelWaiter {
 		timer := time.NewTicker(time.Millisecond)
@@ -53,32 +84,13 @@ func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
 		for db.Stats().WaitCount == startWaitCount {
 			select {
 			case <-timer.C:
-			case err := <-result:
-				return err
+			case res := <-result:
+				return res.failure(step.AcquireTimeoutMS)
 			}
 		}
 		cancel()
 	}
-	err := <-result
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		if errors.Is(context.Cause(ctx), context.Canceled) {
-			return context.Canceled
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	if !step.CancelWaiter && errors.Is(err, context.DeadlineExceeded) {
-		elapsed := time.Since(started)
-		minimum := minimumPoolWait(step.AcquireTimeoutMS)
-		if elapsed < minimum {
-			return Failure(ProtocolViolation, fmt.Sprintf(
-				"full pool timed out after %dms, before the configured %dms wait deadline",
-				elapsed/time.Millisecond, step.AcquireTimeoutMS,
-			))
-		}
-	}
-	return err
+	return (<-result).failure(step.AcquireTimeoutMS)
 }
 
 func minimumPoolWait(timeoutMS int) time.Duration {
