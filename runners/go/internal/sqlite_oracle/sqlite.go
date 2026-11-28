@@ -188,6 +188,9 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 			return nil, err
 		}
 		if step.Op == "sqlite.pool_recycle" {
+			if dsn == ":memory:" {
+				dsn = "file::memory:"
+			}
 			uri, err := url.Parse(dsn)
 			if err != nil {
 				return nil, err

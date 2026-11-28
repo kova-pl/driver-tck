@@ -7,6 +7,31 @@ import (
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 )
 
+func TestMemoryPoolRecycle(t *testing.T) {
+	ctx := t.Context()
+	session := New(contract.Target{Database: ":memory:"})
+	if err := session.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := session.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	value, _, err := session.Execute(ctx, contract.Step{
+		Op:       "sqlite.pool_recycle",
+		DirtySQL: []string{"PRAGMA foreign_keys = OFF"},
+		SQL:      "PRAGMA foreign_keys",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := contract.Rows("", 0, []string{"foreign_keys"}, [][]contract.Value{{contract.Scalar("int", int64(1))}})
+	if !reflect.DeepEqual(value, want) {
+		t.Errorf("recycled borrower = %+v, want %+v", value, want)
+	}
+}
+
 func TestTransactionStatusAfterImplicitRollbackAndOutermostSavepoint(t *testing.T) {
 	req := contract.Request{
 		Protocol: "sqlite", Target: contract.Target{Database: ":memory:"},
