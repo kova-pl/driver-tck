@@ -83,7 +83,7 @@ Every failed entry in `tck run --format json` is bounded to `<= 4096` bytes (`PA
 
 ## 4. Non-Negotiable Driver & Runner Invariants
 
-1. **Single Physical Connection**: Each `--execute` run opens one physical connection (`connect`) and closes it (`close`). Never use implicit connection pooling or transparent retries inside the TCK runner adapter.
+1. **Single Physical Connection**: Standard steps in each `--execute` run share one physical connection from `connect` through `close`. Explicit `*.pool_*` operations open and close their own bounded pool within the step. Strict auditing verifies `fd_delta == 0` for both runners and `live_handles_delta == 0` and `live_bytes_delta == 0` for Keel across the run, including those pool steps. Never use implicit connection pooling or transparent retries inside the TCK runner adapter.
 2. **Same-Connection Sentinel (`*.sentinel`)**: After errors, failed transactions, pipelines, or malformed frames, `http.sentinel`, `pg.sentinel`, `redis.sentinel`, `mysql.sentinel`, `kafka.sentinel`, and `sqlite.sentinel` must succeed on the **exact same connection**.
 3. **Zero Resource Leaks & Universal FD Audit (`runners/keel/src/audit.keel`, `tck/diff.py`)**:
    - `tck/diff.py` enforces `fd_delta == 0` universally across **both** Keel AND Go runners (including `post_check` independent observers; `managed_heap=True` exempts Go from `live_alloc_delta`).
