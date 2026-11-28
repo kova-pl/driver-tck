@@ -88,6 +88,8 @@ type Step struct {
 	Records            []Record    `json:"records"`
 	MaxRecords         int         `json:"max_records"`
 	TimeoutMS          int         `json:"timeout_ms"`
+	AcquireTimeoutMS   int         `json:"acquire_timeout_ms"`
+	CancelWaiter       bool        `json:"cancel_waiter"`
 	CancelAfterMS      int         `json:"cancel_after_ms"`
 	HeadersWanted      []string    `json:"headers_wanted"`
 	Compression        string      `json:"compression"`

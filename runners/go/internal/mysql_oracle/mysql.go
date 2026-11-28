@@ -42,29 +42,8 @@ func (s *Session) Connect(ctx context.Context) error {
 		return contract.Failure(contract.ProtocolViolation, "connection is already open")
 	}
 	_ = s.Close(ctx)
-	cfg := mysql.NewConfig()
-	cfg.Net, cfg.Addr = "tcp", s.target.Address()
-	cfg.User, cfg.Passwd, cfg.DBName = s.target.User, s.target.Password, s.target.Database
-	cfg.InterpolateParams, cfg.ParseTime, cfg.CheckConnLiveness = false, false, false
-	cfg.AllowNativePasswords = true
-	cfg.MultiStatements = s.multiStatements
-	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = s.target.Timeout(), s.target.Timeout(), s.target.Timeout()
-	cfg.Logger = &mysql.NopLogger{}
-	tlsConfig, err := s.target.TLSConfig()
-	if err != nil {
-		return err
-	}
-	if tlsConfig != nil {
-		name := fmt.Sprintf("keel-tck-go-%d", tlsConfigID.Add(1))
-		if err := mysql.RegisterTLSConfig(name, tlsConfig); err != nil {
-			return contract.Failure(contract.TLSError, err.Error())
-		}
-		defer mysql.DeregisterTLSConfig(name)
-		cfg.TLSConfig = name
-	}
 	socket := new(contract.Socket)
-	cfg.DialFunc = socket.Dial
-	connector, err := mysql.NewConnector(cfg)
+	connector, err := s.connector(socket)
 	if err != nil {
 		return err
 	}
@@ -79,6 +58,33 @@ func (s *Session) Connect(ctx context.Context) error {
 	}
 	s.db, s.conn, s.socket = db, conn, socket
 	return nil
+}
+
+func (s *Session) connector(socket *contract.Socket) (driver.Connector, error) {
+	cfg := mysql.NewConfig()
+	cfg.Net, cfg.Addr = "tcp", s.target.Address()
+	cfg.User, cfg.Passwd, cfg.DBName = s.target.User, s.target.Password, s.target.Database
+	cfg.InterpolateParams, cfg.ParseTime, cfg.CheckConnLiveness = false, false, false
+	cfg.AllowNativePasswords = true
+	cfg.MultiStatements = s.multiStatements
+	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = s.target.Timeout(), s.target.Timeout(), s.target.Timeout()
+	cfg.Logger = &mysql.NopLogger{}
+	tlsConfig, err := s.target.TLSConfig()
+	if err != nil {
+		return nil, err
+	}
+	if tlsConfig != nil {
+		name := fmt.Sprintf("keel-tck-go-%d", tlsConfigID.Add(1))
+		if err := mysql.RegisterTLSConfig(name, tlsConfig); err != nil {
+			return nil, contract.Failure(contract.TLSError, err.Error())
+		}
+		defer mysql.DeregisterTLSConfig(name)
+		cfg.TLSConfig = name
+	}
+	if socket != nil {
+		cfg.DialFunc = socket.Dial
+	}
+	return mysql.NewConnector(cfg)
 }
 
 func (s *Session) Close(context.Context) error {
@@ -129,6 +135,17 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
+	case "mysql.pool_wait", "mysql.pool_lease_cycle":
+		connector, err := s.connector(nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		db := contract.SingleConnectionPool(sql.OpenDB(connector))
+		defer db.Close()
+		if step.Op == "mysql.pool_wait" {
+			return nil, nil, contract.PoolWait(ctx, db, step)
+		}
+		return nil, nil, contract.PoolLeaseCycle(ctx, db, "SELECT CONNECTION_ID()", "")
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":
 	case "mysql.multi_query":
 		value, err := s.multiQuery(ctx, statement)

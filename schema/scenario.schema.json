@@ -433,6 +433,57 @@
           "type": "object",
           "required": [
             "id",
+            "op",
+            "acquire_timeout_ms"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "enum": [
+                "pg.pool_wait",
+                "mysql.pool_wait",
+                "sqlite.pool_wait"
+              ]
+            },
+            "acquire_timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "cancel_waiter": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "enum": [
+                "pg.pool_lease_cycle",
+                "mysql.pool_lease_cycle",
+                "sqlite.pool_lease_cycle"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
             "op"
           ],
           "properties": {

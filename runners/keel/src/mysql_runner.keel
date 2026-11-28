@@ -3,12 +3,14 @@ package keel_tck_runner
 import audit
 import mysql_state
 import observation
+import pool_runner
 import request
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_encode}
 import std.mem.{UnsafeCell}
-import std.text.{byte_slice, find_byte_offset, replace_all, starts_with, to_upper, trim_start}
-import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlParam, MysqlStmt}
+import std.text.{byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt}
+import x.sql.{PoolConfig, PoolErr}
 
 struct MysqlPrepared {
     statement: MysqlStmt,
@@ -23,6 +25,7 @@ struct MysqlSessionState {
 // Stage-1 also registers the private x.mysql.MysqlSession type by its bare name.
 pub struct TckMysqlSession {
     client: MysqlClient,
+    target: Target,
     state: UnsafeCell[MysqlSessionState],
 }
 
@@ -46,7 +49,7 @@ pub fn open_mysql(target: Target, steps: String) -> Result[TckMysqlSession, Obse
         else { MysqlClient.connect(target.host, target.port, config) }
     let client = opened catch |error| { return Err(mysql_failure(error)) }
     let state = UnsafeCell[MysqlSessionState].create(MysqlSessionState { prepared: None, in_tx: false })
-    return Ok(TckMysqlSession { client: client, state: state })
+    return Ok(TckMysqlSession { client: client, target: target, state: state })
 }
 
 fn mysql_close_statement(client: MysqlClient, mut stmt: MysqlStmt, resources: ResourceAudit) -> Result[void, MysqlError] {
@@ -228,6 +231,13 @@ pub fn mysql_session_observation(session: TckMysqlSession, mut obs: Observation)
 
 pub fn mysql_step(session: TckMysqlSession, op: String, step: String, resources: ResourceAudit) -> Observation {
     if !session.client.is_open() { return failed("closed", "connection is closed") }
+    if op == "mysql.pool_wait" || op == "mysql.pool_lease_cycle" {
+        let obs = match mysql_pool_value(session.target, op, step) {
+            Ok(value) => observed(value),
+            Err(error) => error,
+        }
+        return mysql_session_observation(session, obs)
+    }
     let supported = op == "mysql.query" || op == "mysql.exec" || op == "mysql.multi_query" ||
         op == "mysql.prepare_query" || op == "mysql.prepare_exec" || op == "mysql.prepare_loop" ||
         op == "mysql.begin" || op == "mysql.commit" || op == "mysql.rollback" || op == "mysql.sentinel"
@@ -255,4 +265,37 @@ fn mysql_step_failure(session: TckMysqlSession, error: MysqlError, resources: Re
     let result = mysql_failure(error)
     if local_oom { mysql_close(session, resources) }
     return result
+}
+
+fn mysql_pool_failure(error: PoolErr[MysqlError]) -> Observation {
+    return pool_failure[MysqlError](error, mysql_failure)
+}
+
+fn mysql_pool_identity(pool: MysqlPool, lease: MysqlLease, seed: bool) -> Result[i64, Observation] {
+    return pool.with_conn[Result[i64, Observation]](lease, |client| {
+        let rows = client.query("SELECT CONNECTION_ID()") catch |error| { return Err(mysql_failure(error)) }
+        defer rows.destroy()
+        let id = rows.get_str(0, 0) orelse ""
+        let number = parse_i64(id) orelse { return Err(failed("protocol_violation", "missing MySQL connection ID")) }
+        return Ok(number)
+    }) catch |error| { Err(mysql_pool_failure(error)) }
+}
+
+fn mysql_pool_value(target: Target, op: String, step: String) -> Result[String, Observation] {
+    let timeout = get_int(step, "acquire_timeout_ms") orelse 0
+    let mut config = PoolConfig.create(1)
+    config.acquire_timeout_ms = timeout
+    let options = MysqlConfig.create(target.user, target.database, target.password)
+    let opened = if target.tls { MysqlPool.open_tls(target.host, target.port, options, config, tls_config(target)) }
+        else { MysqlPool.open(target.host, target.port, options, config) }
+    let pool = opened catch |error| { return Err(mysql_pool_failure(error)) }
+    defer { pool.destroy() catch |_| {} }
+    let adapter = TckPool[MysqlPool, MysqlLease, MysqlError] {
+        pool: pool, acquire: |p| p.acquire(), release: |p, lease| p.release(lease),
+        discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: mysql_pool_failure,
+    }
+    if op == "mysql.pool_wait" {
+        return pool_wait[MysqlPool, MysqlLease, MysqlError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+    }
+    return pool_lease_cycle[MysqlPool, MysqlLease, MysqlError](adapter, mysql_pool_identity)
 }

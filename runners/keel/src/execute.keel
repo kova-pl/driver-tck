@@ -6,6 +6,7 @@ import http_wire
 import kafka_runner
 import mysql_runner
 import observation
+import pg_production
 import pg_runner
 import redis_runner
 import request
@@ -130,7 +131,10 @@ fn run_step(session: Session, protocol: String, target: Target, target_doc: Stri
     let obs = match session {
         Session.Closed => failed("closed", "connection is closed"),
         Session.Http(client) => http_step(client, op, step),
-        Session.Postgres(client) => pg_step(session_load[PgClient](client), op, step, resources),
+        Session.Postgres(slot) => {
+            let client = session_load[PgClient](slot)
+            pg_production_step(client, target, op, step) orelse { pg_step(client, op, step, resources) }
+        },
         Session.Redis(client) => redis_step(client, op, step, resources),
         Session.Mysql(client) => mysql_step(client, op, step, resources),
         Session.Kafka(client) => kafka_step(client, op, step, resources),
@@ -223,7 +227,8 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
         }
         let elapsed = monotonic_now_ns() - started
         // TCP and PG can collapse reactor deadline expiry into generic I/O.
-        if obs.category == "timeout" || obs.category == "cancelled" ||
+        if obs.category == "timeout" ||
+            (obs.category == "cancelled" && (cancel_first || elapsed >= step_target.timeout_ns)) ||
             (elapsed >= step_target.timeout_ns && obs.category == "transport_error") {
             obs.category = if cancel_first { "cancelled" } else { "timeout" }
             obs.message = if cancel_first { "step cancellation deadline exceeded" } else { "step timed out" }

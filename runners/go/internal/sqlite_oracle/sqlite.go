@@ -31,18 +31,26 @@ func New(target contract.Target) *Session {
 	return &Session{target: target}
 }
 
-func (s *Session) Connect(ctx context.Context) (err error) {
+func (s *Session) dsn() (string, error) {
 	dsn := s.target.Database
 	if dsn != ":memory:" {
 		path, err := filepath.Abs(dsn)
 		if err != nil {
-			return err
+			return "", err
 		}
 		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 		if s.target.ReadOnly {
 			uri.RawQuery = "mode=ro"
 		}
 		dsn = uri.String()
+	}
+	return dsn, nil
+}
+
+func (s *Session) Connect(ctx context.Context) (err error) {
+	dsn, err := s.dsn()
+	if err != nil {
+		return err
 	}
 	s.db, err = sql.Open("sqlite", dsn)
 	if err != nil {
@@ -168,6 +176,23 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
+	case "sqlite.pool_wait", "sqlite.pool_lease_cycle":
+		dsn, err := s.dsn()
+		if err != nil {
+			return nil, err
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		contract.SingleConnectionPool(db)
+		if step.Op == "sqlite.pool_wait" {
+			return nil, contract.PoolWait(ctx, db, step)
+		}
+		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT last_insert_rowid()",
+			"BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")
+
 	case "sqlite.exec":
 		return s.affectedRows(ctx, func() (sql.Result, error) {
 			return s.conn.ExecContext(ctx, step.SQL)

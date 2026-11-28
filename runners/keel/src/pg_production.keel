@@ -1,0 +1,51 @@
+package keel_tck_runner
+
+import observation
+import pg_runner
+import pool_runner
+import request
+import x.pg.{PgClient, PgConfig, PgError, PgLease, PgPool}
+import x.sql.{PoolConfig, PoolErr}
+
+fn pg_pool_failure(error: PoolErr[PgError]) -> Observation {
+    return pool_failure[PgError](error, pg_failure)
+}
+
+fn pg_pool_identity(pool: PgPool, lease: PgLease, seed: bool) -> Result[i64, Observation] {
+    return pool.with_conn[Result[i64, Observation]](lease, |client| {
+        let rows = client.query("SELECT pg_backend_pid()") catch |error| { return Err(pg_failure(error)) }
+        defer rows.destroy()
+        let id = rows.get_i64(0, 0) orelse { return Err(failed("protocol_violation", "missing PostgreSQL backend PID")) }
+        return Ok(id)
+    }) catch |error| { Err(pg_pool_failure(error)) }
+}
+
+fn pg_pool_value(target: Target, op: String, step: String) -> Result[String, Observation] {
+    let timeout = get_int(step, "acquire_timeout_ms") orelse 0
+    let mut config = PoolConfig.create(1)
+    config.acquire_timeout_ms = timeout
+    let options = PgConfig.create_with_system_entropy(target.user, target.database, target.password)
+    let opened = if target.tls { PgPool.open_tls(target.host, target.port, options, config, tls_config(target)) }
+        else { PgPool.open(target.host, target.port, options, config) }
+    let pool = opened catch |error| { return Err(pg_pool_failure(error)) }
+    defer { pool.destroy() catch |_| {} }
+    let adapter = TckPool[PgPool, PgLease, PgError] {
+        pool: pool, acquire: |p| p.acquire(), release: |p, lease| p.release(lease),
+        discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: pg_pool_failure,
+    }
+    if op == "pg.pool_wait" {
+        return pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+    }
+    return pool_lease_cycle[PgPool, PgLease, PgError](adapter, pg_pool_identity)
+}
+
+pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String) -> Option[Observation] {
+    if op != "pg.pool_wait" && op != "pg.pool_lease_cycle" { return None }
+    let result = pg_pool_value(target, op, step)
+    let mut obs = pg_observed(client, void_value())
+    match result {
+        Ok(value) => { obs.value = value },
+        Err(error) => { obs.category = error.category; obs.code = error.code; obs.message = error.message },
+    }
+    return Some(obs)
+}

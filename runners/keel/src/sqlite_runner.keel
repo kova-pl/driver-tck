@@ -3,6 +3,7 @@ package keel_tck_runner
 import audit
 import driver_ffi
 import observation
+import pool_runner
 import request
 import sqlite_state
 import std.bytes.{Bytes}
@@ -15,8 +16,9 @@ import std.json.{JsonBuilder}
 import std.mem.{UnsafeCell}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, repeat, replace_all, starts_with, to_lower}
-import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteRows, SqliteStmt, SqliteValue,
+import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteLease, SqlitePool, SqliteRows, SqliteStmt, SqliteValue,
     tck_sqlite_changes, tck_sqlite_run_stmt, tck_sqlite_stmt_has_columns, tck_sqlite_total_changes}
+import x.sql.{PoolErr}
 
 extern "c" fn strtod(text: String, end: *mut *mut u8) -> f64
 extern "c" fn fopen(path: String, mode: String) -> i64
@@ -29,6 +31,7 @@ struct SqlitePrepared {
 
 pub struct SqliteSession {
     db: SqliteDb,
+    config: SqliteConfig,
     cached: UnsafeCell[Option[SqlitePrepared]],
     explicit_stmt: UnsafeCell[Option[SqlitePrepared]],
     sync_dir: String,
@@ -99,16 +102,17 @@ pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, 
     // The request identifies a filesystem path. Prevent a relative path
     // beginning with file: from becoming a SQLite URI.
     let path = if starts_with(target.database, "file:") { "./" ++ target.database } else { target.database }
-    let db = SqliteDb.open_with_config(SqliteConfig {
+    let config = SqliteConfig {
         path: path, read_only: read_only && !memory, create: true, wal: false,
         busy_timeout_ms: timeout, foreign_keys: get_bool(target_doc, "foreign_keys") orelse false,
-    }) catch |error| { return Err(sqlite_failure(error)) }
+    }
+    let db = SqliteDb.open_with_config(config) catch |error| { return Err(sqlite_failure(error)) }
     sqlite_configure(db, target_doc, read_only, memory) catch |error| {
         db.close() catch |_| {}
         return Err(error)
     }
     return Ok(SqliteSession {
-        db: db,
+        db: db, config: config,
         cached: UnsafeCell[Option[SqlitePrepared]].create(None),
         explicit_stmt: UnsafeCell[Option[SqlitePrepared]].create(None),
         sync_dir: get_text(target_doc, "sqlite_sync_dir") orelse "",
@@ -375,6 +379,9 @@ fn sqlite_savepoint_sql(op: String, step: String) -> Result[String, Observation]
 }
 
 fn sqlite_value(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" {
+        return sqlite_pool_value(session.config, op, step)
+    }
     let sql = get_text(step, "sql") orelse ""
     let use_cache = op == "sqlite.exec_params" || op == "sqlite.query_params"
     if let Some(prepared) = session.cached.get() {
@@ -495,4 +502,37 @@ pub fn sqlite_step(session: SqliteSession, op: String, step: String, resources: 
         }
     }
     return obs
+}
+
+fn sqlite_pool_failure(error: PoolErr[SqliteError]) -> Observation {
+    return pool_failure[SqliteError](error, sqlite_failure)
+}
+
+fn sqlite_pool_identity(pool: SqlitePool, lease: SqliteLease, seed: bool) -> Result[i64, Observation] {
+    return pool.with_writer[Result[i64, Observation]](lease, |db| {
+        // The last inserted rowid belongs to the SQLite handle, even after rollback.
+        if seed {
+            db.exec("BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")
+                catch |error| { return Err(sqlite_failure(error)) }
+        }
+        let rows = db.query("SELECT last_insert_rowid()") catch |error| { return Err(sqlite_failure(error)) }
+        defer rows.destroy()
+        let id = rows.get_i64(0, 0) orelse { return Err(failed("protocol_violation", "missing SQLite connection marker")) }
+        if seed && id != 42 { return Err(failed("protocol_violation", "SQLite connection marker was not set")) }
+        return Ok(id)
+    }) catch |error| { Err(sqlite_pool_failure(error)) }
+}
+
+fn sqlite_pool_value(config: SqliteConfig, op: String, step: String) -> Result[String, Observation] {
+    let timeout = get_int(step, "acquire_timeout_ms") orelse 0
+    let pool = SqlitePool.open_with_timeout(config, 1, timeout) catch |error| { return Err(sqlite_pool_failure(error)) }
+    defer { pool.destroy() catch |_| {} }
+    let adapter = TckPool[SqlitePool, SqliteLease, SqliteError] {
+        pool: pool, acquire: |p| p.acquire_writer(), release: |p, lease| p.release_writer(lease),
+        discard: |p, lease| p.discard_writer(lease), stats: |p| p.stats().writer, failure: sqlite_pool_failure,
+    }
+    if op == "sqlite.pool_wait" {
+        return pool_wait[SqlitePool, SqliteLease, SqliteError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+    }
+    return pool_lease_cycle[SqlitePool, SqliteLease, SqliteError](adapter, sqlite_pool_identity)
 }

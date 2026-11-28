@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 )
 
@@ -130,6 +132,17 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 	mode := pgx.QueryExecModeSimpleProtocol
 	sql := step.SQL
 	switch step.Op {
+	case "pg.pool_wait", "pg.pool_lease_cycle":
+		config := s.conn.Config()
+		config.DialFunc = (&net.Dialer{}).DialContext
+		config.OnNotification = nil
+		db := contract.SingleConnectionPool(stdlib.OpenDB(*config))
+		defer db.Close()
+		if step.Op == "pg.pool_wait" {
+			return nil, contract.PoolWait(ctx, db, step)
+		}
+		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT pg_backend_pid()", "")
+
 	case "pg.query", "pg.exec":
 	case "pg.query_params", "pg.exec_params":
 		mode = pgx.QueryExecModeExec
