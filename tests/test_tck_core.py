@@ -141,6 +141,50 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(key.startswith("${namespace}:") for key in keys({"steps": fixture.steps})))
 
 
+class ScenarioStepSchemaTests(unittest.TestCase):
+    NEW_STEPS = (
+        {"id": "step", "op": "sqlite.backup_to", "checks": ["PRAGMA integrity_check"]},
+        {"id": "step", "op": "sqlite.backup_sidecar_guard", "sidecar": "wal"},
+        {
+            "id": "step", "op": "sqlite.blob_io", "table": "items", "column": "payload",
+            "rowid": 1, "writes": [{"offset": 0, "value_b64": ""}],
+            "reads": [{"offset": 0, "length": 0}],
+        },
+        {"id": "step", "op": "mysql.stream_query", "sql": "SELECT 1"},
+        {"id": "step", "op": "sqlite.stmt_stream", "sql": "SELECT 1"},
+        {"id": "step", "op": "pg.copy_from", "sql": "COPY items FROM STDIN", "chunks": []},
+        {"id": "step", "op": "pg.copy_to", "sql": "COPY items TO STDOUT"},
+        {"id": "step", "op": "mysql.pool_recycle", "dirty_sql": ["ROLLBACK"], "sql": "SELECT 1"},
+        {"id": "step", "op": "pg.pool_recycle", "dirty_sql": ["ROLLBACK"], "sql": "SELECT 1"},
+        {"id": "step", "op": "pg.pool_wait", "acquire_timeout_ms": 60},
+        {"id": "step", "op": "pg.pool_lease_cycle"},
+    )
+
+    def validate_step(self, step):
+        validate({
+            "schema_version": "1.0",
+            "id": "pg.schema_cancel_after.01",
+            "description": "Validate a new step definition",
+            "protocol": "pg",
+            "tier": "l1",
+            "driver_maturity": "active",
+            "fixture": {"kind": "twin", "twin_id": "pg.test"},
+            "runners": ["keel"],
+            "steps": [step],
+        }, "scenario")
+
+    def test_new_steps_accept_cancel_after_ms(self):
+        for step in self.NEW_STEPS:
+            with self.subTest(op=step["op"]):
+                self.validate_step(step | {"cancel_after_ms": 1})
+
+    def test_new_steps_reject_nonpositive_cancel_after_ms(self):
+        for step in self.NEW_STEPS:
+            for value in (0, -1):
+                with self.subTest(op=step["op"], value=value), self.assertRaises(SchemaError):
+                    self.validate_step(step | {"cancel_after_ms": value})
+
+
 class PackageRootTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())

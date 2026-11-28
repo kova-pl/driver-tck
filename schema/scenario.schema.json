@@ -427,6 +427,10 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "cancel_after_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
     "step": {
       "oneOf": [
         {
@@ -451,6 +455,9 @@
                 "type": "string",
                 "minLength": 1
               }
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -475,6 +482,9 @@
                 "wal",
                 "journal"
               ]
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -558,6 +568,9 @@
                 },
                 "additionalProperties": false
               }
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -584,6 +597,9 @@
             "row_limit": {
               "type": "integer",
               "minimum": 1
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -610,6 +626,9 @@
             "reset_after_rows": {
               "type": "integer",
               "minimum": 1
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -639,6 +658,9 @@
               "items": {
                 "type": "string"
               }
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -661,6 +683,9 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -695,6 +720,9 @@
             "sql": {
               "type": "string",
               "minLength": 1
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -735,6 +763,9 @@
             },
             "payload": {
               "type": "string"
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -765,6 +796,9 @@
             },
             "cancel_waiter": {
               "type": "boolean"
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -786,6 +820,9 @@
                 "mysql.pool_lease_cycle",
                 "sqlite.pool_lease_cycle"
               ]
+            },
+            "cancel_after_ms": {
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
