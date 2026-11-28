@@ -14,7 +14,7 @@ BUILTIN_RUNNER = ROOT / "runners/keel/src/main.keel"
 ACTIVE_KEEL_DRIVERS = PROTOCOLS
 OPTIONAL_DRIVERS = ("mysql", "kafka", "sqlite")
 PACKAGE_NAMESPACES = ("std", "x")
-SQL_DRIVERS = {"x.pg", "x.mysql", "x.sqlite"}
+SQL_DRIVERS = {"x.pg", "x.redis", "x.mysql", "x.sqlite"}
 DRIVER_DECLARATION = re.compile(r"^((?:import|package) )((?:std|x)\.(pg|redis|mysql|kafka|sqlite))\b", re.MULTILINE)
 
 

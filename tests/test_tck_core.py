@@ -205,6 +205,14 @@ class PackageRootTests(unittest.TestCase):
         (self.keel_data_root / "x/sql/sql.keel").unlink()
         self.assertEqual(target.missing_packages(), ["x.pg", "x.sql"])
 
+    def test_redis_only_split_target_requires_sql_dependency(self):
+        self.add_package(self.keel_data_root, "x", "redis")
+        self.use_binding(driver_packages={"redis": "x.redis"})
+        target = resolve_target("keel-data")
+        self.assertEqual(target.missing_packages(), ["x.sql"])
+        self.add_package(self.keel_data_root, "x", "sql")
+        self.assertEqual(target.missing_packages(), [])
+
     def test_explicit_package_roots_take_precedence(self):
         self.use_binding(package_roots={"std": "${keel_root}/stdlib", "x": "custom/x"})
         self.assertEqual(resolve_target("keel-data").resolved_package_roots, {
