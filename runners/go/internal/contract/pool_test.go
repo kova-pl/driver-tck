@@ -164,6 +164,23 @@ func TestExecutePoolWaitDeadlineOrdering(t *testing.T) {
 	}
 }
 
+func TestPoolWaitRejectsTimeoutWithoutQueuing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// With capacity available, acquisition times out in Connect without queuing.
+		db := SingleConnectionPool(sql.OpenDB(deadlinePoolConnector{}))
+		defer db.Close()
+
+		step := Step{Op: "pg.pool_wait", AcquireTimeoutMS: 20}
+		err := waitForPoolLease(context.Background(), db, step)
+		if category, _ := CommonError(err); category != ProtocolViolation || err.Error() != "pool waiter did not queue" {
+			t.Fatalf("pool wait error = %v (%s), want protocol_violation for missing queue entry", err, category)
+		}
+		if stats := db.Stats(); stats.WaitCount != 0 || stats.InUse != 0 {
+			t.Fatalf("expected no queued acquisitions or remaining leases: %+v", stats)
+		}
+	})
+}
+
 type delayedPoolWaitSession struct{ *poolWaitSession }
 
 func (s delayedPoolWaitSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {

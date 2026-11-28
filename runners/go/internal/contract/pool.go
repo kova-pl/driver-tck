@@ -45,6 +45,7 @@ type poolLeaseResult struct {
 	err     error
 	elapsed time.Duration
 	cause   error
+	queued  bool
 }
 
 func (res poolLeaseResult) failure(timeoutMS int) error {
@@ -53,6 +54,9 @@ func (res poolLeaseResult) failure(timeoutMS int) error {
 		_ = res.conn.Close()
 		return Failure(ProtocolViolation, "full pool granted an additional connection")
 	case errors.Is(res.cause, errAcquireTimeout):
+		if !res.queued {
+			return Failure(ProtocolViolation, "pool waiter did not queue")
+		}
 		if res.elapsed < minimumPoolWait(timeoutMS) {
 			return Failure(ProtocolViolation, fmt.Sprintf(
 				"full pool timed out after %dms, before the configured %dms wait deadline",
@@ -68,27 +72,31 @@ func (res poolLeaseResult) failure(timeoutMS int) error {
 }
 
 func waitForPoolLease(ctx context.Context, db *sql.DB, step Step) error {
-	startWaitCount := db.Stats().WaitCount
+	beforeWaitCount := db.Stats().WaitCount
 	result := make(chan poolLeaseResult, 1)
-	started := time.Now()
-	waitCtx, cancel := context.WithTimeoutCause(ctx, time.Duration(step.AcquireTimeoutMS)*time.Millisecond, errAcquireTimeout)
-	defer cancel()
+	waitParent, cancelWaiter := context.WithCancel(ctx)
+	defer cancelWaiter()
 	go func() {
+		waitCtx, cancel := context.WithTimeoutCause(waitParent, time.Duration(step.AcquireTimeoutMS)*time.Millisecond, errAcquireTimeout)
+		defer cancel()
+		started := time.Now()
 		conn, err := db.Conn(waitCtx)
-		cause := context.Cause(waitCtx)
-		result <- poolLeaseResult{conn: conn, err: err, elapsed: time.Since(started), cause: cause}
+		result <- poolLeaseResult{
+			conn: conn, err: err, elapsed: time.Since(started), cause: context.Cause(waitCtx),
+			queued: db.Stats().WaitCount > beforeWaitCount,
+		}
 	}()
 	if step.CancelWaiter {
 		timer := time.NewTicker(time.Millisecond)
 		defer timer.Stop()
-		for db.Stats().WaitCount == startWaitCount {
+		for db.Stats().WaitCount == beforeWaitCount {
 			select {
 			case <-timer.C:
 			case res := <-result:
 				return res.failure(step.AcquireTimeoutMS)
 			}
 		}
-		cancel()
+		cancelWaiter()
 	}
 	return (<-result).failure(step.AcquireTimeoutMS)
 }
