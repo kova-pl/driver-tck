@@ -14,12 +14,16 @@ steps:
   - {id: connect, op: connect}
   - id: reject_write
     op: sqlite.pool_recycle
-    dirty_sql: [CREATE TABLE blocked (id INTEGER PRIMARY KEY)]
+    dirty_sql: [PRAGMA query_only = OFF, CREATE TABLE blocked (id INTEGER PRIMARY KEY)]
     sql: SELECT 1
   - id: query_only
     op: sqlite.pool_recycle
     dirty_sql: [PRAGMA query_only = OFF]
     sql: PRAGMA query_only
+  - id: reject_write_after_recycle
+    op: sqlite.pool_recycle
+    dirty_sql: [PRAGMA query_only = OFF]
+    sql: PRAGMA query_only = OFF; CREATE TABLE blocked (id INTEGER PRIMARY KEY)
   - id: busy_timeout
     op: sqlite.pool_recycle
     dirty_sql: [PRAGMA busy_timeout = 0]
@@ -28,10 +32,11 @@ steps:
   - {id: sentinel, op: sqlite.sentinel}
   - {id: close, op: close}
 expected:
-  - {id: reject_write, outcome: err, error_category: server_rejected, conn_alive_after: true}
+  - {id: reject_write, outcome: err, error_category: server_rejected, protocol_code: '8', conn_alive_after: true}
   - id: query_only
     conn_alive_after: true
     value: {kind: rows, command_tag: '', affected_rows: 0, columns: [query_only], rows: [[{kind: int, val: 1}]]}
+  - {id: reject_write_after_recycle, outcome: err, error_category: server_rejected, protocol_code: '8', conn_alive_after: true}
   - id: busy_timeout
     conn_alive_after: true
     value: {kind: rows, command_tag: '', affected_rows: 0, columns: [timeout], rows: [[{kind: int, val: 125}]]}

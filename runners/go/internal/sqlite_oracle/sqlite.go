@@ -32,19 +32,22 @@ func New(target contract.Target) *Session {
 }
 
 func (s *Session) dsn() (string, error) {
-	dsn := s.target.Database
-	if dsn != ":memory:" {
-		path, err := filepath.Abs(dsn)
-		if err != nil {
-			return "", err
-		}
-		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	if s.target.Database == ":memory:" {
 		if s.target.ReadOnly {
-			uri.RawQuery = "mode=ro"
+			// Keep the database private and enforce read-only access even with query_only disabled.
+			return "file::memory:?mode=ro&cache=private", nil
 		}
-		dsn = uri.String()
+		return ":memory:", nil
 	}
-	return dsn, nil
+	path, err := filepath.Abs(s.target.Database)
+	if err != nil {
+		return "", err
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	if s.target.ReadOnly {
+		uri.RawQuery = "mode=ro"
+	}
+	return uri.String(), nil
 }
 
 func (s *Session) poolDSN(recycle bool) (string, error) {
@@ -52,8 +55,7 @@ func (s *Session) poolDSN(recycle bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	memory := dsn == ":memory:"
-	if memory {
+	if dsn == ":memory:" {
 		dsn = "file::memory:"
 	}
 	uri, err := url.Parse(dsn)
@@ -67,7 +69,7 @@ func (s *Session) poolDSN(recycle bool) (string, error) {
 	if recycle {
 		options.Add("_pragma", "foreign_keys(1)")
 	}
-	if memory && s.target.ReadOnly {
+	if s.target.ReadOnly && s.target.Database == ":memory:" {
 		options.Add("_pragma", "query_only(1)")
 	}
 	uri.RawQuery = options.Encode()
@@ -96,7 +98,7 @@ func (s *Session) Connect(ctx context.Context) (err error) {
 	if _, err := s.conn.ExecContext(ctx, "PRAGMA busy_timeout = "+strconv.Itoa(s.target.BusyTimeoutMS)); err != nil {
 		return err
 	}
-	if s.target.ReadOnly && dsn == ":memory:" {
+	if s.target.ReadOnly && s.target.Database == ":memory:" {
 		if _, err := s.conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
 			return err
 		}

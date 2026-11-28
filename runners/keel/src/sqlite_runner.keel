@@ -107,8 +107,9 @@ pub fn open_sqlite(target: Target, target_doc: String) -> Result[SqliteSession, 
     // The request identifies a filesystem path. Prevent a relative path
     // beginning with file: from becoming a SQLite URI.
     let path = if starts_with(target.database, "file:") { "./" ++ target.database } else { target.database }
+    // SQLITE_OPEN_READONLY also protects :memory: when SQL disables query_only.
     let config = SqliteConfig {
-        path: path, read_only: read_only && !memory, create: true, wal: false,
+        path: path, read_only: read_only, create: !read_only, wal: false,
         busy_timeout_ms: timeout, foreign_keys: get_bool(target_doc, "foreign_keys") orelse false,
     }
     let db = SqliteDb.open_with_config(config) catch |error| { return Err(sqlite_failure(error)) }
