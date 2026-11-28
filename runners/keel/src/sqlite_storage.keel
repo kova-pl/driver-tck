@@ -52,6 +52,18 @@ fn sqlite_backup_run(source: SqliteDb, path: String, step: String, resources: Re
     return Ok("{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}")
 }
 
+fn sqlite_backup_marker_matches(fs: OsFs, path: String, marker: String) -> bool {
+    if !fs.is_file(path) { return false }
+    let expected = ByteString.from_str(marker)
+    let actual = fs.read_bytes(path, expected.len()) catch |_| { return false }
+    defer actual.destroy()
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        if actual.at(i) != expected.at(i) { return false }
+    }
+    return true
+}
+
 fn sqlite_backup_guard(db: SqliteDb, fs: OsFs, file: String, path: String,
                        sidecar: String) -> Result[String, Observation] {
     if sidecar != "wal" && sidecar != "journal" {
@@ -64,9 +76,8 @@ fn sqlite_backup_guard(db: SqliteDb, fs: OsFs, file: String, path: String,
     fs.write_atomic(file, destination_marker) catch |_| { return Err(io_error) }
     fs.write_atomic(recovery, sidecar_marker) catch |_| { return Err(io_error) }
     db.backup_to(path) catch |error| {
-        let original = fs.read_to_string(file, 1024) catch |_| { return Err(io_error) }
-        let sidecar_contents = fs.read_to_string(recovery, 1024) catch |_| { return Err(io_error) }
-        if original != destination_marker || sidecar_contents != sidecar_marker {
+        if !sqlite_backup_marker_matches(fs, file, destination_marker) ||
+            !sqlite_backup_marker_matches(fs, recovery, sidecar_marker) {
             return Err(failed("protocol_violation", "SQLite backup changed protected destination files"))
         }
         let mut obs = sqlite_failure(error)
@@ -104,7 +115,9 @@ pub fn sqlite_backup_value(db: SqliteDb, source: String, step: String,
             if error != FsErr.NotFound { cleaned = false }
         }
     }
-    if !cleaned { return Err(failed("transport_error", "cannot remove SQLite backup files")) }
+    if !cleaned && outcome.category != "protocol_violation" {
+        return Err(failed("transport_error", "cannot remove SQLite backup files"))
+    }
     if outcome.category != "none" { return Err(outcome) }
     return Ok(outcome.value)
 }
