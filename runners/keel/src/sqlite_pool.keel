@@ -3,20 +3,20 @@ package keel_tck_runner
 import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, RecycleAction, SqlConnPool, sql_pool_open, sql_pool_with_conn}
 import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteLease, SqlitePool}
 
-type SqliteMemoryPool = SqlConnPool[SqliteDb, SqliteError]
+type SqliteSinglePool = SqlConnPool[SqliteDb, SqliteError]
 
-pub struct SqliteMemoryPoolManager {
+pub struct SqliteSinglePoolManager {
     config: SqliteConfig,
-    read_only: bool,
+    read_only_memory: bool,
 }
 
-impl ConnManager for SqliteMemoryPoolManager {
+impl ConnManager for SqliteSinglePoolManager {
     type Connection = SqliteDb
     type Error = SqliteError
 
     pub fn connect(self) -> Result[SqliteDb, SqliteError] {
         let db = try SqliteDb.open_with_config(self.config)
-        if self.read_only {
+        if self.read_only_memory {
             db.exec("PRAGMA query_only = ON") catch |error| {
                 db.close() catch |_| {}
                 return Err(error)
@@ -33,7 +33,7 @@ impl ConnManager for SqliteMemoryPoolManager {
         db.set_busy_timeout(self.config.busy_timeout_ms) catch |_| { return RecycleAction.Discard }
         db.exec(if self.config.foreign_keys { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" })
             catch |_| { return RecycleAction.Discard }
-        db.exec(if self.read_only { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" })
+        db.exec(if self.read_only_memory { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" })
             catch |_| { return RecycleAction.Discard }
         return RecycleAction.Keep
     }
@@ -42,62 +42,63 @@ impl ConnManager for SqliteMemoryPoolManager {
 }
 
 enum SqliteRunnerPool {
-    File(SqlitePool),
-    Memory(SqliteMemoryPool),
+    WritableFile(SqlitePool),
+    Single(SqliteSinglePool),
 }
 
 impl SqliteRunnerPool {
     fn open(config: SqliteConfig, read_only_memory: bool, timeout: i64) -> Result[SqliteRunnerPool, PoolErr[SqliteError]] {
-        if config.path != ":memory:" {
-            return Ok(SqliteRunnerPool.File(try SqlitePool.open_with_timeout(config, 1, timeout)))
+        if config.path != ":memory:" && !config.read_only {
+            return Ok(SqliteRunnerPool.WritableFile(try SqlitePool.open_with_timeout(config, 1, timeout)))
         }
-        // SqlitePool requires WAL and readers sharing the writer's database.
+        // SqlitePool needs a writable WAL connection. The single-connection pool
+        // keeps the original access mode each time its manager opens a connection.
         let mut options = PoolConfig.create(1)
         options.acquire_timeout_ms = timeout
-        let pool = try sql_pool_open[SqliteDb, SqliteError, SqliteMemoryPoolManager](
-            SqliteMemoryPoolManager { config: config, read_only: read_only_memory }, options)
-        return Ok(SqliteRunnerPool.Memory(pool))
+        let pool = try sql_pool_open[SqliteDb, SqliteError, SqliteSinglePoolManager](
+            SqliteSinglePoolManager { config: config, read_only_memory: read_only_memory }, options)
+        return Ok(SqliteRunnerPool.Single(pool))
     }
 
     fn acquire(self) -> Result[SqliteLease, PoolErr[SqliteError]] {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.acquire_writer(),
-            SqliteRunnerPool.Memory(pool) => pool.acquire(),
+            SqliteRunnerPool.WritableFile(pool) => pool.acquire_writer(),
+            SqliteRunnerPool.Single(pool) => pool.acquire(),
         }
     }
 
     fn with_conn[R](self, lease: SqliteLease, use_db: fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.with_writer[R](lease, use_db),
-            SqliteRunnerPool.Memory(pool) => sql_pool_with_conn[SqliteDb, SqliteError, R](pool, lease, use_db),
+            SqliteRunnerPool.WritableFile(pool) => pool.with_writer[R](lease, use_db),
+            SqliteRunnerPool.Single(pool) => sql_pool_with_conn[SqliteDb, SqliteError, R](pool, lease, use_db),
         }
     }
 
     fn release(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.release_writer(lease),
-            SqliteRunnerPool.Memory(pool) => pool.release(lease),
+            SqliteRunnerPool.WritableFile(pool) => pool.release_writer(lease),
+            SqliteRunnerPool.Single(pool) => pool.release(lease),
         }
     }
 
     fn discard(self, lease: SqliteLease) -> Result[void, PoolErr[SqliteError]] {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.discard_writer(lease),
-            SqliteRunnerPool.Memory(pool) => pool.discard(lease),
+            SqliteRunnerPool.WritableFile(pool) => pool.discard_writer(lease),
+            SqliteRunnerPool.Single(pool) => pool.discard(lease),
         }
     }
 
     fn stats(self) -> PoolStats {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.stats().writer,
-            SqliteRunnerPool.Memory(pool) => pool.stats(),
+            SqliteRunnerPool.WritableFile(pool) => pool.stats().writer,
+            SqliteRunnerPool.Single(pool) => pool.stats(),
         }
     }
 
     fn destroy(self) -> Result[void, PoolErr[SqliteError]] {
         return match self {
-            SqliteRunnerPool.File(pool) => pool.destroy(),
-            SqliteRunnerPool.Memory(pool) => pool.destroy(),
+            SqliteRunnerPool.WritableFile(pool) => pool.destroy(),
+            SqliteRunnerPool.Single(pool) => pool.destroy(),
         }
     }
 }

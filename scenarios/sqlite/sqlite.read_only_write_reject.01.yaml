@@ -1,6 +1,6 @@
 schema_version: "1.0"
 id: sqlite.read_only_write_reject.01
-description: Reject a write with SQLITE_READONLY and read and run a sentinel on the same connection.
+description: Reject writes on the main connection and pooled leases, then verify the file remains readable and unchanged.
 protocol: sqlite
 tier: l1
 driver_maturity: active
@@ -15,12 +15,26 @@ runners: [keel, go]
 steps:
   - {id: connect, op: connect}
   - {id: write, op: sqlite.exec, sql: 'INSERT INTO items VALUES (2, ''invalid'')'}
+  - id: pooled_write
+    op: sqlite.pool_recycle
+    dirty_sql: [PRAGMA query_only = OFF, CREATE TABLE blocked (id INTEGER PRIMARY KEY)]
+    sql: SELECT 1
+  - id: pooled_read
+    op: sqlite.pool_recycle
+    dirty_sql: [BEGIN]
+    sql: SELECT value FROM items WHERE id = 1
+  - {id: lease_cycle, op: sqlite.pool_lease_cycle}
   - {id: read, op: sqlite.query, sql: 'SELECT id, value FROM items ORDER BY id'}
+  - {id: schema_unchanged, op: sqlite.query, sql: 'SELECT name FROM sqlite_schema WHERE name = ''blocked'''}
   - {id: sentinel, op: sqlite.sentinel, token: keel_sync_ok}
   - {id: close, op: close}
 expected:
   - {id: write, outcome: err, error_category: server_rejected, protocol_code: '8', conn_alive_after: true, tx_status: idle}
+  - {id: pooled_write, outcome: err, error_category: server_rejected, protocol_code: '8', conn_alive_after: true}
+  - {id: pooled_read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [value], rows: [[{kind: text, val: before}]]}}
+  - {id: lease_cycle, outcome: ok, value: {kind: void}, conn_alive_after: true}
   - {id: read, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id, value], rows: [[{kind: int, val: 1}, {kind: text, val: before}]]}}
+  - {id: schema_unchanged, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [name], rows: []}}
   - id: sentinel
     conn_alive_after: true
     value:
