@@ -90,9 +90,11 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         return Err(pool_unexpected("cannot spawn pool waiter"))
     }
 
+    let mut cancel_issued_ns = 0
     if cancel_waiter {
         while monotonic_now_ns() < deadline {
             if stats(pool).waiting > 0 {
+                cancel_issued_ns = monotonic_now_ns()
                 scope.cancel()
                 break
             }
@@ -132,7 +134,10 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             failure.preserve_category = !step_expired
         },
         PoolErr[E].Canceled => {
-            failure.preserve_category = !step_expired
+            // The waiter can publish its result after a timely explicit cancellation.
+            let cancelled_before_deadline = cancel_issued_ns > 0 &&
+                (step_deadline == 0 || cancel_issued_ns < step_deadline)
+            failure.preserve_category = !step_expired || cancelled_before_deadline
         },
         _ => {},
     }
