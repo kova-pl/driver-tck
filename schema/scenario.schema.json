@@ -429,7 +429,8 @@
   "$defs": {
     "cancel_after_ms": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 9223372036854
     },
     "step": {
       "oneOf": [
@@ -842,8 +843,7 @@
               "const": "connect"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -863,8 +863,7 @@
               "const": "close"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -884,8 +883,7 @@
               "const": "pg.begin"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -905,8 +903,7 @@
               "const": "pg.commit"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -926,8 +923,7 @@
               "const": "pg.rollback"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -947,8 +943,7 @@
               "const": "redis.ping"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -968,8 +963,7 @@
               "const": "redis.take_pushes"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -989,8 +983,7 @@
               "const": "mysql.begin"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1010,8 +1003,7 @@
               "const": "mysql.commit"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1031,8 +1023,7 @@
               "const": "mysql.rollback"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1106,8 +1097,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1131,8 +1121,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1157,8 +1146,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1183,8 +1171,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1207,8 +1194,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1233,8 +1219,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1259,8 +1244,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1283,8 +1267,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1348,8 +1331,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1413,8 +1395,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1515,8 +1496,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1614,8 +1594,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1642,8 +1621,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1670,8 +1648,7 @@
               ]
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1704,8 +1681,7 @@
               "contentEncoding": "base64"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1730,8 +1706,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1756,8 +1731,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1782,8 +1756,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1808,8 +1781,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1842,8 +1814,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1872,8 +1843,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -1936,8 +1906,7 @@
               "minItems": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2004,8 +1973,7 @@
               "minItems": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2028,8 +1996,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2122,8 +2089,7 @@
               ]
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2161,8 +2127,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2193,8 +2158,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2218,8 +2182,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2271,8 +2234,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2300,8 +2262,7 @@
               "minimum": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2325,8 +2286,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2350,8 +2310,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2375,8 +2334,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2452,8 +2410,7 @@
               "minItems": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2477,8 +2434,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2505,8 +2461,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2526,8 +2481,7 @@
               "const": "redis.multi"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2547,8 +2501,7 @@
               "const": "redis.exec"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2568,8 +2521,7 @@
               "const": "redis.discard"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2597,8 +2549,7 @@
               "minItems": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2630,8 +2581,7 @@
               "minimum": 0
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2702,8 +2652,7 @@
               "minItems": 0
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2727,8 +2676,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2752,8 +2700,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2853,8 +2800,7 @@
               "minimum": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2892,8 +2838,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2918,8 +2863,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2944,8 +2888,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -2977,8 +2920,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3010,8 +2952,7 @@
               }
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3047,8 +2988,7 @@
               "minimum": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3068,8 +3008,7 @@
               "const": "sqlite.begin"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3089,8 +3028,7 @@
               "const": "sqlite.begin_immediate"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3110,8 +3048,7 @@
               "const": "sqlite.commit"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3131,8 +3068,7 @@
               "const": "sqlite.rollback"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3157,8 +3093,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3183,8 +3118,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3209,8 +3143,7 @@
               "minLength": 1
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false
@@ -3233,8 +3166,7 @@
               "type": "string"
             },
             "cancel_after_ms": {
-              "type": "integer",
-              "minimum": 1
+              "$ref": "#/$defs/cancel_after_ms"
             }
           },
           "additionalProperties": false

@@ -184,6 +184,13 @@ class ScenarioStepSchemaTests(unittest.TestCase):
                 with self.subTest(op=step["op"], value=value), self.assertRaises(SchemaError):
                     self.validate_step(step | {"cancel_after_ms": value})
 
+    def test_steps_enforce_cancel_after_ms_limit(self):
+        for step in (*self.NEW_STEPS, {"id": "step", "op": "connect"}):
+            with self.subTest(op=step["op"]):
+                self.validate_step(step | {"cancel_after_ms": 9223372036854})
+                with self.assertRaises(SchemaError):
+                    self.validate_step(step | {"cancel_after_ms": 9223372036855})
+
 
 class PackageRootTests(unittest.TestCase):
     def setUp(self):
