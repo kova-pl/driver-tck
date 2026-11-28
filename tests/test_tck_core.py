@@ -141,6 +141,94 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(all(key.startswith("${namespace}:") for key in keys({"steps": fixture.steps})))
 
 
+class PackageRootTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.directory = Path(directory)
+        self.keel_root = self.directory / "keel"
+        self.keel_data_root = self.directory / "keel-data"
+        config = ROOT / "tck.targets.json"
+        self.enterContext(patch.dict(os.environ, {
+            "TCK_KEEL_ROOT": str(self.keel_root),
+            "TCK_KEEL_DATA_ROOT": str(self.keel_data_root),
+            "TCK_TARGETS_FILE": str(config),
+        }))
+        self.document = json.loads(config.read_text(encoding="utf-8"))
+
+    def add_package(self, checkout, namespace, name):
+        package = checkout / namespace / name
+        package.mkdir(parents=True)
+        (package / f"{name}.keel").touch()
+
+    def populate_packages(self):
+        self.add_package(self.keel_root, "std", "http")
+        for package in ("pg", "redis", "mysql", "kafka", "sqlite", "sql"):
+            self.add_package(self.keel_data_root, "x", package)
+
+    def use_binding(self, **options):
+        config = self.directory / "tck.targets.json"
+        self.document["targets"]["keel-data"].update(options)
+        config.write_text(json.dumps(self.document), encoding="utf-8")
+        os.environ["TCK_TARGETS_FILE"] = str(config)
+
+    def test_keel_data_defaults_and_override(self):
+        with patch.dict(os.environ, clear=True):
+            default = resolve_target("keel-data")
+            legacy = resolve_target("keel-x")
+        self.assertEqual(default.keel_root, Path("/Users/jihuayu/code/keel").resolve())
+        self.assertEqual(default.keel_data_root, Path("/Users/jihuayu/code/keel-data").resolve())
+        self.assertEqual(default.driver_packages, legacy.driver_packages)
+        self.assertEqual(legacy.resolved_package_roots["x"], legacy.keel_root / "x")
+        overridden = resolve_target("keel-data")
+        self.assertEqual(overridden.keel_data_root, self.keel_data_root)
+        self.assertEqual(overridden.resolved_package_roots, {
+            "std": self.keel_root / "std", "x": self.keel_data_root / "x",
+        })
+
+    def test_stage_and_check_split_runner_packages(self):
+        self.populate_packages()
+        target = resolve_target("keel-data")
+        self.assertEqual(target.missing_packages(), [])
+        stage = self.directory / "stage"
+        stage.mkdir()
+        self.assertEqual(target.stage_keel_runner(stage), stage / "src/main.keel")
+        self.assertEqual((stage / "std").readlink(), self.keel_root / "std")
+        self.assertEqual((stage / "x").readlink(), self.keel_data_root / "x")
+
+    def test_missing_split_driver_and_sql_dependency(self):
+        self.populate_packages()
+        self.add_package(self.keel_root, "x", "pg")
+        self.add_package(self.keel_root, "x", "sql")
+        (self.keel_data_root / "x/pg/pg.keel").unlink()
+        target = resolve_target("keel-data")
+        self.assertEqual(target.missing_packages(), ["x.pg"])
+        (self.keel_data_root / "x/sql/sql.keel").unlink()
+        self.assertEqual(target.missing_packages(), ["x.pg", "x.sql"])
+
+    def test_explicit_package_roots_take_precedence(self):
+        self.use_binding(package_roots={"std": "${keel_root}/stdlib", "x": "custom/x"})
+        self.assertEqual(resolve_target("keel-data").resolved_package_roots, {
+            "std": self.keel_root / "stdlib", "x": self.directory / "custom/x",
+        })
+        self.use_binding(package_roots={"x": "${keel_data_root}/x"})
+        self.populate_packages()
+        (self.keel_data_root / "x/sql/sql.keel").unlink()
+        self.assertEqual(resolve_target("keel-data").missing_packages(), ["x.sql"])
+
+    def test_invalid_package_root_bindings_raise_schema_error(self):
+        original = deepcopy(self.document)
+        for key, value in (
+            ("keel_data_root", None), ("keel_data_root", " "), ("keel_data_root", []),
+            ("package_roots", None), ("package_roots", {"other": "/tmp"}),
+            ("package_roots", {"std": 42}), ("package_roots", {"x": ""}),
+        ):
+            with self.subTest(key=key, value=value):
+                self.document = deepcopy(original)
+                self.use_binding(**{key: value})
+                with self.assertRaisesRegex(SchemaError, key):
+                    resolve_target("keel-data")
+
+
 class DiffTests(unittest.TestCase):
     def setUp(self):
         self.scenario = next(item for item in load_scenarios() if item.id == "pg.extended_error_recovery.01")
