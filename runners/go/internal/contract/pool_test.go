@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"testing"
+	"time"
 )
 
 type failingPoolConnector struct{ err error }
@@ -13,13 +14,20 @@ type failingPoolConnector struct{ err error }
 func (c failingPoolConnector) Connect(context.Context) (driver.Conn, error) { return nil, c.err }
 func (c failingPoolConnector) Driver() driver.Driver                        { return nil }
 
-type deadlinePoolConnector struct{}
+type deadlinePoolConnector struct{ err error }
 
-func (deadlinePoolConnector) Connect(ctx context.Context) (driver.Conn, error) {
+func (c deadlinePoolConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	<-ctx.Done()
+	if c.err != nil {
+		return nil, c.err
+	}
 	return nil, ctx.Err()
 }
 func (deadlinePoolConnector) Driver() driver.Driver { return nil }
+
+type poolDBError struct{ category, code string }
+
+func (e *poolDBError) Error() string { return "database rejected the connection: " + e.code }
 
 type idlePoolConnector struct{}
 
@@ -43,6 +51,10 @@ func (*poolWaitSession) Close(context.Context) error   { return nil }
 func (*poolWaitSession) Alive() bool                   { return true }
 func (*poolWaitSession) TxStatus() string              { return "none" }
 func (*poolWaitSession) Classify(err error) (string, string) {
+	var dbErr *poolDBError
+	if errors.As(err, &dbErr) {
+		return dbErr.category, dbErr.code
+	}
 	return CommonError(err)
 }
 func (s *poolWaitSession) Execute(ctx context.Context, step Step) (Value, []Value, error) {
@@ -55,11 +67,15 @@ func TestPoolWaitReportsInitialLeaseFailure(t *testing.T) {
 			db := SingleConnectionPool(sql.OpenDB(failingPoolConnector{err: cause}))
 			defer db.Close()
 
-			err := PoolWait(context.Background(), db, Step{AcquireTimeoutMS: 60})
-			if category, _ := CommonError(err); category != TransportError {
-				t.Fatalf("initial lease failure classified as %q: %v", category, err)
+			step := Step{Op: "pg.pool_wait", AcquireTimeoutMS: 60}
+			if err := PoolWait(context.Background(), db, step); !errors.Is(err, cause) {
+				t.Fatalf("initial lease failure = %v, want wrapped %v", err, cause)
 			}
-			if got, want := err.Error(), "pool contention setup failed to acquire initial lease: "+cause.Error(); got != want {
+			obs := observe(context.Background(), time.Second, &poolWaitSession{db: db}, step)
+			if obs.ErrorCategory != TransportError || obs.ProtocolCode != "" {
+				t.Fatalf("initial lease failure = %+v, want transport_error without a protocol code", obs)
+			}
+			if got, want := obs.ErrorMessage, "pool contention setup failed to acquire initial lease: "+cause.Error(); got != want {
 				t.Errorf("error = %q, want %q", got, want)
 			}
 		})
@@ -91,6 +107,24 @@ func TestExecutePreservesInitialLeaseFailureAtStepDeadline(t *testing.T) {
 	wantPrefix := "pool contention setup failed to acquire initial lease:"
 	if len(observation.ErrorMessage) < len(wantPrefix) || observation.ErrorMessage[:len(wantPrefix)] != wantPrefix {
 		t.Fatalf("error message = %q, want prefix %q", observation.ErrorMessage, wantPrefix)
+	}
+}
+
+func TestObservePreservesTypedPoolSetupFailureAfterStepDeadline(t *testing.T) {
+	for _, cause := range []*poolDBError{
+		{category: ServerRejected, code: "53300"},
+		{category: TransportError, code: "08006"},
+	} {
+		t.Run(cause.code, func(t *testing.T) {
+			db := SingleConnectionPool(sql.OpenDB(deadlinePoolConnector{err: cause}))
+			defer db.Close()
+
+			step := Step{ID: "wait", Op: "pg.pool_wait", AcquireTimeoutMS: 60}
+			obs := observe(context.Background(), 20*time.Millisecond, &poolWaitSession{db: db}, step)
+			if obs.ErrorCategory != cause.category || obs.ProtocolCode != cause.code {
+				t.Fatalf("observation = %+v, want %s with code %s", obs, cause.category, cause.code)
+			}
+		})
 	}
 }
 

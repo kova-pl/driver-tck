@@ -29,26 +29,14 @@ const (
 )
 
 type observationError struct {
-	category         string
-	message          string
-	preserveCategory bool
+	category string
+	message  string
 }
 
 func (e observationError) Error() string { return e.message }
 
 func Failure(category, message string) error {
 	return observationError{category: category, message: message}
-}
-
-// SetupFailure marks a step setup failure whose category is authoritative even
-// when the step deadline expires while the failure is being reported.
-func SetupFailure(category, message string) error {
-	return observationError{category: category, message: message, preserveCategory: true}
-}
-
-func PreservesCategory(err error) bool {
-	var observation observationError
-	return errors.As(err, &observation) && observation.preserveCategory
 }
 
 var ErrClosed = Failure(Closed, "connection is closed")

@@ -15,10 +15,18 @@ func SingleConnectionPool(db *sql.DB) *sql.DB {
 	return db
 }
 
+type poolSetupError struct{ cause error }
+
+func (e poolSetupError) Error() string {
+	return "pool contention setup failed to acquire initial lease: " + e.cause.Error()
+}
+
+func (e poolSetupError) Unwrap() error { return e.cause }
+
 func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 	held, err := db.Conn(ctx)
 	if err != nil {
-		return SetupFailure(TransportError, "pool contention setup failed to acquire initial lease: "+err.Error())
+		return poolSetupError{cause: err}
 	}
 	defer held.Close()
 
