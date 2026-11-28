@@ -133,7 +133,7 @@ fn run_step(session: Session, protocol: String, target: Target, target_doc: Stri
         Session.Http(client) => http_step(client, op, step),
         Session.Postgres(slot) => {
             let client = session_load[PgClient](slot)
-            pg_production_step(client, target, op, step) orelse { pg_step(client, op, step, resources) }
+            pg_production_step(client, target, op, step, resources) orelse { pg_step(client, op, step, resources) }
         },
         Session.Redis(client) => redis_step(client, op, step, resources),
         Session.Mysql(client) => mysql_step(client, op, step, resources),

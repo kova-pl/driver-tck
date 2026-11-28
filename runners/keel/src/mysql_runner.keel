@@ -231,7 +231,7 @@ pub fn mysql_session_observation(session: TckMysqlSession, mut obs: Observation)
 
 pub fn mysql_step(session: TckMysqlSession, op: String, step: String, resources: ResourceAudit) -> Observation {
     if !session.client.is_open() { return failed("closed", "connection is closed") }
-    if op == "mysql.pool_wait" || op == "mysql.pool_lease_cycle" {
+    if op == "mysql.pool_wait" || op == "mysql.pool_lease_cycle" || op == "mysql.pool_recycle" {
         let obs = match mysql_pool_value(session.target, op, step) {
             Ok(value) => observed(value),
             Err(error) => error,
@@ -293,6 +293,27 @@ fn mysql_pool_value(target: Target, op: String, step: String) -> Result[String, 
     let adapter = TckPool[MysqlPool, MysqlLease, MysqlError] {
         pool: pool, acquire: |p| p.acquire(), release: |p, lease| p.release(lease),
         discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: mysql_pool_failure,
+    }
+    if op == "mysql.pool_recycle" {
+        return pool_recycle[MysqlPool, MysqlLease, MysqlError, String](adapter,
+            |pool, lease| {
+                return pool.with_conn[Result[void, Observation]](lease, |client| {
+                    return pool_dirty_sql(step, |sql| {
+                        client.exec(sql) catch |error| { return Err(mysql_failure(error)) }
+                        return Ok(void)
+                    })
+                }) catch |error| { Err(mysql_pool_failure(error)) }
+            },
+            |pool, lease| {
+                return pool.with_conn[Result[String, Observation]](lease, |client| {
+                    let rows = client.query(get_text(step, "sql") orelse "") catch |error| {
+                        return Err(mysql_failure(error))
+                    }
+                    defer rows.destroy()
+                    let value = mysql_rows_value(rows) catch |error| { return Err(mysql_failure(error)) }
+                    return Ok(value)
+                }) catch |error| { Err(mysql_pool_failure(error)) }
+            })
     }
     if op == "mysql.pool_wait" {
         return pool_wait[MysqlPool, MysqlLease, MysqlError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)

@@ -135,7 +135,7 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
-	case "mysql.pool_wait", "mysql.pool_lease_cycle":
+	case "mysql.pool_wait", "mysql.pool_lease_cycle", "mysql.pool_recycle":
 		connector, err := s.connector(nil)
 		if err != nil {
 			return nil, nil, err
@@ -144,6 +144,16 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		defer db.Close()
 		if step.Op == "mysql.pool_wait" {
 			return nil, nil, contract.PoolWait(ctx, db, step)
+		}
+		if step.Op == "mysql.pool_recycle" {
+			value, err := contract.PoolRecycle(ctx, db, step.DirtySQL, func(conn *sql.Conn) (contract.Value, error) {
+				rows, err := conn.QueryContext(ctx, step.SQL)
+				if err != nil {
+					return nil, err
+				}
+				return encodeRows(rows)
+			})
+			return value, nil, err
 		}
 		return nil, nil, contract.PoolLeaseCycle(ctx, db, "SELECT CONNECTION_ID()", "")
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":

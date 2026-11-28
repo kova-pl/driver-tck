@@ -106,3 +106,27 @@ func PoolLeaseCycle(ctx context.Context, db *sql.DB, identitySQL string, seedSQL
 	}
 	return nil
 }
+
+// PoolRecycle uses eviction as the oracle's reset policy. Each probe borrows
+// through the same bounded pool after the dirty physical connection closes.
+func PoolRecycle(ctx context.Context, db *sql.DB, commands []string, probe func(*sql.Conn) (Value, error)) (Value, error) {
+	dirty, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer dirty.Close()
+	for _, command := range commands {
+		if _, err := dirty.ExecContext(ctx, command); err != nil {
+			return nil, err
+		}
+	}
+	if err := DiscardPoolConn(dirty); err != nil {
+		return nil, err
+	}
+	clean, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer clean.Close()
+	return probe(clean)
+}

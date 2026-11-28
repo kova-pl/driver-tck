@@ -1,9 +1,11 @@
 package keel_tck_runner
 
+import audit
 import observation
 import request
 import std.pg.{PgClient}
 
-pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String) -> Option[Observation] {
+pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String,
+                          resources: ResourceAudit) -> Option[Observation] {
     return None
 }

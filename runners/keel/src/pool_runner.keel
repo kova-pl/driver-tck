@@ -1,6 +1,8 @@
 package keel_tck_runner
 
 import observation
+import request
+import std.json.{JsonCursor}
 import std.io.{Reactor}
 import std.mem.{UnsafeCell}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
@@ -113,4 +115,29 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
         return Err(pool_unexpected("discard reused the evicted connection"))
     }
     return Ok(void_value())
+}
+
+pub fn pool_dirty_sql(step: String, execute: fn(String) -> Result[void, Observation]) -> Result[void, Observation] {
+    let commands = get_raw(step, "dirty_sql") orelse "[]"
+    let cursor = open_json_array(commands) catch |_| { return Err(pool_unexpected("invalid pool commands")) }
+    while true {
+        let raw = (next_json_array_elem(cursor, commands) catch |_| {
+            return Err(pool_unexpected("invalid pool commands"))
+        }) orelse { return Ok(void) }
+        let sql = JsonCursor.create(raw).read_string() catch |_| { return Err(pool_unexpected("invalid pool command")) }
+        try execute(sql)
+    }
+}
+
+pub fn pool_recycle[P, L, E, R](adapter: TckPool[P, L, E],
+                                  dirty: fn(P, L) -> Result[void, Observation],
+                                  probe: fn(P, L) -> Result[R, Observation]) -> Result[R, Observation] {
+    let pool = adapter.pool
+    let first = adapter.acquire(pool) catch |error| { return Err(adapter.failure(error)) }
+    defer { adapter.discard(pool, first) catch |_| {} }
+    try dirty(pool, first)
+    adapter.release(pool, first) catch |error| { return Err(adapter.failure(error)) }
+    let second = adapter.acquire(pool) catch |error| { return Err(adapter.failure(error)) }
+    defer { adapter.discard(pool, second) catch |_| {} }
+    return probe(pool, second)
 }

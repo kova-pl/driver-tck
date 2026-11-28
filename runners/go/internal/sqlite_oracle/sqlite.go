@@ -176,10 +176,20 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
-	case "sqlite.pool_wait", "sqlite.pool_lease_cycle":
+	case "sqlite.pool_wait", "sqlite.pool_lease_cycle", "sqlite.pool_recycle":
 		dsn, err := s.dsn()
 		if err != nil {
 			return nil, err
+		}
+		if step.Op == "sqlite.pool_recycle" {
+			uri, err := url.Parse(dsn)
+			if err != nil {
+				return nil, err
+			}
+			options := uri.Query()
+			options.Add("_pragma", "foreign_keys(1)")
+			uri.RawQuery = options.Encode()
+			dsn = uri.String()
 		}
 		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
@@ -189,6 +199,11 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		contract.SingleConnectionPool(db)
 		if step.Op == "sqlite.pool_wait" {
 			return nil, contract.PoolWait(ctx, db, step)
+		}
+		if step.Op == "sqlite.pool_recycle" {
+			return contract.PoolRecycle(ctx, db, step.DirtySQL, func(conn *sql.Conn) (contract.Value, error) {
+				return encodeRows(conn.QueryContext(ctx, step.SQL))
+			})
 		}
 		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT last_insert_rowid()",
 			"BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")

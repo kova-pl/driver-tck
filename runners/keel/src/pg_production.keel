@@ -1,5 +1,6 @@
 package keel_tck_runner
 
+import audit
 import observation
 import pg_runner
 import pool_runner
@@ -20,7 +21,8 @@ fn pg_pool_identity(pool: PgPool, lease: PgLease, seed: bool) -> Result[i64, Obs
     }) catch |error| { Err(pg_pool_failure(error)) }
 }
 
-fn pg_pool_value(target: Target, op: String, step: String) -> Result[String, Observation] {
+fn pg_pool_observation(client: PgClient, target: Target, op: String, step: String,
+                       resources: ResourceAudit) -> Result[Observation, Observation] {
     let timeout = get_int(step, "acquire_timeout_ms") orelse 0
     let mut config = PoolConfig.create(1)
     config.acquire_timeout_ms = timeout
@@ -33,19 +35,51 @@ fn pg_pool_value(target: Target, op: String, step: String) -> Result[String, Obs
         pool: pool, acquire: |p| p.acquire(), release: |p, lease| p.release(lease),
         discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: pg_pool_failure,
     }
-    if op == "pg.pool_wait" {
-        return pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+    if op == "pg.pool_recycle" {
+        return pg_pool_recycle(adapter, client, step, resources)
     }
-    return pool_lease_cycle[PgPool, PgLease, PgError](adapter, pg_pool_identity)
+    let value = if op == "pg.pool_wait" {
+        try pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
+    } else {
+        try pool_lease_cycle[PgPool, PgLease, PgError](adapter, pg_pool_identity)
+    }
+    return Ok(pg_observed(client, value))
 }
 
-pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String) -> Option[Observation] {
-    if op != "pg.pool_wait" && op != "pg.pool_lease_cycle" { return None }
-    let result = pg_pool_value(target, op, step)
-    let mut obs = pg_observed(client, void_value())
-    match result {
-        Ok(value) => { obs.value = value },
-        Err(error) => { obs.category = error.category; obs.code = error.code; obs.message = error.message },
+fn pg_pool_recycle(adapter: TckPool[PgPool, PgLease, PgError], notifier: PgClient, step: String,
+                   resources: ResourceAudit) -> Result[Observation, Observation] {
+    return pool_recycle[PgPool, PgLease, PgError, Observation](adapter,
+        |pool, lease| {
+            return pool.with_conn[Result[void, Observation]](lease, |client| {
+                return pool_dirty_sql(step, |sql| {
+                    let rows = client.query(sql) catch |error| { return Err(pg_failure(error)) }
+                    rows.destroy()
+                    return Ok(void)
+                })
+            }) catch |error| { Err(pg_pool_failure(error)) }
+        },
+        |pool, lease| {
+            if get_text(step, "channel") != None {
+                let sent = pg_step(notifier, "pg.notify", step, resources)
+                if sent.category != "none" { return Err(sent) }
+            }
+            return pool.with_conn[Result[Observation, Observation]](lease, |client| {
+                let checked = pg_step(client, "pg.query", step, resources)
+                if checked.category != "none" { return Err(checked) }
+                return Ok(checked)
+            }) catch |error| { Err(pg_pool_failure(error)) }
+        })
+}
+
+pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String,
+                          resources: ResourceAudit) -> Option[Observation] {
+    if op != "pg.pool_wait" && op != "pg.pool_lease_cycle" && op != "pg.pool_recycle" { return None }
+    let obs = pg_pool_observation(client, target, op, step, resources) catch |error| {
+        let mut failure = error
+        let state = pg_observed(client, void_value())
+        failure.alive = client.is_open()
+        failure.tx = if failure.alive { state.tx } else { "none" }
+        failure
     }
     return Some(obs)
 }

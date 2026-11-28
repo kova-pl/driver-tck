@@ -2,6 +2,7 @@ package pg_oracle
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"net"
@@ -132,14 +133,16 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 	mode := pgx.QueryExecModeSimpleProtocol
 	sql := step.SQL
 	switch step.Op {
-	case "pg.pool_wait", "pg.pool_lease_cycle":
+	case "pg.pool_wait", "pg.pool_lease_cycle", "pg.pool_recycle":
 		config := s.conn.Config()
 		config.DialFunc = (&net.Dialer{}).DialContext
-		config.OnNotification = nil
 		db := contract.SingleConnectionPool(stdlib.OpenDB(*config))
 		defer db.Close()
 		if step.Op == "pg.pool_wait" {
 			return nil, contract.PoolWait(ctx, db, step)
+		}
+		if step.Op == "pg.pool_recycle" {
+			return s.poolRecycle(ctx, db, step)
 		}
 		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT pg_backend_pid()", "")
 
@@ -358,4 +361,29 @@ func (s *Session) Classify(err error) (string, string) {
 		}
 	}
 	return contract.CommonError(err)
+}
+
+func (s *Session) poolRecycle(ctx context.Context, db *sql.DB, step contract.Step) (contract.Value, error) {
+	return contract.PoolRecycle(ctx, db, step.DirtySQL, func(borrowed *sql.Conn) (contract.Value, error) {
+		if step.Channel != "" {
+			if _, err := s.execute(ctx, contract.Step{Op: "pg.notify", Channel: step.Channel, Payload: step.Payload}); err != nil {
+				return nil, err
+			}
+		}
+		var value contract.Value
+		err := borrowed.Raw(func(driverConn any) error {
+			conn := driverConn.(*stdlib.Conn).Conn()
+			if conn.PgConn().TxStatus() != 'I' {
+				return contract.Failure(contract.ProtocolViolation, "PostgreSQL borrower retained an open transaction")
+			}
+			rows, err := conn.Query(ctx, step.SQL, pgx.QueryExecModeSimpleProtocol)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			value = encodeRows(rows)
+			return rows.Err()
+		})
+		return value, err
+	})
 }

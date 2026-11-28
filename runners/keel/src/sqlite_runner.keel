@@ -379,7 +379,7 @@ fn sqlite_savepoint_sql(op: String, step: String) -> Result[String, Observation]
 }
 
 fn sqlite_value(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
-    if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" {
+    if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" || op == "sqlite.pool_recycle" {
         return sqlite_pool_value(session.config, op, step)
     }
     let sql = get_text(step, "sql") orelse ""
@@ -523,13 +523,35 @@ fn sqlite_pool_identity(pool: SqlitePool, lease: SqliteLease, seed: bool) -> Res
     }) catch |error| { Err(sqlite_pool_failure(error)) }
 }
 
-fn sqlite_pool_value(config: SqliteConfig, op: String, step: String) -> Result[String, Observation] {
+fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Result[String, Observation] {
+    if op == "sqlite.pool_recycle" { config.foreign_keys = true }
     let timeout = get_int(step, "acquire_timeout_ms") orelse 0
     let pool = SqlitePool.open_with_timeout(config, 1, timeout) catch |error| { return Err(sqlite_pool_failure(error)) }
     defer { pool.destroy() catch |_| {} }
     let adapter = TckPool[SqlitePool, SqliteLease, SqliteError] {
         pool: pool, acquire: |p| p.acquire_writer(), release: |p, lease| p.release_writer(lease),
         discard: |p, lease| p.discard_writer(lease), stats: |p| p.stats().writer, failure: sqlite_pool_failure,
+    }
+    if op == "sqlite.pool_recycle" {
+        return pool_recycle[SqlitePool, SqliteLease, SqliteError, String](adapter,
+            |pool, lease| {
+                return pool.with_writer[Result[void, Observation]](lease, |db| {
+                    return pool_dirty_sql(step, |sql| {
+                        db.exec(sql) catch |error| { return Err(sqlite_failure(error)) }
+                        return Ok(void)
+                    })
+                }) catch |error| { Err(sqlite_pool_failure(error)) }
+            },
+            |pool, lease| {
+                return pool.with_writer[Result[String, Observation]](lease, |db| {
+                    if !(db.autocommit() catch |error| { return Err(sqlite_failure(error)) }) {
+                        return Err(failed("protocol_violation", "SQLite writer retained an open transaction"))
+                    }
+                    let rows = db.query(get_text(step, "sql") orelse "") catch |error| { return Err(sqlite_failure(error)) }
+                    defer rows.destroy()
+                    return sqlite_rows_value(rows)
+                }) catch |error| { Err(sqlite_pool_failure(error)) }
+            })
     }
     if op == "sqlite.pool_wait" {
         return pool_wait[SqlitePool, SqliteLease, SqliteError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
