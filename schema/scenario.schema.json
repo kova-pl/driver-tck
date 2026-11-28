@@ -434,6 +434,109 @@
           "required": [
             "id",
             "op",
+            "sql"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "mysql.stream_query"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "row_limit": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "sqlite.stmt_stream"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reset_after_rows": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql",
+            "chunks"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.copy_from"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            },
+            "chunks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
+            "sql"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+            },
+            "op": {
+              "const": "pg.copy_to"
+            },
+            "sql": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "op",
             "dirty_sql",
             "sql"
           ],

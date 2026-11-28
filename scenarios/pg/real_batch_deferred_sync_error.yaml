@@ -1,0 +1,42 @@
+schema_version: "1.0"
+id: pg.real_batch_deferred_sync_error.01
+description: One PostgreSQL batch returns its leading result and division error, skips the trailing write, and drains ReadyForQuery.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture: {kind: compose, service: pg}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: pg.exec, sql: 'CREATE TEMP TABLE batch_rows (id integer PRIMARY KEY)'}
+  - id: batch
+    op: pg.pipeline
+    queries:
+      - {sql: SELECT 42 AS answer, params: []}
+      - {sql: SELECT 1 / 0, params: []}
+      - {sql: INSERT INTO batch_rows VALUES (1) RETURNING id, params: []}
+  - {id: sentinel, op: pg.sentinel}
+  - {id: skipped_write, op: pg.query, sql: SELECT id FROM batch_rows}
+  - {id: close, op: close}
+expected:
+  - {id: create, outcome: ok}
+  - id: batch
+    outcome: ok
+    tx_status: idle
+    conn_alive_after: true
+    value:
+      kind: pipeline
+      items:
+        - outcome: ok
+          error_category: none
+          value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [answer], rows: [[{kind: text, val: '42'}]]}
+        - {outcome: err, error_category: server_rejected, value: {kind: error, val: division by zero}}
+        - {outcome: err, error_category: server_rejected, value: {kind: error, val: pipeline query skipped after previous error}}
+  - id: sentinel
+    outcome: ok
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
+  - id: skipped_write
+    outcome: ok
+    value: {kind: rows, command_tag: SELECT 0, affected_rows: 0, columns: [id], rows: []}

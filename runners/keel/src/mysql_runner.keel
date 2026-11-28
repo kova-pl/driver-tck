@@ -6,7 +6,8 @@ import observation
 import pool_runner
 import request
 import std.collections.{Vec}
-import std.encoding.{ByteString, hex_encode}
+import std.json.{JsonBuilder}
+import std.encoding.{ByteString, base64_encode_bytes, hex_encode}
 import std.mem.{UnsafeCell}
 import std.text.{byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
 import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt}
@@ -201,6 +202,7 @@ fn mysql_step_value(session: TckMysqlSession, op: String, step: String, resource
     if op == "mysql.prepare_query" || op == "mysql.prepare_exec" || op == "mysql.prepare_loop" {
         return mysql_prepared_value(session, op, sql, step, reuse, resources)
     }
+    if op == "mysql.stream_query" { return mysql_stream_value(session.client, sql, get_int(step, "row_limit") orelse 0, resources) }
     if op == "mysql.multi_query" {
         let sets = try session.client.multi_query(sql)
         resources.acquire()
@@ -238,7 +240,7 @@ pub fn mysql_step(session: TckMysqlSession, op: String, step: String, resources:
         }
         return mysql_session_observation(session, obs)
     }
-    let supported = op == "mysql.query" || op == "mysql.exec" || op == "mysql.multi_query" ||
+    let supported = op == "mysql.query" || op == "mysql.exec" || op == "mysql.multi_query" || op == "mysql.stream_query" ||
         op == "mysql.prepare_query" || op == "mysql.prepare_exec" || op == "mysql.prepare_loop" ||
         op == "mysql.begin" || op == "mysql.commit" || op == "mysql.rollback" || op == "mysql.sentinel"
     let obs = if supported {
@@ -319,4 +321,49 @@ fn mysql_pool_value(target: Target, op: String, step: String) -> Result[String, 
         return pool_wait[MysqlPool, MysqlLease, MysqlError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
     }
     return pool_lease_cycle[MysqlPool, MysqlLease, MysqlError](adapter, mysql_pool_identity)
+}
+
+fn mysql_stream_value(client: MysqlClient, sql: String, limit: i64, resources: ResourceAudit) -> Result[String, MysqlError] {
+    let stream = try client.query_stream(sql)
+    resources.acquire()
+    let mut closed = false
+    defer {
+        if !closed { stream.close() catch |error| { error.destroy() } }
+        resources.release()
+    }
+    let count = try stream.col_count()
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    for col in 0..count {
+        let name = (try stream.copy_col_name(col)) orelse { return Err(mysql_allocation()) }
+        defer name.destroy()
+        let text = name.to_str() catch |_| { return Err(mysql_allocation()) }
+        columns.elem_str(text)
+    }
+    columns.end_array()
+    let mut rows = JsonBuilder.create()
+    defer rows.close()
+    rows.begin_array()
+    let mut read = 0
+    while limit == 0 || read < limit {
+        let row = (try stream.next_row()) orelse { break }
+        defer row.destroy()
+        rows.begin_array()
+        for col in 0..row.col_count() {
+            if let Some(text) = row.get_str(col) {
+                rows.elem_raw(scalar("text", text))
+            } else if let Some(bytes) = row.get_bytes(col) {
+                rows.elem_raw(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(bytes))))
+            } else {
+                rows.elem_raw("{\"kind\":\"null\"}")
+            }
+        }
+        rows.end_array()
+        read += 1
+    }
+    rows.end_array()
+    closed = true
+    try stream.close()
+    return Ok(rowset_value("", 0, columns.finish(), rows.finish()))
 }

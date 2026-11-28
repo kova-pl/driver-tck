@@ -379,6 +379,7 @@ fn sqlite_savepoint_sql(op: String, step: String) -> Result[String, Observation]
 }
 
 fn sqlite_value(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    if op == "sqlite.stmt_stream" { return sqlite_stream_value(session.db, step, resources) }
     if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" || op == "sqlite.pool_recycle" {
         return sqlite_pool_value(session.config, op, step)
     }
@@ -557,4 +558,55 @@ fn sqlite_pool_value(mut config: SqliteConfig, op: String, step: String) -> Resu
         return pool_wait[SqlitePool, SqliteLease, SqliteError](adapter, get_bool(step, "cancel_waiter") orelse false, timeout)
     }
     return pool_lease_cycle[SqlitePool, SqliteLease, SqliteError](adapter, sqlite_pool_identity)
+}
+
+fn sqlite_stream_rows(stmt: SqliteStmt, columns: String, count: i64, limit: i64) -> Result[String, Observation] {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut rows = 0
+    while limit == 0 || rows < limit {
+        let ready = stmt.step() catch |error| { return Err(sqlite_failure(error)) }
+        if !ready { break }
+        let row = stmt.row() catch |error| { return Err(sqlite_failure(error)) }
+        defer row.destroy()
+        json.begin_array()
+        for col in 0..count {
+            json.elem_raw(try sqlite_cell(row.get(0, col) orelse SqliteValue.Null))
+        }
+        json.end_array()
+        rows += 1
+    }
+    json.end_array()
+    return Ok(rowset_value("", 0, columns, json.finish()))
+}
+
+fn sqlite_stream_value(db: SqliteDb, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    let stmt = db.prepare(get_text(step, "sql") orelse "") catch |error| { return Err(sqlite_failure(error)) }
+    resources.acquire()
+    let mut closed = false
+    defer {
+        if !closed { stmt.close() catch |_| {} }
+        resources.release()
+    }
+    let count = stmt.column_count() catch |error| { return Err(sqlite_failure(error)) }
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    for col in 0..count {
+        let name = stmt.column_name(col) catch |error| { return Err(sqlite_failure(error)) }
+        columns.elem_str(name)
+    }
+    columns.end_array()
+    let names = columns.finish()
+    let limit = get_int(step, "reset_after_rows") orelse 0
+    let first = try sqlite_stream_rows(stmt, names, count, limit)
+    let value = if limit > 0 {
+        stmt.reset() catch |error| { return Err(sqlite_failure(error)) }
+        let replay = try sqlite_stream_rows(stmt, names, count, 0)
+        "{\"kind\":\"array\",\"items\":[" ++ first ++ "," ++ replay ++ "]}"
+    } else { first }
+    closed = true
+    stmt.close() catch |error| { return Err(sqlite_failure(error)) }
+    return Ok(value)
 }

@@ -156,6 +156,10 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 			return value, nil, err
 		}
 		return nil, nil, contract.PoolLeaseCycle(ctx, db, "SELECT CONNECTION_ID()", "")
+	case "mysql.stream_query":
+		value, err := s.streamQuery(ctx, step)
+		s.trackFailure(err)
+		return value, nil, err
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":
 	case "mysql.multi_query":
 		value, err := s.multiQuery(ctx, statement)
@@ -471,4 +475,37 @@ func (s *Session) Classify(err error) (string, string) {
 		return contract.TransportError, ""
 	}
 	return contract.CommonError(err)
+}
+
+func (s *Session) streamQuery(ctx context.Context, step contract.Step) (_ contract.Value, err error) {
+	rows, err := s.conn.QueryContext(ctx, step.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	cells := make([]sql.RawBytes, len(columns))
+	dest := make([]any, len(cells))
+	for col := range cells {
+		dest[col] = &cells[col]
+	}
+	var data [][]contract.Value
+	for (step.RowLimit == 0 || len(data) < step.RowLimit) && rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		row := make([]contract.Value, len(cells))
+		for col, cell := range cells {
+			if cell == nil {
+				row[col] = contract.Null()
+			} else {
+				row[col] = contract.TextOrBytes(cell)
+			}
+		}
+		data = append(data, row)
+	}
+	return contract.Rows("", 0, columns, data), rows.Err()
 }

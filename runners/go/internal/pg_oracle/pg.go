@@ -1,6 +1,7 @@
 package pg_oracle
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -146,6 +147,22 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT pg_backend_pid()", "")
 
+	case "pg.copy_from":
+		chunks := make([]io.Reader, len(step.Chunks))
+		for i, chunk := range step.Chunks {
+			chunks[i] = strings.NewReader(chunk)
+		}
+		tag, err := s.conn.PgConn().CopyFrom(ctx, io.MultiReader(chunks...), sql)
+		if err != nil {
+			return nil, err
+		}
+		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), nil
+	case "pg.copy_to":
+		var output bytes.Buffer
+		if _, err := s.conn.PgConn().CopyTo(ctx, &output, sql); err != nil {
+			return nil, err
+		}
+		return contract.Bytes(output.Bytes()), nil
 	case "pg.query", "pg.exec":
 	case "pg.query_params", "pg.exec_params":
 		mode = pgx.QueryExecModeExec

@@ -176,6 +176,8 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
+	case "sqlite.stmt_stream":
+		return s.streamStatement(ctx, step)
 	case "sqlite.pool_wait", "sqlite.pool_lease_cycle", "sqlite.pool_recycle":
 		dsn, err := s.dsn()
 		if err != nil {
@@ -281,7 +283,11 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return encodeRowsLimit(rows, 0)
+}
+
+func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -292,7 +298,7 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 		dest[i] = &cells[i]
 	}
 	var data [][]contract.Value
-	for rows.Next() {
+	for (limit == 0 || len(data) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
@@ -433,4 +439,25 @@ func (s *Session) prepareOnce(ctx context.Context, statement string, params []an
 	return s.affectedRows(ctx, func() (sql.Result, error) {
 		return stmt.ExecContext(ctx, params...)
 	})
+}
+
+func (s *Session) streamStatement(ctx context.Context, step contract.Step) (_ contract.Value, err error) {
+	stmt, err := s.conn.PrepareContext(ctx, step.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, stmt.Close()) }()
+	rows, err := stmt.QueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	first, err := encodeRowsLimit(rows, step.ResetAfterRows)
+	if err != nil || step.ResetAfterRows == 0 {
+		return first, err
+	}
+	replay, err := encodeRows(stmt.QueryContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return contract.Value{"kind": "array", "items": []contract.Value{first, replay}}, nil
 }

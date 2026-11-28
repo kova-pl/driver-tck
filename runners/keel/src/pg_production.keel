@@ -5,7 +5,11 @@ import observation
 import pg_runner
 import pool_runner
 import request
-import x.pg.{PgClient, PgConfig, PgError, PgLease, PgPool}
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, base64_encode_bytes}
+import std.json.{JsonCursor}
+import x.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgLease, PgPool}
 import x.sql.{PoolConfig, PoolErr}
 
 fn pg_pool_failure(error: PoolErr[PgError]) -> Observation {
@@ -73,6 +77,9 @@ fn pg_pool_recycle(adapter: TckPool[PgPool, PgLease, PgError], notifier: PgClien
 
 pub fn pg_production_step(client: PgClient, target: Target, op: String, step: String,
                           resources: ResourceAudit) -> Option[Observation] {
+    if op == "pg.copy_from" || op == "pg.copy_to" {
+        return Some(pg_copy_step(client, op, step, resources))
+    }
     if op != "pg.pool_wait" && op != "pg.pool_lease_cycle" && op != "pg.pool_recycle" { return None }
     let obs = pg_pool_observation(client, target, op, step, resources) catch |error| {
         let mut failure = error
@@ -82,4 +89,58 @@ pub fn pg_production_step(client: PgClient, target: Target, op: String, step: St
         failure
     }
     return Some(obs)
+}
+
+fn pg_copy_oom() -> PgError {
+    return PgError { kind: PgErrorKind.OutOfMemory, sqlstate: "", message: "cannot allocate COPY buffer" }
+}
+
+fn pg_destroy_chunks(chunks: Vec[ByteBuffer]) -> void {
+    while let Some(chunk) = chunks.pop() { chunk.destroy() }
+    chunks.destroy()
+}
+
+fn pg_copy_value(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    let sql = get_text(step, "sql") orelse ""
+    if op == "pg.copy_from" {
+        let input = get_raw(step, "chunks") orelse "[]"
+        let invalid = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid COPY input chunks" }
+        let cursor = open_json_array(input) catch |_| { return Err(invalid) }
+        let chunks = Vec[ByteBuffer].try_owned_with_capacity(0) orelse { return Err(pg_copy_oom()) }
+        resources.acquire()
+        defer { pg_destroy_chunks(chunks); resources.release() }
+        while true {
+            let raw = (next_json_array_elem(cursor, input) catch |_| { return Err(invalid) }) orelse { break }
+            let text = JsonCursor.create(raw).read_string() catch |_| { return Err(invalid) }
+            if !chunks.try_reserve(chunks.len() + 1) { return Err(pg_copy_oom()) }
+            let bytes = Bytes.owned_from_str(text) catch |_| { return Err(pg_copy_oom()) }
+            chunks.push(bytes)
+        }
+        let tag = try client.copy_from(sql, chunks)
+        return Ok(rowset_value(tag, affected_rows(tag), "[]", "[]"))
+    }
+    let chunks = try client.copy_to(sql)
+    resources.acquire()
+    defer { pg_destroy_chunks(chunks); resources.release() }
+    let output = Bytes.owned_with_capacity(0) catch |_| { return Err(pg_copy_oom()) }
+    defer output.destroy()
+    for i in 0..chunks.len() {
+        let chunk = chunks.index_get(i)
+        output.append_bytes(chunk) catch |_| { return Err(pg_copy_oom()) }
+    }
+    return Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(output))))
+}
+
+fn pg_copy_step(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Observation {
+    let result = pg_copy_value(client, op, step, resources)
+    let mut obs = match result {
+        Ok(value) => pg_observed(client, value),
+        Err(error) => pg_failure(error),
+    }
+    if client.is_open() {
+        obs.alive = true
+        obs.tx = pg_observed(client, void_value()).tx
+        obs.pushes = pg_pushes(client)
+    }
+    return obs
 }

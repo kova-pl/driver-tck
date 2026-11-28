@@ -1,0 +1,45 @@
+schema_version: "1.0"
+id: mysql.real_streaming_cursor.01
+description: Drain a MySQL row stream, then close a second stream after its first row and run a sentinel on the same connection.
+protocol: mysql
+tier: l2
+driver_maturity: active
+fixture: {kind: compose, service: mysql}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: mysql.exec, sql: 'CREATE TEMPORARY TABLE stream_rows (id INT PRIMARY KEY, label VARCHAR(32) NULL, payload VARBINARY(8))'}
+  - {id: seed, op: mysql.exec, sql: "INSERT INTO stream_rows VALUES (1, 'café', X'00FF'), (2, NULL, X'78'), (3, 'last', X'')"}
+  - {id: drain, op: mysql.stream_query, sql: 'SELECT id, label, payload FROM stream_rows ORDER BY id'}
+  - {id: early_close, op: mysql.stream_query, sql: 'SELECT id, label, payload FROM stream_rows ORDER BY id', row_limit: 1}
+  - {id: sentinel, op: mysql.sentinel}
+  - {id: close, op: close}
+expected:
+  - {id: create, outcome: ok}
+  - {id: seed, outcome: ok}
+  - id: drain
+    outcome: ok
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, label, payload]
+      rows:
+        - [{kind: text, val: '1'}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
+        - [{kind: text, val: '2'}, {kind: 'null'}, {kind: text, val: x}]
+        - [{kind: text, val: '3'}, {kind: text, val: last}, {kind: text, val: ''}]
+  - id: early_close
+    outcome: ok
+    conn_alive_after: true
+    value:
+      kind: rows
+      command_tag: ''
+      affected_rows: 0
+      columns: [id, label, payload]
+      rows:
+        - [{kind: text, val: '1'}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
+  - id: sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}

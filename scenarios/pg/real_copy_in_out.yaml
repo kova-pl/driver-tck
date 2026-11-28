@@ -1,0 +1,37 @@
+schema_version: "1.0"
+id: pg.real_copy_in_out.01
+description: Stream CSV into COPY FROM STDIN across row boundaries and read the exact ordered CSV back from COPY TO STDOUT.
+protocol: pg
+tier: l2
+driver_maturity: active
+fixture: {kind: compose, service: pg}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: pg.exec, sql: 'CREATE TEMP TABLE copy_rows (id integer PRIMARY KEY, label text)'}
+  - id: copy_in
+    op: pg.copy_from
+    sql: COPY copy_rows (id, label) FROM STDIN WITH (FORMAT csv)
+    chunks: ["1,al", "pha\n2,café\n3,\"comma", ",value\"\n"]
+  - id: copy_out
+    op: pg.copy_to
+    sql: COPY (SELECT id, label FROM copy_rows ORDER BY id) TO STDOUT WITH (FORMAT csv)
+  - {id: sentinel, op: pg.sentinel}
+  - {id: close, op: close}
+expected:
+  - {id: create, outcome: ok}
+  - id: copy_in
+    outcome: ok
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: rows, command_tag: COPY 3, affected_rows: 3, columns: [], rows: []}
+  - id: copy_out
+    outcome: ok
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: bytes_b64, val: MSxhbHBoYQoyLGNhZsOpCjMsImNvbW1hLHZhbHVlIgo=}
+  - id: sentinel
+    outcome: ok
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
