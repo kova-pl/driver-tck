@@ -193,7 +193,11 @@ class PackageRootTests(unittest.TestCase):
         stage.mkdir()
         self.assertEqual(target.stage_keel_runner(stage), stage / "src/main.keel")
         self.assertEqual((stage / "std").readlink(), self.keel_root / "std")
-        self.assertEqual((stage / "x").readlink(), self.keel_data_root / "x")
+        self.assertEqual((stage / "x/pg").readlink(), self.keel_data_root / "x/pg")
+        self.assertIn("import tck_stream_metadata", (stage / "x/mysql/mysql.keel").read_text())
+        self.assertTrue((stage / "x/mysql/tck_stream_metadata.keel").is_file())
+        self.assertEqual((self.keel_data_root / "x/mysql/mysql.keel").read_text(), "")
+        self.assertFalse((self.keel_data_root / "x/mysql/tck_stream_metadata.keel").exists())
 
     def test_missing_split_driver_and_sql_dependency(self):
         self.populate_packages()

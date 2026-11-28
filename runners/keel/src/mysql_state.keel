@@ -4,7 +4,7 @@ import audit
 import driver_ffi
 import observation
 import request
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -186,19 +186,18 @@ fn mysql_float_text(text: String, single: bool) -> Result[String, MysqlError] {
     return Ok(text ++ "")
 }
 
-fn mysql_cell(rows: MysqlRows, row: i64, col: i64) -> Result[String, MysqlError] {
-    let bytes = rows.get_bytes(row, col) orelse { return Ok("{\"kind\":\"null\"}") }
-    let kind = rows.col_type(col) orelse 0
-    let binary = kind == 16 || kind == 255 || (rows.col_charset(col) == Some(63 as u16) &&
+pub fn mysql_cell(cell: Option[ByteBuffer], text: Option[String], kind: u8, charset: u16) -> Result[String, MysqlError] {
+    let bytes = cell orelse { return Ok("{\"kind\":\"null\"}") }
+    let binary = kind == 16 || kind == 255 || (charset == 63 &&
         (kind == 15 || (kind >= 249 && kind <= 254)))
     if !binary {
-        if let Some(text) = rows.get_str(row, col) {
-            if kind == 4 || kind == 5 { return Ok(scalar("text", try mysql_float_text(text, kind == 4))) }
+        if let Some(value) = text {
+            if kind == 4 || kind == 5 { return Ok(scalar("text", try mysql_float_text(value, kind == 4))) }
             if kind == 1 || kind == 2 || kind == 3 || kind == 9 || kind == 13 || kind == 8 {
-                if let Some(value) = parse_i64(text) { return Ok(scalar("text", fmt_i64(value))) }
-                if let Some(value) = mysql_parse_unsigned(text) { return Ok(scalar("text", fmt_u64(value))) }
+                if let Some(number) = parse_i64(value) { return Ok(scalar("text", fmt_i64(number))) }
+                if let Some(number) = mysql_parse_unsigned(value) { return Ok(scalar("text", fmt_u64(number))) }
             }
-            return Ok(scalar("text", text))
+            return Ok(scalar("text", value))
         }
     }
     return Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(bytes))))
@@ -231,7 +230,8 @@ fn mysql_write_rows(rows: MysqlRows) -> Result[String, MysqlError] {
         values.begin_array()
         col = 0
         while col < rows.col_count() {
-            values.elem_raw(try mysql_cell(rows, row, col))
+            values.elem_raw(try mysql_cell(rows.get_bytes(row, col), rows.get_str(row, col),
+                rows.col_type(col) orelse 0, rows.col_charset(col) orelse 0))
             col += 1
         }
         values.end_array()

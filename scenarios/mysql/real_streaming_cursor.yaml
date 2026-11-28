@@ -27,8 +27,8 @@ expected:
       columns: [id, label, payload]
       rows:
         - [{kind: text, val: '1'}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
-        - [{kind: text, val: '2'}, {kind: 'null'}, {kind: text, val: x}]
-        - [{kind: text, val: '3'}, {kind: text, val: last}, {kind: text, val: ''}]
+        - [{kind: text, val: '2'}, {kind: 'null'}, {kind: bytes_b64, val: eA==}]
+        - [{kind: text, val: '3'}, {kind: text, val: last}, {kind: bytes_b64, val: ''}]
   - id: early_close
     outcome: ok
     conn_alive_after: true

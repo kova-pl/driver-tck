@@ -50,13 +50,29 @@ class Target:
         return missing
 
     def stage_keel_runner(self, directory):
+        project = self.keel_runner.parents[1]
+        mysql_namespace, _, _ = self.driver_packages.get("mysql", "").partition(".")
         for name, bundled in self.resolved_package_roots.items():
-            if bundled.is_dir():
-                (directory / name).symlink_to(bundled, target_is_directory=True)
+            if not bundled.is_dir():
+                continue
+            staged = directory / name
+            if self.keel_runner == BUILTIN_RUNNER and name == mysql_namespace and (bundled / "mysql").is_dir():
+                # Add the TCK metadata accessor to a private build copy of MySQL.
+                mysql = staged / "mysql"
+                shutil.copytree(bundled / "mysql", mysql)
+                for package in bundled.iterdir():
+                    if package.name != "mysql":
+                        (staged / package.name).symlink_to(package, target_is_directory=package.is_dir())
+                extension = project / "driver_extensions" / "tck_stream_metadata.keel"
+                source = extension.read_text(encoding="utf-8").replace("package x.mysql", f"package {name}.mysql", 1)
+                (mysql / extension.name).write_text(source, encoding="utf-8")
+                with (mysql / "mysql.keel").open("a", encoding="utf-8") as source:
+                    source.write("\nimport tck_stream_metadata\n")
+            else:
+                staged.symlink_to(bundled, target_is_directory=True)
         if self.keel_runner != BUILTIN_RUNNER:
             return self.keel_runner
 
-        project = self.keel_runner.parents[1]
         shutil.copy2(project / "keel.mod", directory)
         source_dir = directory / "src"
         shutil.copytree(self.keel_runner.parent, source_dir)

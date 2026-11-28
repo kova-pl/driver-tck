@@ -266,7 +266,7 @@ func (s *Session) multiQuery(ctx context.Context, statement string) (contract.Va
 	defer rows.Close()
 	sets := make([]contract.Value, 0)
 	for {
-		value, err := encodeResultSet(rows)
+		value, err := encodeResultSet(rows, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -353,11 +353,11 @@ func command(statement string) string {
 }
 
 func encodeRows(rows *sql.Rows) (contract.Value, error) {
-	value, err := encodeResultSet(rows)
+	value, err := encodeResultSet(rows, 0)
 	return value, errors.Join(err, rows.Close())
 }
 
-func encodeResultSet(rows *sql.Rows) (contract.Value, error) {
+func encodeResultSet(rows *sql.Rows, limit int) (contract.Value, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -372,7 +372,7 @@ func encodeResultSet(rows *sql.Rows) (contract.Value, error) {
 		dest[i] = &values[i]
 	}
 	var data [][]contract.Value
-	for rows.Next() {
+	for (limit == 0 || len(data) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
@@ -483,29 +483,5 @@ func (s *Session) streamQuery(ctx context.Context, step contract.Step) (_ contra
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	cells := make([]sql.RawBytes, len(columns))
-	dest := make([]any, len(cells))
-	for col := range cells {
-		dest[col] = &cells[col]
-	}
-	var data [][]contract.Value
-	for (step.RowLimit == 0 || len(data) < step.RowLimit) && rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
-		row := make([]contract.Value, len(cells))
-		for col, cell := range cells {
-			if cell == nil {
-				row[col] = contract.Null()
-			} else {
-				row[col] = contract.TextOrBytes(cell)
-			}
-		}
-		data = append(data, row)
-	}
-	return contract.Rows("", 0, columns, data), rows.Err()
+	return encodeResultSet(rows, step.RowLimit)
 }

@@ -7,10 +7,10 @@ import pool_runner
 import request
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
-import std.encoding.{ByteString, base64_encode_bytes, hex_encode}
+import std.encoding.{ByteString, hex_encode}
 import std.mem.{UnsafeCell}
 import std.text.{byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
-import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt, tck_mysql_stream_columns}
 import x.sql.{PoolConfig, PoolErr}
 
 struct MysqlPrepared {
@@ -331,11 +331,12 @@ fn mysql_stream_value(client: MysqlClient, sql: String, limit: i64, resources: R
         if !closed { stream.close() catch |error| { error.destroy() } }
         resources.release()
     }
-    let count = try stream.col_count()
+    let metadata = try tck_mysql_stream_columns(stream)
+    defer metadata.destroy()
     let mut columns = JsonBuilder.create()
     defer columns.close()
     columns.begin_array()
-    for col in 0..count {
+    for col in 0..metadata.len() {
         let name = (try stream.copy_col_name(col)) orelse { return Err(mysql_allocation()) }
         defer name.destroy()
         let text = name.to_str() catch |_| { return Err(mysql_allocation()) }
@@ -351,13 +352,8 @@ fn mysql_stream_value(client: MysqlClient, sql: String, limit: i64, resources: R
         defer row.destroy()
         rows.begin_array()
         for col in 0..row.col_count() {
-            if let Some(text) = row.get_str(col) {
-                rows.elem_raw(scalar("text", text))
-            } else if let Some(bytes) = row.get_bytes(col) {
-                rows.elem_raw(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(bytes))))
-            } else {
-                rows.elem_raw("{\"kind\":\"null\"}")
-            }
+            let info = metadata.index_get(col)
+            rows.elem_raw(try mysql_cell(row.get_bytes(col), row.get_str(col), info.field_type, info.charset))
         }
         rows.end_array()
         read += 1

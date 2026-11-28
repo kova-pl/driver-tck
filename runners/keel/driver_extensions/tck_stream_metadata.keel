@@ -1,0 +1,33 @@
+package x.mysql
+
+import client
+import stream
+import types
+import std.collections.{Vec}
+
+pub struct TckMysqlStreamColumn {
+    pub field_type: u8,
+    pub charset: u16,
+}
+
+// Copy only the metadata needed by the TCK's canonical cell encoder.
+pub fn tck_mysql_stream_columns(cursor: MysqlStream) -> Result[Vec[TckMysqlStreamColumn], MysqlError] {
+    let conn = try cursor.slot.borrow()
+    defer cursor.slot.release()
+    let state = try conn.stream_state(cursor.generation)
+    let count = match state.columns {
+        Some(columns) => columns.len(),
+        None => 0,
+    }
+    let metadata = Vec[TckMysqlStreamColumn].try_owned_with_capacity(count) orelse { return Err(mysql_memory()) }
+    if let Some(columns) = state.columns {
+        for index in 0..count {
+            let column = columns.get(index) orelse {
+                metadata.destroy()
+                return Err(mysql_protocol("missing MySQL stream column"))
+            }
+            metadata.push(TckMysqlStreamColumn { field_type: column.field_type, charset: column.charset })
+        }
+    }
+    return Ok(metadata)
+}
