@@ -6,9 +6,10 @@ import observation
 import pool_runner
 import request
 import sqlite_state
+import sqlite_storage
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.encoding.{ByteString, base64_encode_bytes}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs}
 import std.internal.rt.{keel_bytes_data, string_base}
@@ -277,17 +278,7 @@ fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Ob
         else if kind == "text" { SqliteValue.Text(text) }
         else if kind == "bytes_b64" {
             let encoded = replace_all(replace_all(text, "\r", ""), "\n", "")
-            let bytes = base64_decode(encoded) catch |_| { return Err(invalid) }
-            let blob = Bytes.owned_with_capacity(bytes.len()) catch |_| { return Err(sqlite_oom()) }
-            let mut index = 0
-            while index < bytes.len() {
-                blob.push_byte(bytes.at(index) orelse 0) catch |_| {
-                    blob.destroy()
-                    return Err(sqlite_oom())
-                }
-                index += 1
-            }
-            SqliteValue.Blob(blob)
+            SqliteValue.Blob(try sqlite_decode_blob(encoded, invalid))
         } else {
             return Err(invalid)
         }
@@ -379,6 +370,10 @@ fn sqlite_savepoint_sql(op: String, step: String) -> Result[String, Observation]
 }
 
 fn sqlite_value(session: SqliteSession, op: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    if op == "sqlite.backup_to" || op == "sqlite.backup_sidecar_guard" {
+        return sqlite_backup_value(session.db, session.config.path, step, resources)
+    }
+    if op == "sqlite.blob_io" { return sqlite_blob_value(session.db, step, resources) }
     if op == "sqlite.stmt_stream" { return sqlite_stream_value(session.db, step, resources) }
     if op == "sqlite.pool_wait" || op == "sqlite.pool_lease_cycle" || op == "sqlite.pool_recycle" {
         return sqlite_pool_value(session.config, op, step)

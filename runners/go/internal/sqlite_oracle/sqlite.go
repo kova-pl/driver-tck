@@ -176,6 +176,10 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
+	case "sqlite.backup_to", "sqlite.backup_sidecar_guard":
+		return s.backup(ctx, step)
+	case "sqlite.blob_io":
+		return s.blobIO(ctx, step)
 	case "sqlite.stmt_stream":
 		return s.streamStatement(ctx, step)
 	case "sqlite.pool_wait", "sqlite.pool_lease_cycle", "sqlite.pool_recycle":
@@ -329,6 +333,10 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
 func (s *Session) Classify(err error) (string, string) {
 	var failure *sqlite.Error
 	switch {
+	case errors.Is(err, errBackupRecovery):
+		return contract.ServerRejected, strconv.Itoa(sqlite3.SQLITE_BUSY)
+	case errors.Is(err, errBlobRange):
+		return contract.ProtocolViolation, strconv.Itoa(sqlite3.SQLITE_RANGE)
 	case errors.As(err, &failure):
 		code := strconv.Itoa(failure.Code())
 		switch failure.Code() & 0xff {

@@ -1,0 +1,44 @@
+schema_version: "1.0"
+id: sqlite.incremental_blob.01
+description: Patch a fixed-length zeroblob at multiple offsets, read slices, then check persisted bytes after closing the BLOB handle.
+protocol: sqlite
+tier: l1
+driver_maturity: active
+fixture: {kind: sqlite, mode: memory}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: sqlite.exec, sql: 'CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'}
+  - {id: seed, op: sqlite.exec, sql: 'INSERT INTO blobs VALUES (1, zeroblob(12))'}
+  - id: patch
+    op: sqlite.blob_io
+    table: blobs
+    column: data
+    rowid: 1
+    writes:
+      - {offset: 1, value_b64: QQD/}
+      - {offset: 6, value_b64: QkNERQ==}
+      - {offset: 8, value_b64: IQ==}
+    reads:
+      - {offset: 0, length: 5}
+      - {offset: 5, length: 5}
+      - {offset: 10, length: 2}
+  - {id: persisted, op: sqlite.query, sql: SELECT data FROM blobs WHERE id = 1}
+  - {id: sentinel, op: sqlite.sentinel}
+  - {id: close, op: close}
+expected:
+  - id: patch
+    tx_status: idle
+    conn_alive_after: true
+    value:
+      kind: array
+      items:
+        - {kind: int, val: 12}
+        - {kind: bytes_b64, val: AEEA/wA=}
+        - {kind: bytes_b64, val: AEJDIUU=}
+        - {kind: bytes_b64, val: AAA=}
+  - id: persisted
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [data], rows: [[{kind: bytes_b64, val: AEEA/wAAQkMhRQAA}]]}
+  - id: sentinel
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
