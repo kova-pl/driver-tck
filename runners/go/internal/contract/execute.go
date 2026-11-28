@@ -104,14 +104,16 @@ func observe(ctx context.Context, timeout time.Duration, session Session, step S
 		obs.ErrorCategory, obs.ProtocolCode = session.Classify(err)
 		// Drivers can report a socket timeout or close in response to the
 		// deadline. Preserve completed protocol errors and their codes.
-		switch obs.ErrorCategory {
-		case Cancelled, Timeout, Closed, TransportError:
-			if errors.Is(context.Cause(ctx), context.Canceled) ||
-				(obs.ErrorCategory == Timeout && cause == context.Canceled &&
-					!time.Now().Before(deadline) && ctx.Err() == nil) {
-				obs.ErrorCategory, obs.ProtocolCode = Cancelled, ""
-			} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				obs.ErrorCategory, obs.ProtocolCode = Timeout, ""
+		if !PreservesCategory(err) {
+			switch obs.ErrorCategory {
+			case Cancelled, Timeout, Closed, TransportError:
+				if errors.Is(context.Cause(ctx), context.Canceled) ||
+					(obs.ErrorCategory == Timeout && cause == context.Canceled &&
+						!time.Now().Before(deadline) && ctx.Err() == nil) {
+					obs.ErrorCategory, obs.ProtocolCode = Cancelled, ""
+				} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					obs.ErrorCategory, obs.ProtocolCode = Timeout, ""
+				}
 			}
 		}
 		obs.ErrorMessage = err.Error()

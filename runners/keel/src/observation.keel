@@ -12,12 +12,13 @@ pub struct Observation {
     pushes: String,
     tx: String,
     alive: bool,
+    preserve_category: bool,
 }
 
 pub fn observed(value: String) -> Observation {
     return Observation {
         category: "none", code: "", message: "", value: value,
-        pushes: "[]", tx: "none", alive: false,
+        pushes: "[]", tx: "none", alive: false, preserve_category: false,
     }
 }
 
@@ -38,6 +39,12 @@ pub fn failed(category: String, message: String) -> Observation {
     let mut result = observed(void_value())
     result.category = category
     result.message = message
+    return result
+}
+
+pub fn setup_failed(message: String) -> Observation {
+    let mut result = failed("transport_error", message)
+    result.preserve_category = true
     return result
 }
 

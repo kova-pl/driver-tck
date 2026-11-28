@@ -227,9 +227,9 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
         }
         let elapsed = monotonic_now_ns() - started
         // TCP and PG can collapse reactor deadline expiry into generic I/O.
-        if obs.category == "timeout" ||
+        if !obs.preserve_category && (obs.category == "timeout" ||
             (obs.category == "cancelled" && (cancel_first || elapsed >= step_target.timeout_ns)) ||
-            (elapsed >= step_target.timeout_ns && obs.category == "transport_error") {
+            (elapsed >= step_target.timeout_ns && obs.category == "transport_error")) {
             obs.category = if cancel_first { "cancelled" } else { "timeout" }
             obs.message = if cancel_first { "step cancellation deadline exceeded" } else { "step timed out" }
         }
