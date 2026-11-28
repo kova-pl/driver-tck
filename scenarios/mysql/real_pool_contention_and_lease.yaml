@@ -1,0 +1,20 @@
+schema_version: "1.0"
+id: mysql.real_pool_contention_and_lease.01
+description: A full pool times out, cancels a queued waiter, reuses a released connection, and evicts a discarded connection.
+protocol: mysql
+tier: l2
+driver_maturity: active
+fixture:
+  kind: compose
+  service: mysql
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: timeout, op: mysql.pool_wait, acquire_timeout_ms: 60}
+  - {id: cancel, op: mysql.pool_wait, acquire_timeout_ms: 1500, cancel_waiter: true}
+  - {id: lease_cycle, op: mysql.pool_lease_cycle}
+  - {id: close, op: close}
+expected:
+  - {id: timeout, outcome: err, error_category: timeout, value: {kind: void}, conn_alive_after: true}
+  - {id: cancel, outcome: err, error_category: cancelled, value: {kind: void}, conn_alive_after: true}
+  - {id: lease_cycle, outcome: ok, value: {kind: void}, conn_alive_after: true}

@@ -1,0 +1,29 @@
+schema_version: "1.0"
+id: sqlite.backup_sidecar_guard.01
+description: Existing destination WAL and journal sidecars each prevent backup publication and leave the source connection usable.
+protocol: sqlite
+tier: l1
+driver_maturity: active
+fixture:
+  kind: sqlite
+  mode: file
+  setup:
+    - {id: schema, op: sqlite.exec, sql: CREATE TABLE source (id INTEGER PRIMARY KEY)}
+    - {id: seed, op: sqlite.exec, sql: INSERT INTO source VALUES (1)}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: wal_guard, op: sqlite.backup_sidecar_guard, sidecar: wal}
+  - {id: wal_sentinel, op: sqlite.sentinel}
+  - {id: journal_guard, op: sqlite.backup_sidecar_guard, sidecar: journal}
+  - {id: journal_sentinel, op: sqlite.sentinel}
+  - {id: close, op: close}
+expected:
+  - {id: wal_guard, outcome: err, error_category: server_rejected, protocol_code: '5', tx_status: idle, conn_alive_after: true}
+  - id: wal_sentinel
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
+  - {id: journal_guard, outcome: err, error_category: server_rejected, protocol_code: '5', tx_status: idle, conn_alive_after: true}
+  - id: journal_sentinel
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}

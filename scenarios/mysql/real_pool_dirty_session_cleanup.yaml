@@ -1,0 +1,34 @@
+schema_version: "1.0"
+id: mysql.real_pool_dirty_session_cleanup.01
+description: A returned MySQL lease rolls back uncommitted writes and restores session autocommit before reborrow.
+protocol: mysql
+tier: l2
+driver_maturity: active
+fixture: {kind: compose, service: mysql}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: mysql.exec, sql: 'CREATE TABLE ${namespace}_dirty (id INT PRIMARY KEY) ENGINE=InnoDB'}
+  - {id: seed, op: mysql.exec, sql: 'INSERT INTO ${namespace}_dirty VALUES (1)'}
+  - id: transaction
+    op: mysql.pool_recycle
+    dirty_sql: [START TRANSACTION, 'INSERT INTO ${namespace}_dirty VALUES (2)']
+    sql: 'SELECT id FROM ${namespace}_dirty ORDER BY id'
+  - id: autocommit
+    op: mysql.pool_recycle
+    dirty_sql: [SET SESSION autocommit = 0]
+    sql: SELECT @@autocommit AS autocommit
+  - {id: drop, op: mysql.exec, sql: 'DROP TABLE ${namespace}_dirty'}
+  - {id: close, op: close}
+expected:
+  - {id: create, outcome: ok}
+  - {id: seed, outcome: ok}
+  - id: transaction
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id], rows: [[{kind: text, val: '1'}]]}
+  - id: autocommit
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [autocommit], rows: [[{kind: text, val: '1'}]]}
+  - {id: drop, outcome: ok}

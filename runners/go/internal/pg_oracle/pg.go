@@ -1,9 +1,12 @@
 package pg_oracle
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
 )
 
@@ -130,6 +134,35 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 	mode := pgx.QueryExecModeSimpleProtocol
 	sql := step.SQL
 	switch step.Op {
+	case "pg.pool_wait", "pg.pool_lease_cycle", "pg.pool_recycle":
+		config := s.conn.Config()
+		config.DialFunc = (&net.Dialer{}).DialContext
+		db := contract.SingleConnectionPool(stdlib.OpenDB(*config))
+		defer db.Close()
+		if step.Op == "pg.pool_wait" {
+			return nil, contract.PoolWait(ctx, db, step)
+		}
+		if step.Op == "pg.pool_recycle" {
+			return s.poolRecycle(ctx, db, step)
+		}
+		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT pg_backend_pid()", "")
+
+	case "pg.copy_from":
+		chunks := make([]io.Reader, len(step.Chunks))
+		for i, chunk := range step.Chunks {
+			chunks[i] = strings.NewReader(chunk)
+		}
+		tag, err := s.conn.PgConn().CopyFrom(ctx, io.MultiReader(chunks...), sql)
+		if err != nil {
+			return nil, err
+		}
+		return contract.Rows(tag.String(), affectedRows(tag), nil, nil), nil
+	case "pg.copy_to":
+		var output bytes.Buffer
+		if _, err := s.conn.PgConn().CopyTo(ctx, &output, sql); err != nil {
+			return nil, err
+		}
+		return contract.Bytes(output.Bytes()), nil
 	case "pg.query", "pg.exec":
 	case "pg.query_params", "pg.exec_params":
 		mode = pgx.QueryExecModeExec
@@ -345,4 +378,29 @@ func (s *Session) Classify(err error) (string, string) {
 		}
 	}
 	return contract.CommonError(err)
+}
+
+func (s *Session) poolRecycle(ctx context.Context, db *sql.DB, step contract.Step) (contract.Value, error) {
+	return contract.PoolRecycle(ctx, db, step.DirtySQL, func(borrowed *sql.Conn) (contract.Value, error) {
+		if step.Channel != "" {
+			if _, err := s.execute(ctx, contract.Step{Op: "pg.notify", Channel: step.Channel, Payload: step.Payload}); err != nil {
+				return nil, err
+			}
+		}
+		var value contract.Value
+		err := borrowed.Raw(func(driverConn any) error {
+			conn := driverConn.(*stdlib.Conn).Conn()
+			if conn.PgConn().TxStatus() != 'I' {
+				return contract.Failure(contract.ProtocolViolation, "PostgreSQL borrower retained an open transaction")
+			}
+			rows, err := conn.Query(ctx, step.SQL, pgx.QueryExecModeSimpleProtocol)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			value = encodeRows(rows)
+			return rows.Err()
+		})
+		return value, err
+	})
 }

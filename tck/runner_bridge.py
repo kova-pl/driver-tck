@@ -496,6 +496,8 @@ class Suite:
                 raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
                 entry = self.target.stage_keel_runner(self.build_dir)
+                if entry.parent == self.build_dir / "src" and self.target.driver_packages.get("pg") == "std.pg":
+                    shutil.copy2(ROOT / "runners/keel/unbound/pg_production.keel", entry.parent / "pg_production.keel")
             except OSError as exc:
                 message = f"cannot stage Keel runner: {exc}"
                 self.build_errors[runner] = message

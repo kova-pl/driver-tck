@@ -88,6 +88,18 @@ type Step struct {
 	Records            []Record    `json:"records"`
 	MaxRecords         int         `json:"max_records"`
 	TimeoutMS          int         `json:"timeout_ms"`
+	Checks             []string    `json:"checks"`
+	Sidecar            string      `json:"sidecar"`
+	Table              string      `json:"table"`
+	Column             string      `json:"column"`
+	RowID              int64       `json:"rowid"`
+	Writes             []BlobWrite `json:"writes"`
+	Reads              []BlobRead  `json:"reads"`
+	RowLimit           int         `json:"row_limit"`
+	ResetAfterRows     int         `json:"reset_after_rows"`
+	DirtySQL           []string    `json:"dirty_sql"`
+	AcquireTimeoutMS   int         `json:"acquire_timeout_ms"`
+	CancelWaiter       bool        `json:"cancel_waiter"`
 	CancelAfterMS      int         `json:"cancel_after_ms"`
 	HeadersWanted      []string    `json:"headers_wanted"`
 	Compression        string      `json:"compression"`
@@ -116,6 +128,16 @@ func (s Step) SentinelToken() string {
 		return *s.Token
 	}
 	return "keel_sync_ok"
+}
+
+type BlobWrite struct {
+	Offset   int64  `json:"offset"`
+	ValueB64 string `json:"value_b64"`
+}
+
+type BlobRead struct {
+	Offset int64 `json:"offset"`
+	Length int64 `json:"length"`
 }
 
 type Header struct {

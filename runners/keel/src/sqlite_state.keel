@@ -2,8 +2,11 @@
 package x.sqlite
 
 import std.collections.{Vec}
-import std.internal.rt.{keel_sqlite_bind_parameter_count, keel_sqlite_column_count, keel_sqlite_changes,
-    keel_sqlite_total_changes}
+// Both driver layouts export these bridge symbols. The standalone driver's
+// declarations are private to its FFI module.
+extern "c" fn keel_sqlite_bind_parameter_count(stmt: i64) -> i32
+extern "c" fn keel_sqlite_changes(db: i64) -> i64
+extern "c" fn keel_sqlite_total_changes(db: i64) -> i64
 
 pub fn tck_sqlite_run_stmt(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) -> Result[SqliteRows, SqliteError] {
     let handle = try stmt.require_open()
@@ -29,8 +32,7 @@ pub fn tck_sqlite_run_stmt(stmt: SqliteStmt, params: Vec[SqliteValue], query: bo
 }
 
 pub fn tck_sqlite_stmt_has_columns(stmt: SqliteStmt) -> Result[bool, SqliteError] {
-    let handle = try stmt.require_open()
-    return Ok(unsafe { keel_sqlite_column_count(handle) } > 0)
+    return Ok((try stmt.column_count()) > 0)
 }
 
 pub fn tck_sqlite_total_changes(db: SqliteDb) -> i64 {

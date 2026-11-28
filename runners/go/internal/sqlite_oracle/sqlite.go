@@ -31,18 +31,26 @@ func New(target contract.Target) *Session {
 	return &Session{target: target}
 }
 
-func (s *Session) Connect(ctx context.Context) (err error) {
+func (s *Session) dsn() (string, error) {
 	dsn := s.target.Database
 	if dsn != ":memory:" {
 		path, err := filepath.Abs(dsn)
 		if err != nil {
-			return err
+			return "", err
 		}
 		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 		if s.target.ReadOnly {
 			uri.RawQuery = "mode=ro"
 		}
 		dsn = uri.String()
+	}
+	return dsn, nil
+}
+
+func (s *Session) Connect(ctx context.Context) (err error) {
+	dsn, err := s.dsn()
+	if err != nil {
+		return err
 	}
 	s.db, err = sql.Open("sqlite", dsn)
 	if err != nil {
@@ -168,6 +176,44 @@ func (s *Session) execute(ctx context.Context, step contract.Step) (contract.Val
 		}
 	}
 	switch step.Op {
+	case "sqlite.backup_to", "sqlite.backup_sidecar_guard":
+		return s.backup(ctx, step)
+	case "sqlite.blob_io":
+		return s.blobIO(ctx, step)
+	case "sqlite.stmt_stream":
+		return s.streamStatement(ctx, step)
+	case "sqlite.pool_wait", "sqlite.pool_lease_cycle", "sqlite.pool_recycle":
+		dsn, err := s.dsn()
+		if err != nil {
+			return nil, err
+		}
+		if step.Op == "sqlite.pool_recycle" {
+			uri, err := url.Parse(dsn)
+			if err != nil {
+				return nil, err
+			}
+			options := uri.Query()
+			options.Add("_pragma", "foreign_keys(1)")
+			uri.RawQuery = options.Encode()
+			dsn = uri.String()
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		contract.SingleConnectionPool(db)
+		if step.Op == "sqlite.pool_wait" {
+			return nil, contract.PoolWait(ctx, db, step)
+		}
+		if step.Op == "sqlite.pool_recycle" {
+			return contract.PoolRecycle(ctx, db, step.DirtySQL, func(conn *sql.Conn) (contract.Value, error) {
+				return encodeRows(conn.QueryContext(ctx, step.SQL))
+			})
+		}
+		return nil, contract.PoolLeaseCycle(ctx, db, "SELECT last_insert_rowid()",
+			"BEGIN; INSERT INTO pool_identity(rowid) VALUES (42); ROLLBACK")
+
 	case "sqlite.exec":
 		return s.affectedRows(ctx, func() (sql.Result, error) {
 			return s.conn.ExecContext(ctx, step.SQL)
@@ -241,7 +287,11 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return encodeRowsLimit(rows, 0)
+}
+
+func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, err error) {
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -252,7 +302,7 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 		dest[i] = &cells[i]
 	}
 	var data [][]contract.Value
-	for rows.Next() {
+	for (limit == 0 || len(data) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
@@ -283,6 +333,10 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 func (s *Session) Classify(err error) (string, string) {
 	var failure *sqlite.Error
 	switch {
+	case errors.Is(err, errBackupRecovery):
+		return contract.ServerRejected, strconv.Itoa(sqlite3.SQLITE_BUSY)
+	case errors.Is(err, errBlobRange):
+		return contract.ProtocolViolation, strconv.Itoa(sqlite3.SQLITE_RANGE)
 	case errors.As(err, &failure):
 		code := strconv.Itoa(failure.Code())
 		switch failure.Code() & 0xff {
@@ -393,4 +447,25 @@ func (s *Session) prepareOnce(ctx context.Context, statement string, params []an
 	return s.affectedRows(ctx, func() (sql.Result, error) {
 		return stmt.ExecContext(ctx, params...)
 	})
+}
+
+func (s *Session) streamStatement(ctx context.Context, step contract.Step) (_ contract.Value, err error) {
+	stmt, err := s.conn.PrepareContext(ctx, step.SQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, stmt.Close()) }()
+	rows, err := stmt.QueryContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	first, err := encodeRowsLimit(rows, step.ResetAfterRows)
+	if err != nil || step.ResetAfterRows == 0 {
+		return first, err
+	}
+	replay, err := encodeRows(stmt.QueryContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return contract.Value{"kind": "array", "items": []contract.Value{first, replay}}, nil
 }

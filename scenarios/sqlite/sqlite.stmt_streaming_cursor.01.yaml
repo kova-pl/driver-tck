@@ -1,0 +1,39 @@
+schema_version: "1.0"
+id: sqlite.stmt_streaming_cursor.01
+description: Read one row from a SQLite statement, reset it, and drain every row before closing it and running a sentinel.
+protocol: sqlite
+tier: l1
+driver_maturity: active
+fixture: {kind: sqlite, mode: memory}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: create, op: sqlite.exec, sql: 'CREATE TABLE stream_rows (id INTEGER PRIMARY KEY, label TEXT, payload BLOB)'}
+  - {id: seed, op: sqlite.exec, sql: "INSERT INTO stream_rows VALUES (1, 'café', X'00FF'), (2, NULL, X'78'), (3, '', X'')"}
+  - {id: stream, op: sqlite.stmt_stream, sql: 'SELECT id, label, payload FROM stream_rows ORDER BY id', reset_after_rows: 1}
+  - {id: sentinel, op: sqlite.sentinel}
+  - {id: close, op: close}
+expected:
+  - id: stream
+    tx_status: idle
+    conn_alive_after: true
+    value:
+      kind: array
+      items:
+        - kind: rows
+          command_tag: ''
+          affected_rows: 0
+          columns: [id, label, payload]
+          rows:
+            - [{kind: int, val: 1}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
+        - kind: rows
+          command_tag: ''
+          affected_rows: 0
+          columns: [id, label, payload]
+          rows:
+            - [{kind: int, val: 1}, {kind: text, val: café}, {kind: bytes_b64, val: AP8=}]
+            - [{kind: int, val: 2}, {kind: 'null'}, {kind: bytes_b64, val: eA==}]
+            - [{kind: int, val: 3}, {kind: text, val: ''}, {kind: bytes_b64, val: ''}]
+  - id: sentinel
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}

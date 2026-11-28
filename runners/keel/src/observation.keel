@@ -84,3 +84,16 @@ pub fn tls_category(error: TlsErr) -> String {
         _ => "tls_error",
     }
 }
+
+pub fn rowset_value(tag: String, affected: i64, columns: String, rows: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("kind", "rows")
+    json.field_str("command_tag", tag)
+    json.field_i64("affected_rows", affected)
+    json.field_raw("columns", columns)
+    json.field_raw("rows", rows)
+    json.end_object()
+    return json.finish()
+}

@@ -1,0 +1,167 @@
+package keel_tck_runner
+
+import audit
+import observation
+import request
+import std.bytes.{Bytes, ByteBuffer}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.fs.{FsErr, OsFs, path_dirname}
+import std.json.{JsonBuilder, JsonCursor}
+import x.sqlite.{SqliteConfig, SqliteDb}
+
+pub fn sqlite_decode_blob(encoded: String, invalid: Observation) -> Result[ByteBuffer, Observation] {
+    let bytes = base64_decode(encoded) catch |_| { return Err(invalid) }
+    let blob = Bytes.owned_with_capacity(bytes.len()) catch |_| { return Err(sqlite_oom()) }
+    for i in 0..bytes.len() {
+        blob.push_byte(bytes.at(i) orelse 0) catch |_| {
+            blob.destroy()
+            return Err(sqlite_oom())
+        }
+    }
+    return Ok(blob)
+}
+
+fn sqlite_backup_run(source: SqliteDb, path: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    source.backup_to(path) catch |error| { return Err(sqlite_failure(error)) }
+    let checks = get_raw(step, "checks") orelse "[]"
+    let invalid = failed("protocol_violation", "invalid SQLite backup checks")
+    let cursor = open_json_array(checks) catch |_| { return Err(invalid) }
+    let mut config = SqliteConfig.create(path)
+    config.read_only = true
+    config.create = false
+    let db = SqliteDb.open_with_config(config) catch |error| { return Err(sqlite_failure(error)) }
+    resources.acquire()
+    let mut closed = false
+    defer {
+        if !closed { db.close() catch |_| {} }
+        resources.release()
+    }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    while true {
+        let raw = (next_json_array_elem(cursor, checks) catch |_| { return Err(invalid) }) orelse { break }
+        let sql = JsonCursor.create(raw).read_string() catch |_| { return Err(invalid) }
+        let rows = db.query(sql) catch |error| { return Err(sqlite_failure(error)) }
+        defer rows.destroy()
+        json.elem_raw(try sqlite_rows_value(rows))
+    }
+    json.end_array()
+    closed = true
+    db.close() catch |error| { return Err(sqlite_failure(error)) }
+    return Ok("{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}")
+}
+
+fn sqlite_backup_guard(db: SqliteDb, fs: OsFs, file: String, path: String,
+                       sidecar: String) -> Result[String, Observation] {
+    if sidecar != "wal" && sidecar != "journal" {
+        return Err(failed("protocol_violation", "invalid SQLite backup sidecar"))
+    }
+    let recovery = file ++ "-" ++ sidecar
+    let destination_marker = "existing destination"
+    let sidecar_marker = "existing recovery sidecar"
+    let io_error = failed("transport_error", "cannot prepare SQLite backup destination")
+    fs.write_atomic(file, destination_marker) catch |_| { return Err(io_error) }
+    fs.write_atomic(recovery, sidecar_marker) catch |_| { return Err(io_error) }
+    db.backup_to(path) catch |error| {
+        let original = fs.read_to_string(file, 1024) catch |_| { return Err(io_error) }
+        let sidecar_contents = fs.read_to_string(recovery, 1024) catch |_| { return Err(io_error) }
+        if original != destination_marker || sidecar_contents != sidecar_marker {
+            return Err(failed("protocol_violation", "SQLite backup changed protected destination files"))
+        }
+        let mut obs = sqlite_failure(error)
+        if error.code == 5 && error.message == "SQLite backup destination has recovery sidecar files" {
+            obs.category = "server_rejected"
+        }
+        return Err(obs)
+    }
+    return Err(failed("protocol_violation", "SQLite backup accepted a destination with a recovery sidecar"))
+}
+
+pub fn sqlite_backup_value(db: SqliteDb, source: String, step: String,
+                           resources: ResourceAudit) -> Result[String, Observation] {
+    if source == ":memory:" { return Err(failed("protocol_violation", "SQLite backup requires a file fixture")) }
+    let parent = path_dirname(source)
+    let io_error = failed("transport_error", "cannot create SQLite backup directory")
+    let fs = OsFs.open(parent) catch |_| { return Err(io_error) }
+    defer fs.destroy()
+    let scratch = fs.temp_dir() catch |_| { return Err(io_error) }
+    let file = scratch ++ "/backup.db"
+    let path = parent ++ "/" ++ file
+    let result = if get_text(step, "op") == Some("sqlite.backup_sidecar_guard") {
+        sqlite_backup_guard(db, fs, file, path, get_text(step, "sidecar") orelse "")
+    } else {
+        sqlite_backup_run(db, path, step, resources)
+    }
+    let outcome = match result {
+        Ok(value) => observed(value),
+        Err(error) => error,
+    }
+    let paths: []String = [file ++ "-wal", file ++ "-shm", file ++ "-journal", file, scratch]
+    let mut cleaned = true
+    for i in 0..paths.len {
+        fs.remove(paths[i]) catch |error| {
+            if error != FsErr.NotFound { cleaned = false }
+        }
+    }
+    if !cleaned { return Err(failed("transport_error", "cannot remove SQLite backup files")) }
+    if outcome.category != "none" { return Err(outcome) }
+    return Ok(outcome.value)
+}
+
+pub fn sqlite_blob_value(db: SqliteDb, step: String, resources: ResourceAudit) -> Result[String, Observation] {
+    let invalid = failed("protocol_violation", "invalid SQLite BLOB coordinates")
+    let table = get_text(step, "table") orelse { return Err(invalid) }
+    let column = get_text(step, "column") orelse { return Err(invalid) }
+    let rowid = get_int(step, "rowid") orelse { return Err(invalid) }
+    let writes = get_raw(step, "writes") orelse "[]"
+    let reads = get_raw(step, "reads") orelse "[]"
+    let write_cursor = open_json_array(writes) catch |_| { return Err(invalid) }
+    let read_cursor = open_json_array(reads) catch |_| { return Err(invalid) }
+
+    db.exec("SAVEPOINT tck_blob_io") catch |error| { return Err(sqlite_failure(error)) }
+    let mut committed = false
+    defer {
+        if !committed && db.is_open() {
+            if let Err(_) = db.exec("ROLLBACK TO tck_blob_io; RELEASE tck_blob_io") {
+                db.close() catch |_| {}
+            }
+        }
+    }
+    let blob = db.open_blob("main", table, column, rowid, true) catch |error| { return Err(sqlite_failure(error)) }
+    resources.acquire()
+    let mut closed = false
+    defer {
+        if !closed { blob.close() catch |_| {} }
+        resources.release()
+    }
+    let len = blob.len() catch |error| { return Err(sqlite_failure(error)) }
+    while true {
+        let write = (next_json_array_elem(write_cursor, writes) catch |_| { return Err(invalid) }) orelse { break }
+        let offset = get_int(write, "offset") orelse { return Err(invalid) }
+        let encoded = get_text(write, "value_b64") orelse { return Err(invalid) }
+        let bytes = try sqlite_decode_blob(encoded, invalid)
+        defer bytes.destroy()
+        blob.write(offset, bytes) catch |error| { return Err(sqlite_failure(error)) }
+    }
+    let buffer = Bytes.owned_with_capacity(0) catch |_| { return Err(sqlite_oom()) }
+    defer buffer.destroy()
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    json.elem_raw(int_value(len))
+    while true {
+        let read = (next_json_array_elem(read_cursor, reads) catch |_| { return Err(invalid) }) orelse { break }
+        let offset = get_int(read, "offset") orelse { return Err(invalid) }
+        let size = get_int(read, "length") orelse { return Err(invalid) }
+        blob.read_into(offset, size, buffer) catch |error| { return Err(sqlite_failure(error)) }
+        json.elem_raw(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(buffer))))
+    }
+    json.end_array()
+
+    closed = true
+    blob.close() catch |error| { return Err(sqlite_failure(error)) }
+    db.exec("RELEASE tck_blob_io") catch |error| { return Err(sqlite_failure(error)) }
+    committed = true
+    return Ok("{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}")
+}

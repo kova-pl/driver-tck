@@ -53,7 +53,7 @@ pub fn pg_failure(error: PgError) -> Observation {
     return obs
 }
 
-fn affected_rows(tag: String) -> i64 {
+pub fn affected_rows(tag: String) -> i64 {
     let first_space = find_byte_offset(tag, " ", 0) orelse { return 0 }
     let command = byte_slice(tag, 0, first_space)
     if command != "INSERT" && command != "UPDATE" && command != "DELETE" &&
@@ -210,7 +210,7 @@ fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit
     return Ok(void_value())
 }
 
-fn pg_pushes(client: PgClient) -> String {
+pub fn pg_pushes(client: PgClient) -> String {
     let notices = client.drain_notifications()
     defer {
         while let Some(notice) = notices.pop() { notice.destroy() }

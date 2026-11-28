@@ -1,0 +1,34 @@
+schema_version: "1.0"
+id: sqlite.pool_dirty_session_cleanup.01
+description: A returned SQLite writer rolls back uncommitted writes and restores foreign key enforcement before reborrow.
+protocol: sqlite
+tier: l1
+driver_maturity: active
+fixture:
+  kind: sqlite
+  mode: file
+  wal: true
+  setup:
+    - {id: schema, op: sqlite.exec, sql: CREATE TABLE items (id INTEGER PRIMARY KEY)}
+    - {id: seed, op: sqlite.exec, sql: INSERT INTO items VALUES (1)}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - id: transaction
+    op: sqlite.pool_recycle
+    dirty_sql: [BEGIN, INSERT INTO items VALUES (2)]
+    sql: SELECT id FROM items ORDER BY id
+  - id: foreign_keys
+    op: sqlite.pool_recycle
+    dirty_sql: [PRAGMA foreign_keys = OFF]
+    sql: PRAGMA foreign_keys
+  - {id: close, op: close}
+expected:
+  - id: transaction
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [id], rows: [[{kind: int, val: 1}]]}
+  - id: foreign_keys
+    tx_status: idle
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [foreign_keys], rows: [[{kind: int, val: 1}]]}

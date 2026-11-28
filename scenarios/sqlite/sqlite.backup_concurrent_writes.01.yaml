@@ -1,0 +1,80 @@
+schema_version: "1.0"
+id: sqlite.backup_concurrent_writes.01
+description: An online WAL backup includes a committed writer batch and excludes batches in the write transaction held open across the copy.
+protocol: sqlite
+tier: l1
+driver_maturity: active
+fixture:
+  kind: sqlite
+  mode: file
+  wal: true
+  busy_timeout_ms: 1000
+  setup:
+    - {id: schema, op: sqlite.exec, sql: 'CREATE TABLE events (id INTEGER PRIMARY KEY, label TEXT NOT NULL)'}
+    - {id: seed, op: sqlite.exec, sql: "INSERT INTO events VALUES (1, 'seed'), (2, 'seed')"}
+  post_check:
+    - {id: source, op: sqlite.query, sql: SELECT count(*) AS total FROM events}
+  post_check_expected:
+    - {id: source, value: {kind: rows, command_tag: '', affected_rows: 0, columns: [total], rows: [[{kind: int, val: 8}]]}}
+runners: [keel, go]
+steps:
+  - {id: connect, op: connect}
+  - {id: sentinel, op: sqlite.sentinel}
+  - {id: close, op: close}
+concurrency:
+  workers: 2
+  mode: roles
+  roles:
+    - name: writer
+      sync:
+        pending_first: {signal: writer_started}
+        pending_second: {wait_for: backup_ready}
+        commit_pending: {wait_for: backup_done}
+      steps:
+        - {id: connect, op: connect}
+        - {id: begin_first, op: sqlite.begin_immediate}
+        - {id: first_batch, op: sqlite.exec, sql: "INSERT INTO events VALUES (3, 'committed'), (4, 'committed')"}
+        - {id: commit_first, op: sqlite.commit}
+        - {id: begin_pending, op: sqlite.begin_immediate}
+        - {id: pending_first, op: sqlite.exec, sql: "INSERT INTO events VALUES (5, 'pending'), (6, 'pending')"}
+        - {id: pending_second, op: sqlite.exec, sql: "INSERT INTO events VALUES (7, 'pending'), (8, 'pending')"}
+        - {id: commit_pending, op: sqlite.commit}
+        - {id: close, op: close}
+      expected:
+        - {id: pending_first, tx_status: in_tx}
+        - {id: pending_second, tx_status: in_tx}
+        - {id: commit_pending, tx_status: idle}
+    - name: backup
+      sync:
+        ready: {wait_for: writer_started, signal: backup_ready}
+        copy: {signal: backup_done}
+      steps:
+        - {id: connect, op: connect}
+        - {id: ready, op: sqlite.sentinel}
+        - id: copy
+          op: sqlite.backup_to
+          checks:
+            - PRAGMA integrity_check
+            - SELECT id, label FROM events ORDER BY id
+        - {id: sentinel, op: sqlite.sentinel}
+        - {id: close, op: close}
+      expected:
+        - id: copy
+          tx_status: idle
+          conn_alive_after: true
+          value:
+            kind: array
+            items:
+              - {kind: rows, command_tag: '', affected_rows: 0, columns: [integrity_check], rows: [[{kind: text, val: ok}]]}
+              - kind: rows
+                command_tag: ''
+                affected_rows: 0
+                columns: [id, label]
+                rows:
+                  - [{kind: int, val: 1}, {kind: text, val: seed}]
+                  - [{kind: int, val: 2}, {kind: text, val: seed}]
+                  - [{kind: int, val: 3}, {kind: text, val: committed}]
+                  - [{kind: int, val: 4}, {kind: text, val: committed}]
+        - id: sentinel
+          conn_alive_after: true
+          value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
