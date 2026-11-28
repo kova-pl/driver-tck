@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -63,7 +65,11 @@ func (s *poolWaitSession) Execute(ctx context.Context, step Step) (Value, []Valu
 }
 
 func TestPoolWaitReportsInitialLeaseFailure(t *testing.T) {
-	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+	for _, cause := range []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		fmt.Errorf("socket read: %w", os.ErrDeadlineExceeded),
+	} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			db := SingleConnectionPool(sql.OpenDB(failingPoolConnector{err: cause}))
 			defer db.Close()

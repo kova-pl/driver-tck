@@ -107,12 +107,15 @@ func observe(ctx context.Context, timeout time.Duration, session Session, step S
 		acquireTimedOut := errors.As(err, &acquireTimeout)
 		waiterCancelled := errors.Is(err, errWaiterCancelled)
 		switch {
+		case setupFailed:
+			obs.ErrorCategory, obs.ProtocolCode = session.Classify(setup.cause)
+			if obs.ErrorCategory == Timeout || obs.ErrorCategory == Cancelled {
+				obs.ErrorCategory, obs.ProtocolCode = TransportError, ""
+			}
 		case acquireTimedOut:
 			obs.ErrorCategory = Timeout
 		case waiterCancelled:
 			obs.ErrorCategory = Cancelled
-		case setupFailed && (errors.Is(setup.cause, context.DeadlineExceeded) || errors.Is(setup.cause, context.Canceled)):
-			obs.ErrorCategory = TransportError
 		default:
 			obs.ErrorCategory, obs.ProtocolCode = session.Classify(err)
 		}
