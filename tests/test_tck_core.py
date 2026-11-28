@@ -191,6 +191,14 @@ class ScenarioStepSchemaTests(unittest.TestCase):
                 with self.assertRaises(SchemaError):
                     self.validate_step(step | {"cancel_after_ms": 9223372036855})
 
+    def test_streaming_row_limits_fit_signed_int64(self):
+        for op, field in (("mysql.stream_query", "row_limit"), ("sqlite.stmt_stream", "reset_after_rows")):
+            with self.subTest(op=op, field=field):
+                step = {"id": "step", "op": op, "sql": "SELECT 1"}
+                self.validate_step(step | {field: 9223372036854775807})
+                with self.assertRaises(SchemaError):
+                    self.validate_step(step | {field: 9223372036854775808})
+
 
 class PackageRootTests(unittest.TestCase):
     def setUp(self):

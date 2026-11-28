@@ -311,7 +311,7 @@ func encodeRows(rows *sql.Rows, err error) (contract.Value, error) {
 	return value, err
 }
 
-func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, stoppedEarly bool, err error) {
+func encodeRowsLimit(rows *sql.Rows, limit int64) (_ contract.Value, stoppedEarly bool, err error) {
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	columns, err := rows.Columns()
 	if err != nil {
@@ -323,7 +323,7 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, stoppedEarly 
 		dest[i] = &cells[i]
 	}
 	var data [][]contract.Value
-	for (limit == 0 || len(data) < limit) && rows.Next() {
+	for (limit == 0 || int64(len(data)) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, false, err
 		}
@@ -348,7 +348,7 @@ func encodeRowsLimit(rows *sql.Rows, limit int) (_ contract.Value, stoppedEarly 
 		}
 		data = append(data, row)
 	}
-	return contract.Rows("", 0, columns, data), limit > 0 && len(data) == limit, rows.Err()
+	return contract.Rows("", 0, columns, data), limit > 0 && int64(len(data)) == limit, rows.Err()
 }
 
 func (s *Session) Classify(err error) (string, string) {

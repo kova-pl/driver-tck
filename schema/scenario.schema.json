@@ -597,7 +597,8 @@
             },
             "row_limit": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9223372036854775807
             },
             "cancel_after_ms": {
               "$ref": "#/$defs/cancel_after_ms"
@@ -626,7 +627,8 @@
             },
             "reset_after_rows": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9223372036854775807
             },
             "cancel_after_ms": {
               "$ref": "#/$defs/cancel_after_ms"

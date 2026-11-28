@@ -95,8 +95,8 @@ type Step struct {
 	RowID              int64       `json:"rowid"`
 	Writes             []BlobWrite `json:"writes"`
 	Reads              []BlobRead  `json:"reads"`
-	RowLimit           int         `json:"row_limit"`
-	ResetAfterRows     int         `json:"reset_after_rows"`
+	RowLimit           int64       `json:"row_limit"`
+	ResetAfterRows     int64       `json:"reset_after_rows"`
 	DirtySQL           []string    `json:"dirty_sql"`
 	AcquireTimeoutMS   int         `json:"acquire_timeout_ms"`
 	CancelWaiter       bool        `json:"cancel_waiter"`

@@ -357,7 +357,7 @@ func encodeRows(rows *sql.Rows) (contract.Value, error) {
 	return value, errors.Join(err, rows.Close())
 }
 
-func encodeResultSet(rows *sql.Rows, limit int) (contract.Value, error) {
+func encodeResultSet(rows *sql.Rows, limit int64) (contract.Value, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -372,7 +372,7 @@ func encodeResultSet(rows *sql.Rows, limit int) (contract.Value, error) {
 		dest[i] = &values[i]
 	}
 	var data [][]contract.Value
-	for (limit == 0 || len(data) < limit) && rows.Next() {
+	for (limit == 0 || int64(len(data)) < limit) && rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
