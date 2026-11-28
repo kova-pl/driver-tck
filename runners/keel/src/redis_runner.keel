@@ -1,7 +1,6 @@
 package keel_tck_runner
 
 import audit
-import redis_state
 import observation
 import request
 import session_storage
@@ -11,7 +10,7 @@ import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 import std.mem.{UnsafeCell}
-import std.redis.{RedisClient, RedisArg, RedisErr, RedisPipeline, RedisValue}
+import x.redis.{RedisClient, RedisArg, RedisErr, RedisPipeline, RedisValue}
 import std.text.{parse_i64, starts_with}
 
 struct RedisMode {
@@ -292,14 +291,14 @@ fn redis_ack_text(value: RedisValue) -> String {
     }
 }
 
-fn redis_subscription_ack(items: Vec[RedisValue], channel: String) -> bool {
+fn tck_redis_subscription_ack(items: Vec[RedisValue], channel: String) -> bool {
     if items.len() != 3 { return false }
     let kind = items.get(0) orelse { return false }
     let name = items.get(1) orelse { return false }
     return redis_ack_text(kind) == "subscribe" && redis_ack_text(name) == channel
 }
 
-fn redis_subscribe(client: RedisClient, step: String, version: i64, resources: ResourceAudit) -> Observation {
+fn redis_subscribe(client: RedisClient, step: String, resources: ResourceAudit) -> Observation {
     let channel = get_text(step, "channel") orelse ""
     if channel == "" {
         let mut obs = redis_failure(RedisErr.Protocol, false)
@@ -311,36 +310,22 @@ fn redis_subscribe(client: RedisClient, step: String, version: i64, resources: R
     defer clear_args(args, resources)
     args.push(RedisArg.Text("SUBSCRIBE"))
     args.push(RedisArg.Text(channel))
-    let pushes = Vec[RedisValue].create()
-    resources.acquire()
-    defer { pushes.destroy(); resources.release() }
-    let reply = if version == 3 { tck_redis_subscribe(client, args, pushes) } else { client.command(args) }
+    let reply = client.command(args)
     let mut obs = match reply {
         Ok(reply) => {
             resources.acquire()
             defer { reply.destroy(); resources.release() }
             let valid = match reply.data() {
-                RedisValue.Push(items) => redis_subscription_ack(items, channel),
-                RedisValue.Array(items) => redis_subscription_ack(items, channel),
+                RedisValue.Push(items) => tck_redis_subscription_ack(items, channel),
+                RedisValue.Array(items) => tck_redis_subscription_ack(items, channel),
                 _ => false,
             }
             if valid { observed(redis_value(reply)) } else { redis_failure(RedisErr.Protocol, false) }
         },
         Err(error) => redis_failure(error, false),
     }
-    obs.alive = tck_redis_alive(client)
-    let mut json = JsonBuilder.create()
-    defer json.close()
-    json.begin_array()
-    let mut i = 0
-    while i < pushes.len() {
-        let push = pushes.get(i) orelse { break }
-        json.elem_raw(redis_value(push))
-        push.destroy()
-        i += 1
-    }
-    json.end_array()
-    obs.pushes = json.finish()
+    obs.alive = client.is_open()
+    obs.pushes = take_pushes(client, resources)
     return obs
 }
 
@@ -451,7 +436,7 @@ pub fn redis_step(session: RedisSession, op: String, step: String, resources: Re
     let client = session_load[RedisClient](session.client)
     let mut mode = session.mode.get()
     if op == "redis.subscribe" {
-        let obs = redis_subscribe(client, step, mode.version, resources)
+        let obs = redis_subscribe(client, step, resources)
         if obs.category == "none" {
             mode.subscribed = true
             session.mode.set(mode)
@@ -465,7 +450,7 @@ pub fn redis_step(session: RedisSession, op: String, step: String, resources: Re
             session.mode.set(mode)
         }
         let mut failure = redis_failure(error, op == "redis.auth")
-        failure.alive = tck_redis_alive(client)
+        failure.alive = client.is_open()
         return failure
     }
     if op == "redis.hello" { mode.version = get_int(step, "version") orelse mode.version }

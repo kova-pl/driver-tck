@@ -1,12 +1,11 @@
 package keel_tck_runner
 
 import audit
-import pg_state
 import observation
 import request
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
-import std.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgRows, PgTxStatus}
+import x.pg.{PgBatch, PgBatchItem, PgClient, PgConfig, PgError, PgErrorKind, PgNotification, PgRows, PgTxStatus}
 import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, replace_all, starts_with}
 
 pub fn open_pg(target: Target) -> Result[PgClient, PgError] {
@@ -155,53 +154,39 @@ fn pg_sql(client: PgClient, op: String, step: String) -> Result[String, PgError]
     return Ok(prefix ++ identifier ++ suffix)
 }
 
-fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit, notices: Vec[TckPgNotice]) -> Result[String, PgError] {
+fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit) -> Result[String, PgError] {
     let queries = get_raw(step, "queries") orelse "[]"
     let invalid = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL queries" }
     let cursor = open_json_array(queries) catch |_| { return Err(invalid) }
-    let batch = Vec[TckPgQuery].create()
+    let batch = try PgBatch.create()
     resources.acquire()
-    defer {
-        while true {
-            let query = batch.pop() orelse { break }
-            query.params.destroy()
-            resources.release()
-        }
-        batch.destroy()
-        resources.release()
-    }
+    defer { batch.destroy(); resources.release() }
     while true {
         let query = (next_json_array_elem(cursor, queries) catch |_| { return Err(invalid) }) orelse { break }
         let sql = get_text(query, "sql") orelse { return Err(invalid) }
         let params = Vec[Option[String]].create()
         resources.acquire()
-        batch.push(TckPgQuery { sql: sql, params: params })
+        defer { params.destroy(); resources.release() }
         try read_pg_params(query, params)
+        try batch.queue_params(sql, params)
     }
-    let results = Vec[TckPgResult].create()
+    let results = try client.send_batch(batch)
     resources.acquire()
-    defer {
-        while true {
-            let item = results.pop() orelse { break }
-            if let TckPgResult.Rows(rows) = item { rows.destroy() }
-        }
-        results.destroy()
-        resources.release()
-    }
-    try tck_pg_pipeline(client, batch, notices, results)
+    defer { results.destroy(); resources.release() }
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
     let mut i = 0
-    while i < batch.len() {
+    while i < results.len() {
         let item = results.get(i)
         if let Some(result) = item {
             match result {
-                TckPgResult.Rows(rows) => { json.elem_raw(pipeline_item_value("none", rows_value(rows, true))) },
-                TckPgResult.Rejected(error) => { json.elem_raw(pipeline_item_value(pg_failure(error).category, scalar("error", error.message))) },
+                PgBatchItem.Rows(rows) => { json.elem_raw(pipeline_item_value("none", rows_value(rows, true))) },
+                PgBatchItem.Rejected(error) => { json.elem_raw(pipeline_item_value(pg_failure(error).category, scalar("error", error.message))) },
+                PgBatchItem.Skipped => {
+                    json.elem_raw(pipeline_item_value("server_rejected", scalar("error", "pipeline query skipped after previous error")))
+                },
             }
-        } else {
-            json.elem_raw(pipeline_item_value("server_rejected", scalar("error", "pipeline query skipped after previous error")))
         }
         i += 1
     }
@@ -209,15 +194,15 @@ fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit, notices
     return Ok("{\"kind\":\"pipeline\",\"items\":" ++ json.finish() ++ "}")
 }
 
-fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit, notices: Vec[TckPgNotice]) -> Result[String, PgError] {
-    if op == "pg.pipeline" { return pg_pipeline(client, step, resources, notices) }
+fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    if op == "pg.pipeline" { return pg_pipeline(client, step, resources) }
     let sql = try pg_sql(client, op, step)
     let extended = op == "pg.query_params" || op == "pg.exec_params"
     let params = Vec[Option[String]].create()
     resources.acquire()
     defer { params.destroy(); resources.release() }
     if extended { try read_pg_params(step, params) }
-    let rows = try tck_pg_query(client, sql, params, extended, notices)
+    let rows = if extended { try client.query_params(sql, params) } else { try client.query(sql) }
     resources.acquire()
     defer { rows.destroy(); resources.release() }
     if op == "pg.query" || op == "pg.query_params" || op == "pg.sentinel" { return Ok(rows_value(rows, true)) }
@@ -225,7 +210,12 @@ fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit
     return Ok(void_value())
 }
 
-fn pg_pushes(notices: Vec[TckPgNotice]) -> String {
+fn pg_pushes(client: PgClient) -> String {
+    let notices = client.drain_notifications()
+    defer {
+        while let Some(notice) = notices.pop() { notice.destroy() }
+        notices.destroy()
+    }
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
@@ -250,20 +240,17 @@ pub fn pg_step(client: PgClient, op: String, step: String, resources: ResourceAu
         obs.message = "unknown PostgreSQL operation"
         return obs
     }
-    let notices = Vec[TckPgNotice].create()
-    resources.acquire()
-    defer { notices.destroy(); resources.release() }
-    let value = pg_value(client, op, step, resources, notices) catch |error| {
+    let value = pg_value(client, op, step, resources) catch |error| {
         let mut obs = pg_failure(error)
-        if tck_pg_alive(client) {
+        if client.is_open() {
             let state = pg_observed(client, void_value())
             obs.tx = state.tx
             obs.alive = true
         }
-        obs.pushes = pg_pushes(notices)
+        obs.pushes = pg_pushes(client)
         return obs
     }
     let mut obs = pg_observed(client, value)
-    obs.pushes = pg_pushes(notices)
+    obs.pushes = pg_pushes(client)
     return obs
 }

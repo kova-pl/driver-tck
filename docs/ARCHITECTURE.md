@@ -123,4 +123,4 @@ First-party Keel drivers live in `/Users/jihuayu/code/keel/x/` under the `x.<dri
 - `keel-x` (default): maps `http -> std.http`, `pg -> x.pg`, `redis -> x.redis`, `mysql -> x.mysql`, `kafka -> x.kafka`, `sqlite -> x.sqlite` (all 6 `active`).
 - `keel-stdlib-compat` (legacy compat): maps `http -> std.http`, `pg -> std.pg`, `redis -> std.redis`.
 
-When building `runners/keel/src/main.keel`, `tck/targets.py` (`Target.stage_keel_runner`) symlinks `std` and `x` from `keel_root` into a staged build directory, rewrites `import`/`package std.(pg|redis)` declarations to match the selected target's `driver_packages`, and adapts `pg_state.keel` / `redis_state.keel` for `x.*` `std.mem.UnsafeCell` state access (`client.state.get().wire`).
+When building `runners/keel/src/main.keel`, `tck/targets.py` (`Target.stage_keel_runner`) symlinks `std` and `x` from `keel_root` into a staged build directory and rewrites `import`/`package std.(pg|redis)` declarations to match the selected target's `driver_packages`.

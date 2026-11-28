@@ -105,14 +105,12 @@ class CatalogTests(unittest.TestCase):
             default = resolve_target()
             legacy = resolve_target("keel-stdlib-compat")
         self.assertEqual(default.name, "keel-x")
-        for target, namespace, accessor in ((default, "x", "get()"), (legacy, "std", "value")):
+        for target, namespace in ((default, "x"), (legacy, "std")):
             with self.subTest(target=target.name), TemporaryDirectory() as directory:
                 sources = target.stage_keel_runner(Path(directory)).parent
                 for protocol in ("pg", "redis"):
                     self.assertIn(f"import {namespace}.{protocol}.", (sources / f"{protocol}_runner.keel").read_text())
-                    state = (sources / f"{protocol}_state.keel").read_text()
-                    self.assertIn(f"package {namespace}.{protocol}", state)
-                    self.assertIn(f"client.state.{accessor}.wire", state)
+                    self.assertFalse((sources / f"{protocol}_state.keel").exists())
                 self.assertIn("import std.http.", (sources / "http_runner.keel").read_text())
                 for protocol in ("mysql", "kafka", "sqlite"):
                     adapter = (sources / f"{protocol}_runner.keel").read_text()
