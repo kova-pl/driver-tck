@@ -3,8 +3,8 @@ package keel_tck_runner
 import observation
 import request
 import std.json.{JsonCursor}
-import std.io.{Reactor}
 import std.mem.{UnsafeCell}
+import std.sync.{Completion, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 import x.sql.{PoolErr, PoolStats}
 
@@ -59,6 +59,8 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
 
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
+    let completed = Completion.try_create() orelse { return Err(failed("oom", "cannot allocate pool waiter completion")) }
+    defer completed.destroy()
     let step_deadline = current_deadline()
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
     let scope = TaskScope.create(tasks, deadline)
@@ -78,6 +80,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             _ => -1,
         }
         result.set(PoolWaitResult { status: status, finished_ns: finished_ns, waited_ns: finished_ns - started_ns })
+        completed.complete()
     }) catch |error| {
         if let SpawnErr.ShuttingDown = error {
             if step_deadline > 0 && monotonic_now_ns() >= step_deadline {
@@ -88,13 +91,21 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     }
 
     if cancel_waiter {
-        let timer = Reactor.create()
-        defer timer.destroy()
-        while stats(pool).waiting == 0 && monotonic_now_ns() < deadline {
-            timer.sleep_ns(1000000) catch |_| { return Err(pool_unexpected("cannot wait for pool contention")) }
+        while monotonic_now_ns() < deadline {
+            if stats(pool).waiting > 0 {
+                scope.cancel()
+                break
+            }
+            // The waiter can enter and leave the queue between polls.
+            match completed.wait_until(monotonic_now_ns() + 1000000) {
+                Ok(_) => { break },
+                Err(SyncErr.Canceled) => { break },
+                Err(SyncErr.TimedOut) => {
+                    if step_deadline > 0 && monotonic_now_ns() >= step_deadline { break }
+                },
+                Err(_) => { return Err(pool_unexpected("cannot wait for pool contention")) },
+            }
         }
-        if stats(pool).waiting != 1 { return Err(pool_unexpected("pool waiter did not queue")) }
-        scope.cancel()
     }
     let joined = scope.join()
     let current = stats(pool)
@@ -112,7 +123,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             Err(pool_unexpected("pool waiter did not run"))
         },
         1 => {
-            if !cancel_waiter && !step_expired && waiter.waited_ns < pool_min_wait_ns(timeout_ms) {
+            if !step_expired && waiter.waited_ns < pool_min_wait_ns(timeout_ms) {
                 return Err(pool_unexpected("pool acquisition timed out before the configured wait deadline"))
             }
             let mut failure = failed("timeout", "pool acquisition timed out")
