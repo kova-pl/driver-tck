@@ -11,10 +11,25 @@ runners: [keel, go]
 steps:
   - {id: connect, op: connect}
   - {id: timeout, op: mysql.pool_wait, acquire_timeout_ms: 60}
+  - {id: timeout_sentinel, op: mysql.sentinel}
   - {id: cancel, op: mysql.pool_wait, acquire_timeout_ms: 1500, cancel_waiter: true}
+  - {id: cancel_sentinel, op: mysql.sentinel}
   - {id: lease_cycle, op: mysql.pool_lease_cycle}
+  - {id: lease_sentinel, op: mysql.sentinel}
   - {id: close, op: close}
 expected:
   - {id: timeout, outcome: err, error_category: timeout, value: {kind: void}, conn_alive_after: true}
+  - id: timeout_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
   - {id: cancel, outcome: err, error_category: cancelled, value: {kind: void}, conn_alive_after: true}
+  - id: cancel_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
   - {id: lease_cycle, outcome: ok, value: {kind: void}, conn_alive_after: true}
+  - id: lease_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: '', affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}

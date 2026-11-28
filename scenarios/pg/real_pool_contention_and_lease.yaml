@@ -11,10 +11,25 @@ runners: [keel, go]
 steps:
   - {id: connect, op: connect}
   - {id: timeout, op: pg.pool_wait, acquire_timeout_ms: 60}
+  - {id: timeout_sentinel, op: pg.sentinel}
   - {id: cancel, op: pg.pool_wait, acquire_timeout_ms: 1500, cancel_waiter: true}
+  - {id: cancel_sentinel, op: pg.sentinel}
   - {id: lease_cycle, op: pg.pool_lease_cycle}
+  - {id: lease_sentinel, op: pg.sentinel}
   - {id: close, op: close}
 expected:
   - {id: timeout, outcome: err, error_category: timeout, value: {kind: void}, conn_alive_after: true}
+  - id: timeout_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
   - {id: cancel, outcome: err, error_category: cancelled, value: {kind: void}, conn_alive_after: true}
+  - id: cancel_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
   - {id: lease_cycle, outcome: ok, value: {kind: void}, conn_alive_after: true}
+  - id: lease_sentinel
+    outcome: ok
+    conn_alive_after: true
+    value: {kind: rows, command_tag: SELECT 1, affected_rows: 0, columns: [sentinel], rows: [[{kind: text, val: keel_sync_ok}]]}
