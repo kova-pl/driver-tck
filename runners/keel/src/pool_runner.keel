@@ -38,7 +38,10 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     let acquire = adapter.acquire
     let discard = adapter.discard
     let stats = adapter.stats
-    let held = acquire(pool) catch |error| { return Err(adapter.failure(error)) }
+    let held = acquire(pool) catch |error| {
+        let cause = adapter.failure(error)
+        return Err(failed("transport_error", "pool contention setup failed to acquire initial lease: " ++ cause.message))
+    }
     defer { discard(pool, held) catch |_| {} }
 
     let tasks = TaskMgr.isolated(1, 2)

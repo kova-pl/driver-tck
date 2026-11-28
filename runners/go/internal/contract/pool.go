@@ -17,7 +17,7 @@ func SingleConnectionPool(db *sql.DB) *sql.DB {
 func PoolWait(ctx context.Context, db *sql.DB, step Step) error {
 	held, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return Failure(TransportError, "pool contention setup failed to acquire initial lease: "+err.Error())
 	}
 	defer held.Close()
 
