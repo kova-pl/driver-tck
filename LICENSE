@@ -1,0 +1,26 @@
+Kovar Dual License (Apache-2.0 OR MIT)
+
+Copyright (c) 2026 Huayu Ji and Kovar Contributors
+
+Unless explicitly stated otherwise, all original files in this repository are
+dual-licensed under either of:
+
+  * Apache License, Version 2.0 (LICENSE-APACHE or
+    https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT License (LICENSE-MIT or https://opensource.org/licenses/MIT)
+
+at your option (SPDX-License-Identifier: Apache-2.0 OR MIT).
+
+Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this repository by you, as defined in the Apache-2.0 license,
+shall be dual-licensed as above, without any additional terms or conditions.
+
+Third-Party Components
+
+This repository may include third-party data files, test fixtures, or code
+components governed by their own licenses. Such files are NOT relicensed under
+Apache-2.0 OR MIT; their original copyright notices and license terms remain in
+effect. See THIRD_PARTY_NOTICES.md (when present) and individual file headers
+for details.
