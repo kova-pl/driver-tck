@@ -4,14 +4,14 @@ This repository is the standalone Driver Technology Compatibility Kit (TCK) for 
 
 ## 1. Repository & Driver Topology
 
-- **TCK Repo**: `/Users/jihuayu/code/keel-driver-tck`
+- **TCK Repo**: `<workspace>/keel-driver-tck`
 - **Coverage**: **120 scenarios** (`63 l1`, `42 l2`, `11 crosstalk`, `4 soak`) + **44 deterministic wire twins** (`wire_twins/`)
 - **Unit Suites**: `61` Python tests (`tests/`), `57` wire-twin tests (`wire_twins/`), `8` Go test packages (`runners/go/`)
-- **First-Party Keel Drivers** (in `/Users/jihuayu/code/keel`, all 6 **`active`** on `keel-x`):
+- **First-Party Keel Drivers** (in `../keel`, all 6 **`active`** on `keel-x`):
   - `std.http` (27), `x.pg` (25), `x.redis` (22), `x.mysql` (17), `x.kafka` (15), `x.sqlite` (14)
 - **Target Bindings (`tck.targets.json`)**:
   - `keel-x` *(default)*: binds `http -> std.http`, `pg -> x.pg`, `redis -> x.redis`, `mysql -> x.mysql`, `kafka -> x.kafka`, `sqlite -> x.sqlite`
-  - `keel-data` uses the same bindings, with `keelc` and `std` from `/Users/jihuayu/code/keel` and `x` from `/Users/jihuayu/code/keel-data/x`.
+  - `keel-data` uses the same bindings, with `keelc` and `std` from `../keel` and `x` from `../keel-data/x`.
   - `keel-stdlib-compat` *(legacy compat)*: binds `http -> std.http`, `pg -> std.pg`, `redis -> std.redis`
   - Override target via `--driver-target <name>` or env `TCK_DRIVER_TARGET=<name>` (plus `TCK_KEEL_ROOT`, `TCK_KEELC`, `TCK_KEEL_RUNNER`, `TCK_GO_RUNNER`, `TCK_TARGETS_FILE`, `KEELC`).
   - Set `TCK_KEEL_DATA_ROOT` to the directory containing the standalone `x/` tree. Custom target bindings can set `package_roots.std` or `package_roots.x` with `${keel_root}` and `${keel_data_root}` substitutions. These explicit paths take precedence over checkout-derived roots. `env --format json` reports the resolved `package_roots`.
@@ -100,7 +100,7 @@ Every failed entry in `tck run --format json` is bounded to `<= 4096` bytes (`PA
 
 ## 5. Adding a New Driver
 
-1. Implement the driver in `/Users/jihuayu/code/keel/x/<driver>/<driver>.keel` (`package x.<driver>`).
+1. Implement the driver in `../keel/x/<driver>/<driver>.keel` (`package x.<driver>`).
 2. Add the runner adapter in `runners/keel/src/` and wire its ops in `runners/keel/src/execute.keel` + `--capabilities` in `runners/keel/src/main.keel`.
 3. Register the driver in `tck.targets.json` (`keel-x`) and `tck/targets.py` when ready, then verify against the full suite:
    ```bash

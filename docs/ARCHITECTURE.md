@@ -111,7 +111,7 @@ Any non-zero `fd_delta`, `live_alloc_delta`, `live_bytes_delta`, or `live_handle
 
 ## 6. First-Party `x.<driver>` Topology & Target Staging
 
-First-party Keel drivers live in `/Users/jihuayu/code/keel/x/` under the `x.<driver>` namespace:
+First-party Keel drivers live in `../keel/x/` under the `x.<driver>` namespace:
 - `x/pg` -> `package x.pg`
 - `x/redis` -> `package x.redis`
 - `x/mysql` -> `package x.mysql`

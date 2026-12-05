@@ -234,8 +234,8 @@ class PackageRootTests(unittest.TestCase):
         with patch.dict(os.environ, clear=True):
             default = resolve_target("keel-data")
             legacy = resolve_target("keel-x")
-        self.assertEqual(default.keel_root, Path("/Users/jihuayu/code/keel").resolve())
-        self.assertEqual(default.keel_data_root, Path("/Users/jihuayu/code/keel-data").resolve())
+        self.assertEqual(default.keel_root, (ROOT.parent / "keel").resolve())
+        self.assertEqual(default.keel_data_root, (ROOT.parent / "keel-data").resolve())
         self.assertEqual(default.driver_packages, legacy.driver_packages)
         self.assertEqual(legacy.resolved_package_roots["x"], legacy.keel_root / "x")
         overridden = resolve_target("keel-data")

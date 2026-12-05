@@ -3,7 +3,7 @@
   "default": "keel-x",
   "targets": {
     "keel-stdlib-compat": {
-      "keel_root": "/Users/jihuayu/code/keel",
+      "keel_root": "../keel",
       "keelc": "${keel_root}/build/macos-arm64-release/keelc",
       "keel_runner": "runners/keel/src/main.keel",
       "go_runner": "runners/go",
@@ -14,7 +14,7 @@
       }
     },
     "keel-x": {
-      "keel_root": "/Users/jihuayu/code/keel",
+      "keel_root": "../keel",
       "keelc": "${keel_root}/build/macos-arm64-release/keelc",
       "keel_runner": "runners/keel/src/main.keel",
       "go_runner": "runners/go",
@@ -28,8 +28,8 @@
       }
     },
     "keel-data": {
-      "keel_root": "/Users/jihuayu/code/keel",
-      "keel_data_root": "/Users/jihuayu/code/keel-data",
+      "keel_root": "../keel",
+      "keel_data_root": "../keel-data",
       "keelc": "${keel_root}/build/macos-arm64-release/keelc",
       "keel_runner": "runners/keel/src/main.keel",
       "go_runner": "runners/go",

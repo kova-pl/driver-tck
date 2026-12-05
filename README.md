@@ -99,9 +99,9 @@ python3 -m unittest discover -s wire_twins -v
 
 ## 目标绑定（`tck.targets.json`）
 
-- **`keel-x`**（默认）：绑定第一方驱动拓扑 `x.pg`、`x.redis`、`x.mysql`、`x.kafka`、`x.sqlite`（位于 `/Users/jihuayu/code/keel/x/<driver>`）与 `std.http`，全部 6 项协议均为 `active`。
-- **`keel-data`** 使用相同的六项包绑定，从 `/Users/jihuayu/code/keel` 加载 `keelc` 和 `std/`，从 `/Users/jihuayu/code/keel-data` 加载 `x/`。通过 `--driver-target keel-data` 或 `TCK_DRIVER_TARGET=keel-data` 选择此目标。
-- **`keel-stdlib-compat`**（历史兼容）：绑定 `/Users/jihuayu/code/keel` 下的 `std.http`、`std.pg`、`std.redis`。可通过 `--driver-target keel-stdlib-compat` 或环境变量 `TCK_DRIVER_TARGET=keel-stdlib-compat` 切换。
+- **`keel-x`**（默认）：绑定第一方驱动拓扑 `x.pg`、`x.redis`、`x.mysql`、`x.kafka`、`x.sqlite`（位于 `../keel/x/<driver>`）与 `std.http`，全部 6 项协议均为 `active`。
+- **`keel-data`** 使用相同的六项包绑定，从 `../keel` 加载 `keelc` 和 `std/`，从 `../keel-data` 加载 `x/`。通过 `--driver-target keel-data` 或 `TCK_DRIVER_TARGET=keel-data` 选择此目标。
+- **`keel-stdlib-compat`**（历史兼容）：绑定 `../keel` 下的 `std.http`、`std.pg`、`std.redis`。可通过 `--driver-target keel-stdlib-compat` 或环境变量 `TCK_DRIVER_TARGET=keel-stdlib-compat` 切换。
 
 设置 `TCK_KEEL_DATA_ROOT` 可将 `x/` 指向另一个独立检出目录。自定义目标可在 `package_roots.std` 或 `package_roots.x` 中直接指定包根目录，支持 `${keel_root}` 和 `${keel_data_root}` 替换，优先于从检出目录推导的路径。`env --format json` 的 `package_roots` 字段显示实际使用的目录。
 
