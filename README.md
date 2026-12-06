@@ -1,8 +1,8 @@
-# driver-tck
+# kova-pl/driver-tck
 
-> **Experimental:** Kovar and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
+> **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-`kovar-lang/driver-tck` is the standalone Driver Technology Compatibility Kit (TCK) for validating protocol drivers across HTTP, PostgreSQL, Redis, MySQL, Kafka, and SQLite. It combines deterministic wire twins, local SQLite and Docker-backed fault injection, cross-talk servers, and differential oracle checks to verify wire conformance, same-connection error recovery, and resource-leak invariants.
+`kova-pl/driver-tck` is the standalone Driver Technology Compatibility Kit (TCK) for validating protocol drivers across HTTP, PostgreSQL, Redis, MySQL, Kafka, and SQLite. It combines deterministic wire twins, local SQLite and Docker-backed fault injection, cross-talk servers, and differential oracle checks to verify wire conformance, same-connection error recovery, and resource-leak invariants.
 
 ## License
 
