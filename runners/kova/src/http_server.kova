@@ -29,20 +29,20 @@ fn parse_server_options(argv: Vec[String]) -> Option[ServerOptions] {
     }
     let mut i = 2
     while i < argv.len() {
-        let flag = argv.get(i) orelse { return None }
-        let value = argv.get(i + 1) orelse { return None }
+        let flag = argv.get(i) ?? { return None }
+        let value = argv.get(i + 1) ?? { return None }
         if flag == "--port" && options.port == -1 {
-            options.port = parse_i64(value) orelse { return None }
+            options.port = parse_i64(value) ?? { return None }
             if options.port < 0 || options.port > 65535 { return None }
         } else if flag == "--ready-file" && options.ready_file == "" && value != "" {
             options.ready_file = value
         } else if flag == "--audit-file" && options.audit_file == "" && value != "" {
             options.audit_file = value
         } else if flag == "--max-requests" {
-            options.max_requests = parse_i64(value) orelse { return None }
+            options.max_requests = parse_i64(value) ?? { return None }
             if options.max_requests < 0 { return None }
         } else if flag == "--timeout-ms" {
-            let timeout = parse_i64(value) orelse { return None }
+            let timeout = parse_i64(value) ?? { return None }
             if timeout < 0 || timeout > 2147483647 { return None }
             options.timeout_ns = timeout * 1000000
         } else if flag == "--tls-cert" && options.tls_cert == "" && value != "" {
@@ -84,7 +84,7 @@ fn plain_response(body: String) -> HttpResponse {
 
 fn serve_request(server: FixtureServer, peer: TckHttpPeer) -> Result[bool, HttpErr] {
     let conn = peer.http
-    let req = (try conn.next_request()) orelse { return Ok(false) }
+    let req = (try conn.next_request()) ?? { return Ok(false) }
     let shutdown = req.method == "POST" && req.path == "/shutdown"
     let mut at_limit = false
     if server.max_requests > 0 {
@@ -117,11 +117,11 @@ fn serve_request(server: FixtureServer, peer: TckHttpPeer) -> Result[bool, HttpE
         let reply = if req.method == "GET" && req.path == "/healthz" {
             plain_response("ok")
         } else if req.method == "GET" && req.path == "/echo" {
-            let target = if req.query == "" { req.path } else { req.path ++ "?" ++ req.query }
-            let echo = header_value(req.headers, "X-TCK-Echo") orelse ""
-            plain_response(req.method ++ " " ++ target ++ "|" ++ echo)
+            let target = if req.query == "" { req.path } else { req.path + "?" + req.query }
+            let echo = header_value(req.headers, "X-TCK-Echo") ?? ""
+            plain_response(req.method + " " + target + "|" + echo)
         } else if req.method == "POST" && req.path == "/echo-body" {
-            let content_type = header_value(req.headers, "Content-Type") orelse "text/plain"
+            let content_type = header_value(req.headers, "Content-Type") ?? "text/plain"
             HttpResponse { status: 200, content_type: content_type, body: req.body }
         } else if req.method == "HEAD" && req.path == "/head-check" {
             HttpResponse.ok("head-check")
@@ -130,7 +130,7 @@ fn serve_request(server: FixtureServer, peer: TckHttpPeer) -> Result[bool, HttpE
         } else if req.method == "GET" && req.path == "/status/304" {
             HttpResponse { status: 304, content_type: "", body: "" }
         } else if req.method == "GET" && req.path == "/slow-drain" {
-            server.reactor.sleep_ns(150000000) catch |_| { return Err(HttpErr.TimedOut) }
+            server.reactor.sleep_ns(150000000) catch { return Err(HttpErr.TimedOut) }
             plain_response("drained")
         } else if close_route {
             HttpResponse.ok("bye")
@@ -146,13 +146,13 @@ fn serve_request(server: FixtureServer, peer: TckHttpPeer) -> Result[bool, HttpE
 
 fn serve_peer(handle: i64, server: FixtureServer) -> void {
     let timeout = server.io_timeout as u64
-    let peer = tck_http_open_peer(handle, server.listener, timeout) catch |_| { return }
+    let peer = tck_http_open_peer(handle, server.listener, timeout) catch { return }
     defer peer.http.close()
     peer.http.set_timeouts(HttpTimeouts { read_header_ns: timeout, idle_ns: timeout })
     while true {
         let arena = ArenaMgr.create(8388608)
         defer arena.destroy()
-        let keep = with (mem: arena) { serve_request(server, peer) catch |_| { false } }
+        let keep = with (mem: arena) { serve_request(server, peer) catch { false } }
         if !keep { return }
     }
 }
@@ -161,7 +161,7 @@ fn admit_peers(server: FixtureServer, workers: TaskMgr) -> Result[void, HttpErr]
     while true {
         let handle = try tck_http_accept(server.listener, server.shutdown)
         if handle == 0 { return Ok(void) }
-        workers.spawn(move || { serve_peer(handle, server) }) catch |_| {
+        workers.spawn(move || { serve_peer(handle, server) }) catch {
             tck_http_drop_peer(handle)
             return Err(HttpErr.Incomplete)
         }
@@ -181,33 +181,33 @@ fn serve(server: FixtureServer, timeout_ns: i64) -> i64 {
     defer done.destroy()
     scope.spawn(move || {
         let mut status = 0
-        admit_peers(server, workers) catch |_| { status = 1 }
-        done.send(status) catch |_| {}
-    }) catch |_| { return 1 }
+        admit_peers(server, workers) catch { status = 1 }
+        done.send(status) catch {}
+    }) catch { return 1 }
     let joined = scope.join()
     let expired = deadline > 0 && monotonic_now_ns() >= deadline
     server.shutdown.signal(monotonic_now_ns() + server.io_timeout)
-    server.shutdown.wait_drained() catch |_| {}
+    server.shutdown.wait_drained() catch {}
     workers.join(0)
     if expired { return 0 }
     if joined != 0 { return 1 }
-    return done.recv() catch |_| { 1 }
+    return done.recv() catch { 1 }
 }
 
 fn serve_http(options: ServerOptions) -> i64 {
-    let listener = tck_http_bind(options.port, options.tls_cert, options.tls_key) catch |_| {
+    let listener = tck_http_bind(options.port, options.tls_cert, options.tls_key) catch {
         println("cannot bind HTTP listener")
         return 1
     }
     let mut native = listener.server
     defer native.close()
-    let shutdown = ServerShutdown.create() catch |_| { return 1 }
+    let shutdown = ServerShutdown.create() catch { return 1 }
     defer shutdown.close()
     let reactor = Reactor.create()
     defer reactor.destroy()
     let requests = Mutex[i64].create(0)
     defer requests.destroy()
-    write_file(options.ready_file, ready_json(native.port())) catch |_| {
+    write_file(options.ready_file, ready_json(native.port())) catch {
         println("cannot write HTTP ready file")
         return 1
     }
@@ -220,7 +220,7 @@ fn serve_http(options: ServerOptions) -> i64 {
 }
 
 pub fn http_server_cli(argv: Vec[String]) -> i64 {
-    let options = parse_server_options(argv) orelse {
+    let options = parse_server_options(argv) ?? {
         println("invalid --http-server arguments")
         return 2
     }
@@ -230,7 +230,7 @@ pub fn http_server_cli(argv: Vec[String]) -> i64 {
     let runtime_before = runtime_audit_snapshot()
     let status = serve_http(options)
     let audit = audit_value(fd_before, open_fds(), 0, runtime_before)
-    write_file(options.audit_file, audit) catch |_| {
+    write_file(options.audit_file, audit) catch {
         println("cannot write HTTP server audit file")
         return 1
     }

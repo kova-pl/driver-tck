@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/http_oracle"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/http_oracle"
 )
 
 func TestCapabilities(t *testing.T) {

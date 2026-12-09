@@ -45,7 +45,7 @@ fn close_session(session: Session, resources: ResourceAudit) -> Observation {
     match session {
         Session.Http(client) => { client.http.close() },
         Session.Postgres(client) => {
-            session_load[PgClient](client).close() catch |error| { return pg_failure(error) }
+            session_load[PgClient](client).close() catch error { return pg_failure(error) }
         },
         Session.Redis(session) => { redis_close(session) },
         Session.Mysql(session) => { return mysql_close(session, resources) },
@@ -60,34 +60,34 @@ fn connect_session(protocol: String, target: Target, target_doc: String, steps: 
                    resources: ResourceAudit) -> Exchange {
     let mut obs = observed(void_value())
     let session = if protocol == "http" {
-        let client = open_http(target) catch |error| {
+        let client = open_http(target) catch error {
             return Exchange { session: Session.Closed, observation: http_failure(error) }
         }
         Session.Http(client)
     } else if protocol == "pg" {
-        let client = open_pg(target) catch |error| {
+        let client = open_pg(target) catch error {
             return Exchange { session: Session.Closed, observation: pg_failure(error) }
         }
         obs = pg_observed(client, void_value())
         Session.Postgres(session_store[PgClient](client))
     } else if protocol == "redis" {
-        let client = open_redis(target, resources) catch |error| {
+        let client = open_redis(target, resources) catch error {
             return Exchange { session: Session.Closed, observation: redis_failure(error, false) }
         }
         Session.Redis(client)
     } else if protocol == "mysql" {
-        let client = open_mysql(target, steps) catch |error| {
+        let client = open_mysql(target, steps) catch error {
             return Exchange { session: Session.Closed, observation: error }
         }
         obs.tx = "idle"
         Session.Mysql(client)
     } else if protocol == "kafka" {
-        let client = open_kafka(target, target_doc, resources) catch |error| {
+        let client = open_kafka(target, target_doc, resources) catch error {
             return Exchange { session: Session.Closed, observation: error }
         }
         Session.Kafka(client)
     } else {
-        let client = open_sqlite(target, target_doc) catch |error| {
+        let client = open_sqlite(target, target_doc) catch error {
             return Exchange { session: Session.Closed, observation: error }
         }
         obs.tx = "idle"
@@ -121,7 +121,7 @@ fn run_step(session: Session, protocol: String, target: Target, target_doc: Stri
         Session.Http(client) => http_step(client, op, step),
         Session.Postgres(slot) => {
             let client = session_load[PgClient](slot)
-            pg_production_step(client, target, op, step, resources) orelse { pg_step(client, op, step, resources) }
+            pg_production_step(client, target, op, step, resources) ?? { pg_step(client, op, step, resources) }
         },
         Session.Redis(client) => redis_step(client, op, step, resources),
         Session.Mysql(client) => mysql_step(client, op, step, resources),
@@ -152,12 +152,12 @@ fn write_step(mut json: JsonBuilder, id: String, op: String, obs: Observation, e
 }
 
 fn execute(doc: String, output_path: String, oom: i64) -> i64 {
-    let protocol = get_text(doc, "protocol") orelse ""
-    let scenario = get_text(doc, "scenario_id") orelse ""
-    let target_doc = get_raw(doc, "target") orelse "{}"
+    let protocol = get_text(doc, "protocol") ?? ""
+    let scenario = get_text(doc, "scenario_id") ?? ""
+    let target_doc = get_raw(doc, "target") ?? "{}"
     let target = read_target(target_doc)
-    let steps = get_raw(doc, "steps") orelse "[]"
-    let step_cursor = open_json_array(steps) catch |_| { return 1 }
+    let steps = get_raw(doc, "steps") ?? "[]"
+    let step_cursor = open_json_array(steps) catch { return 1 }
     let supported = protocol == "http" || protocol == "pg" || protocol == "redis" ||
         (protocol == "mysql" && mysql_features() != None) ||
         (protocol == "kafka" && kafka_features() != None) ||
@@ -183,15 +183,15 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     if oom >= 0 { arm_oom(oom) }
     let mut session = Session.Closed
     while true {
-        let step = (next_json_array_elem(step_cursor, steps) catch |_| {
+        let step = (next_json_array_elem(step_cursor, steps) catch {
             close_session(session, resources)
             if oom >= 0 { disarm_oom() }
             return 1
-        }) orelse { break }
-        let id = get_text(step, "id") orelse ""
-        let op = get_text(step, "op") orelse ""
+        }) ?? { break }
+        let id = get_text(step, "id") ?? ""
+        let op = get_text(step, "op") ?? ""
         let started = monotonic_now_ns()
-        let cancel_ms = get_int(step, "cancel_after_ms") orelse 0
+        let cancel_ms = get_int(step, "cancel_after_ms") ?? 0
         let cancel_ns = cancel_ms * 1000000
         let cancel_first = cancel_ns > 0 && cancel_ns <= target.timeout_ns
         let mut step_target = target
@@ -211,7 +211,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
             }
             observation
         } else {
-            failed("not_implemented", protocol ++ " driver is not implemented")
+            failed("not_implemented", protocol + " driver is not implemented")
         }
         let elapsed = monotonic_now_ns() - started
         // TCP and PG can collapse reactor deadline expiry into generic I/O.
@@ -232,7 +232,7 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
     json.field_raw("steps", result_steps.finish())
     json.field_raw("audit", audit_value(before, after, resources.live() - live_before, runtime_before))
     json.end_object()
-    write_file(output_path, json.finish()) catch |_| {
+    write_file(output_path, json.finish()) catch {
         println("cannot write observation JSON")
         return 1
     }
@@ -240,11 +240,11 @@ fn execute(doc: String, output_path: String, oom: i64) -> i64 {
 }
 
 fn execute_request(request_path: String, output_path: String, oom: i64) -> i64 {
-    let doc = read_file(request_path) catch |_| {
+    let doc = read_file(request_path) catch {
         println("cannot read request JSON")
         return 1
     }
-    validate_request(doc) catch |_| {
+    validate_request(doc) catch {
         println("malformed request JSON")
         return 1
     }
@@ -256,7 +256,7 @@ pub fn execute_cli(request_path: String, output_path: String, oom: i64) -> i64 {
     // Give the root frame a cancellation token so its I/O still has deadlines.
     // Stage-1's 64-bit CancelState uses 184 bytes and cancel_state is word 3
     // of ContextFrame. The buffer covers the token's aligned native storage.
-    let token_buffer = Bytes.with_capacity(256) catch |_| { return 1 }
+    let token_buffer = Bytes.with_capacity(256) catch { return 1 }
     defer token_buffer.destroy()
     let frame = unsafe { keel_current_frame() }
     let previous = unsafe { ptr_load[*mut u8](frame, 3) }
@@ -273,7 +273,7 @@ pub fn execute_cli(request_path: String, output_path: String, oom: i64) -> i64 {
 }
 
 fn wait_for_round() -> i64 {
-    let buffer = Bytes.with_capacity(1) catch |_| { return -1 }
+    let buffer = Bytes.with_capacity(1) catch { return -1 }
     defer buffer.destroy()
     return unsafe { read(0, keel_bytes_data(buffer.runtime_handle()), 1) }
 }
@@ -286,7 +286,7 @@ pub fn execute_rounds(request_path: String, output_path: String, oom: i64, round
             if signal <= 0 { return if signal == 0 { 0 } else { 1 } }
         }
         index += 1
-        let path = if !controlled && index < rounds { output_path ++ ".round-" ++ fmt_i64(index) ++ ".json" } else { output_path }
+        let path = if !controlled && index < rounds { output_path + ".round-" + fmt_i64(index) + ".json" } else { output_path }
         let status = execute_cli(request_path, path, oom)
         if status != 0 { return status }
     }

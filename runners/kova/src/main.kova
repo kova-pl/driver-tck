@@ -10,18 +10,18 @@ import std.os.{args}
 import std.text.{parse_i64}
 
 fn protocol_capability(features: Option[String]) -> String {
-    if let Some(list) = features { return "{\"status\":\"active\",\"features\":" ++ list ++ "}" }
+    if let Some(list) = features { return "{\"status\":\"active\",\"features\":" + list + "}" }
     return "{\"status\":\"not_implemented\",\"features\":[]}"
 }
 
 fn capabilities() -> void {
-    println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" ++
-        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\",\"tls_server\",\"server_runtime_audit\"]}," ++
-        "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," ++
-        "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\",\"subscribe\"]}," ++
-        "\"mysql\":" ++ protocol_capability(mysql_features()) ++ "," ++
-        "\"kafka\":" ++ protocol_capability(kafka_features()) ++ "," ++
-        "\"sqlite\":" ++ protocol_capability(sqlite_features()) ++ "}}")
+    println("{\"schema_version\":\"1.0\",\"runner\":\"keel\",\"version\":\"0.1.0\",\"protocols\":{" +
+        "\"http\":{\"status\":\"active\",\"features\":[\"http1\",\"keep_alive\",\"chunked\",\"head\",\"tls\",\"server_crosstalk\",\"sse\",\"ws\",\"tls_server\",\"server_runtime_audit\"]}," +
+        "\"pg\":{\"status\":\"active\",\"features\":[\"simple\",\"extended\",\"tx\",\"scram_sha256\",\"tls\",\"sentinel\",\"savepoint\",\"pipeline\",\"listen_notify\"]}," +
+        "\"redis\":{\"status\":\"active\",\"features\":[\"resp2\",\"resp3\",\"pipeline\",\"push\",\"binary\",\"tls\",\"sentinel\",\"multi_exec\",\"blpop\",\"eval\",\"subscribe\"]}," +
+        "\"mysql\":" + protocol_capability(mysql_features()) + "," +
+        "\"kafka\":" + protocol_capability(kafka_features()) + "," +
+        "\"sqlite\":" + protocol_capability(sqlite_features()) + "}}")
 }
 
 struct ExecuteOptions {
@@ -33,22 +33,22 @@ struct ExecuteOptions {
 }
 
 fn execute_options(argv: Vec[String]) -> Option[ExecuteOptions] {
-    let input = argv.get(2) orelse ""
+    let input = argv.get(2) ?? ""
     let mut output = ""
     let mut oom = -2
     let mut rounds = 0
     let mut controlled = false
     let mut i = 3
     while i < argv.len() {
-        let flag = argv.get(i) orelse { return None }
-        let value = argv.get(i + 1) orelse { return None }
+        let flag = argv.get(i) ?? { return None }
+        let value = argv.get(i + 1) ?? { return None }
         if flag == "--output" && output == "" && value != "" {
             output = value
         } else if flag == "--oom-fail-after" && oom == -2 {
-            oom = parse_i64(value) orelse { return None }
+            oom = parse_i64(value) ?? { return None }
             if oom < -1 { return None }
         } else if flag == "--soak-rounds" && rounds == 0 {
-            rounds = parse_i64(value) orelse { return None }
+            rounds = parse_i64(value) ?? { return None }
             if rounds < 1 { return None }
         } else if flag == "--soak-control" && value == "stdin" && !controlled {
             controlled = true
@@ -65,7 +65,7 @@ fn execute_options(argv: Vec[String]) -> Option[ExecuteOptions] {
 fn main() -> i64 {
     let argv = args()
     defer argv.destroy()
-    let mode = argv.get(1) orelse ""
+    let mode = argv.get(1) ?? ""
     if mode == "--capabilities" && argv.len() == 2 {
         capabilities()
         return 0
@@ -76,7 +76,7 @@ fn main() -> i64 {
         }
     }
     if mode == "--http-server" { return http_server_cli(argv) }
-    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] [--soak-rounds N] | " ++
+    println("usage: keel-runner --capabilities | --execute REQUEST --output RESULT [--oom-fail-after N] [--soak-rounds N] | " +
         "--http-server --port PORT --ready-file FILE [--audit-file FILE] [--max-requests N] [--timeout-ms MS] [--tls-cert PATH --tls-key PATH]")
     return 2
 }

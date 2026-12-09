@@ -64,10 +64,10 @@ fn resident_kb() -> i64 {
     args.push("rss=")
     args.push("-p")
     args.push(fmt_i64(pid()))
-    let output = run_process("/bin/ps", args, 1024, 1000000000) catch |_| { return 0 }
+    let output = run_process("/bin/ps", args, 1024, 1000000000) catch { return 0 }
     defer output.destroy()
-    let value = output.stdout.to_str() catch |_| { return 0 }
-    return parse_i64(trim(value)) orelse 0
+    let value = output.stdout.to_str() catch { return 0 }
+    return parse_i64(trim(value)) ?? 0
 }
 
 // Counts owned driver handles and buffers acquired by the runner. Keel's
@@ -84,7 +84,7 @@ impl ResourceAudit {
     }
 
     pub fn destroy(self) -> void { self.count.destroy() }
-    pub fn live(self) -> i64 { return self.count.get(0) orelse 0 }
+    pub fn live(self) -> i64 { return self.count.get(0) ?? 0 }
     pub fn acquire(self) -> void { self.count.set(0, self.live() + 1) }
     pub fn release(self) -> void { self.count.set(0, self.live() - 1) }
 }

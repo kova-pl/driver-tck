@@ -1,20 +1,20 @@
 # AGENTS.md — AI-Agent Playbook for `keel-driver-tck`
 
-This repository is the standalone Driver Technology Compatibility Kit (TCK) for Keel (`http`, `pg`, `redis`, `mysql`, `kafka`, `sqlite`). Every command, flag, exit code, count, and JSON field below is verified against `tck/cli.py`, `tck/diff.py`, `tck/models.py`, `tck/runner_bridge.py`, `tck/targets.py`, `runners/keel/src/audit.keel`, and `tck.targets.json`.
+This repository is the standalone Driver Technology Compatibility Kit (TCK) for Keel (`http`, `pg`, `redis`, `mysql`, `kafka`, `sqlite`). Every command, flag, exit code, count, and JSON field below is verified against `tck/cli.py`, `tck/diff.py`, `tck/models.py`, `tck/runner_bridge.py`, `tck/targets.py`, `runners/kova/src/audit.kova`, and `tck.targets.json`.
 
 ## 1. Repository & Driver Topology
 
 - **TCK Repo**: `<workspace>/keel-driver-tck`
 - **Coverage**: **120 scenarios** (`63 l1`, `42 l2`, `11 crosstalk`, `4 soak`) + **44 deterministic wire twins** (`wire_twins/`)
 - **Unit Suites**: `61` Python tests (`tests/`), `57` wire-twin tests (`wire_twins/`), `8` Go test packages (`runners/go/`)
-- **First-Party Keel Drivers** (in `../keel`, all 6 **`active`** on `keel-x`):
+- **First-Party Keel Drivers** (in `../kova`, all 6 **`active`** on `kova-x`):
   - `std.http` (27), `x.pg` (25), `x.redis` (22), `x.mysql` (17), `x.kafka` (15), `x.sqlite` (14)
 - **Target Bindings (`tck.targets.json`)**:
-  - `keel-x` *(default)*: binds `http -> std.http`, `pg -> x.pg`, `redis -> x.redis`, `mysql -> x.mysql`, `kafka -> x.kafka`, `sqlite -> x.sqlite`
-  - `keel-data` uses the same bindings, with `keelc` and `std` from `../keel` and `x` from `../keel-data/x`.
-  - `keel-stdlib-compat` *(legacy compat)*: binds `http -> std.http`, `pg -> std.pg`, `redis -> std.redis`
-  - Override target via `--driver-target <name>` or env `TCK_DRIVER_TARGET=<name>` (plus `TCK_KEEL_ROOT`, `TCK_KEELC`, `TCK_KEEL_RUNNER`, `TCK_GO_RUNNER`, `TCK_TARGETS_FILE`, `KEELC`).
-  - Set `TCK_KEEL_DATA_ROOT` to the directory containing the standalone `x/` tree. Custom target bindings can set `package_roots.std` or `package_roots.x` with `${keel_root}` and `${keel_data_root}` substitutions. These explicit paths take precedence over checkout-derived roots. `env --format json` reports the resolved `package_roots`.
+  - `kova-x` *(default)*: binds `http -> std.http`, `pg -> x.pg`, `redis -> x.redis`, `mysql -> x.mysql`, `kafka -> x.kafka`, `sqlite -> x.sqlite`
+  - `kova-data` uses the same bindings, with `kova` and `std` from `../kova` and `x` from `../kova-data/x`.
+  - `kova-stdlib-compat` *(legacy compat)*: binds `http -> std.http`, `pg -> std.pg`, `redis -> std.redis`
+  - Override target via `--driver-target <name>` or env `TCK_DRIVER_TARGET=<name>` (plus `TCK_KOVA_ROOT`, `TCK_KOVA_BIN`, `TCK_KEEL_RUNNER`, `TCK_GO_RUNNER`, `TCK_TARGETS_FILE`, `KEELC`).
+  - Set `TCK_KOVA_DATA_ROOT` to the directory containing the standalone `x/` tree. Custom target bindings can set `package_roots.std` or `package_roots.x` with `${keel_root}` and `${keel_data_root}` substitutions. These explicit paths take precedence over checkout-derived roots. `env --format json` reports the resolved `package_roots`.
 
 ## 2. Exit Codes (Strict)
 
@@ -29,10 +29,10 @@ This repository is the standalone Driver Technology Compatibility Kit (TCK) for 
 
 ### Step 1: Discover Scenarios & Check Environment
 ```bash
-# Check Python >= 3.14, PyYAML, keelc, Go, Docker, and driver package availability
+# Check Python >= 3.14, PyYAML, kova, Go, Docker, and driver package availability
 ./bin/tck env --format json
-./bin/tck env --driver-target keel-x --format json
-./bin/tck env --driver-target keel-data --format json
+./bin/tck env --driver-target kova-x --format json
+./bin/tck env --driver-target kova-data --format json
 
 # Validate all 120 scenario YAML files and 44 wire-twin registrations
 ./bin/tck validate --format json
@@ -61,15 +61,15 @@ L1 (`wire_twins` and local `fixture.kind: "sqlite"` temp file/WAL/memory DBs), `
 # Fast L1 wire-twin or local SQLite loop (Keel only, or both Keel + Go oracle)
 ./bin/tck run --scenario pg.extended_error_recovery.01 --runner keel --format json
 ./bin/tck run --scenario pg.prefix_truncation_sweep.01 --runner both --format json
-./bin/tck run --scenario sqlite.wal_concurrent_read_write.01 --driver-target keel-x --runner both --format json
-./bin/tck run --driver-target keel-data --scenario sqlite.memory_crud_and_sentinel.01 --runner both --strict-runtime-audit --format json
+./bin/tck run --scenario sqlite.wal_concurrent_read_write.01 --driver-target kova-x --runner both --format json
+./bin/tck run --driver-target kova-data --scenario sqlite.memory_crud_and_sentinel.01 --runner both --strict-runtime-audit --format json
 
 # L1 + Cross-Talk across all 6 active protocols with strict runtime heap/handle audit
-./bin/tck run --driver-target keel-x --tier l1,crosstalk --protocol http,pg,redis,mysql,kafka,sqlite --strict-runtime-audit --format json
+./bin/tck run --driver-target kova-x --tier l1,crosstalk --protocol http,pg,redis,mysql,kafka,sqlite --strict-runtime-audit --format json
 
 # L2 + Soak across all active protocols (after `./bin/tck up --profiles all`)
-./bin/tck run --driver-target keel-x --tier l2 --protocol http,pg,redis,mysql,kafka --strict-runtime-audit --format json
-./bin/tck run --driver-target keel-x --tier soak --protocol http,pg,redis,sqlite --strict-runtime-audit --format json
+./bin/tck run --driver-target kova-x --tier l2 --protocol http,pg,redis,mysql,kafka --strict-runtime-audit --format json
+./bin/tck run --driver-target kova-x --tier soak --protocol http,pg,redis,sqlite --strict-runtime-audit --format json
 ```
 
 ### Step 4: Reading Compact Failure Packets (`<= 4KB`)
@@ -85,7 +85,7 @@ Every failed entry in `tck run --format json` is bounded to `<= 4096` bytes (`PA
 
 1. **Single Physical Connection**: Standard steps in each `--execute` run share one physical connection from `connect` through `close`. Explicit `*.pool_*` operations open and close their own bounded pool within the step. Strict auditing verifies `fd_delta == 0` for both runners and `live_handles_delta == 0` and `live_bytes_delta == 0` for Keel across the run, including those pool steps. Never use implicit connection pooling or transparent retries inside the TCK runner adapter.
 2. **Same-Connection Sentinel (`*.sentinel`)**: After errors, failed transactions, pipelines, or malformed frames, `http.sentinel`, `pg.sentinel`, `redis.sentinel`, `mysql.sentinel`, `kafka.sentinel`, and `sqlite.sentinel` must succeed on the **exact same connection**.
-3. **Zero Resource Leaks & Universal FD Audit (`runners/keel/src/audit.keel`, `tck/diff.py`)**:
+3. **Zero Resource Leaks & Universal FD Audit (`runners/kova/src/audit.kova`, `tck/diff.py`)**:
    - `tck/diff.py` enforces `fd_delta == 0` universally across **both** Keel AND Go runners (including `post_check` independent observers; `managed_heap=True` exempts Go from `live_alloc_delta`).
    - Keel additionally scans POSIX open FDs (`0..1023` via `fcntl(fd, 1)`), runner-owned handle balance (`live_alloc_delta == 0`), RSS (`rss_kb_after` via `/bin/ps`), and `std.internal.rt` heap/handle counters (`runtime_audit: true`, `live_bytes_delta == 0`, `live_handles_delta == 0`, `oom_injected`), including Keel HTTP cross-talk servers (`--http-server --audit-file` / `server_runtime_audit`).
 4. **v2 P0 Engine Guarantees**:
@@ -100,11 +100,11 @@ Every failed entry in `tck run --format json` is bounded to `<= 4096` bytes (`PA
 
 ## 5. Adding a New Driver
 
-1. Implement the driver in `../keel/x/<driver>/<driver>.keel` (`package x.<driver>`).
-2. Add the runner adapter in `runners/keel/src/` and wire its ops in `runners/keel/src/execute.keel` + `--capabilities` in `runners/keel/src/main.keel`.
-3. Register the driver in `tck.targets.json` (`keel-x`) and `tck/targets.py` when ready, then verify against the full suite:
+1. Implement the driver in `../kova/x/<driver>/<driver>.kova` (`package x.<driver>`).
+2. Add the runner adapter in `runners/kova/src/` and wire its ops in `runners/kova/src/execute.kova` + `--capabilities` in `runners/kova/src/main.kova`.
+3. Register the driver in `tck.targets.json` (`kova-x`) and `tck/targets.py` when ready, then verify against the full suite:
    ```bash
-   ./bin/tck env --driver-target keel-x --format json
-   ./bin/tck run --driver-target keel-x --protocol <driver> --tier l1 --runner both --strict-runtime-audit --format json
-   ./bin/tck up --profiles all && ./bin/tck run --driver-target keel-x --protocol <driver> --tier l2 --runner both --strict-runtime-audit --format json
+   ./bin/tck env --driver-target kova-x --format json
+   ./bin/tck run --driver-target kova-x --protocol <driver> --tier l1 --runner both --strict-runtime-audit --format json
+   ./bin/tck up --profiles all && ./bin/tck run --driver-target kova-x --protocol <driver> --tier l2 --runner both --strict-runtime-audit --format json
    ```

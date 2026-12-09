@@ -460,6 +460,173 @@ class SoakRunner:
         _require_success(self.process, "soak runner", self.log)
 
 
+
+def _normalize_staged_x_for_kova(kova_bin: Path, build_dir: Path) -> None:
+    x_dir = build_dir / "x"
+    if not x_dir.exists():
+        return
+    if x_dir.is_symlink():
+        target = x_dir.resolve()
+        x_dir.unlink()
+        shutil.copytree(target, x_dir)
+    else:
+        for child in list(x_dir.iterdir()):
+            if child.is_symlink():
+                target = child.resolve()
+                child.unlink()
+                if target.is_dir():
+                    shutil.copytree(target, child)
+                else:
+                    shutil.copy2(target, child)
+
+    if not any(x_dir.rglob("*.keel")) and not any(x_dir.rglob("keel.mod")):
+        return
+
+    if (x_dir / "columnar/keel.mod").is_file() and not (x_dir / "columnar/mod.kova").is_file():
+        (x_dir / "columnar/mod.kova").write_text(
+            'import std.build.{Build}\npub const mod_info = Mod {\n    name: "columnar",\n    version: "0.4.0",\n    kova: "0.4.5",\n    capabilities: [.ffi],\n    links_native: None,\n}\npub fn build(mut b: Build) -> void {\n    let target = b.standard_target()\n    let columnar = b.add_lib(name: "columnar", root: b.path("columnar.kova"), target: target)\n    columnar.add_c_source_files([b.path("native/columnar.c"), b.path("native/arrow.c")], ["-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden"])\n}\n',
+            encoding="utf-8",
+        )
+        (x_dir / "columnar/keel.mod").unlink(missing_ok=True)
+        (x_dir / "columnar/build.keel").unlink(missing_ok=True)
+    if (x_dir / "sql/keel.mod").is_file() and not (x_dir / "sql/mod.kova").is_file():
+        (x_dir / "sql/mod.kova").write_text(
+            'import std.build.{Build}\npub const mod_info = Mod {\n    name: "kova_data_sql",\n    version: "0.4.0",\n    kova: "0.4.5",\n    capabilities: [.ffi],\n}\npub fn build(mut b: Build) -> void {\n    let target = b.standard_target()\n    let sql = b.add_lib(name: "sql", root: b.path("sql.kova"), target: target)\n    sql.add_c_source_files([b.path("native/uuid.c")], ["-std=c11", "-O2"])\n}\n',
+            encoding="utf-8",
+        )
+        (x_dir / "sql/keel.mod").unlink(missing_ok=True)
+        (x_dir / "sql/build.keel").unlink(missing_ok=True)
+    if (x_dir / "sqlite/keel.mod").is_file() and not (x_dir / "sqlite/mod.kova").is_file():
+        (x_dir / "sqlite/mod.kova").write_text(
+            'import std.build.{Build}\npub const mod_info = Mod {\n    name: "sqlite",\n    version: "0.4.0",\n    fingerprint: 0x82ce9308470c1b85,\n    kova: "0.4.5",\n    capabilities: [.ffi],\n    links_native: None,\n}\npub fn build(mut b: Build) -> void {\n    let target = b.standard_target()\n    let sqlite = b.add_lib(name: "sqlite", root: b.path("sqlite.kova"), target: target)\n    sqlite.add_c_source_files([b.path("native/rt_sqlite_dyn.c")], ["-std=gnu11", "-O2", "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden"])\n}\n',
+            encoding="utf-8",
+        )
+        (x_dir / "sqlite/keel.mod").unlink(missing_ok=True)
+        (x_dir / "sqlite/build.keel").unlink(missing_ok=True)
+    if (x_dir / "pg/keel.mod").is_file() and not (x_dir / "pg/mod.kova").is_file():
+        (x_dir / "pg/mod.kova").write_text(
+            'import std.build.{Build}\npub const mod_info = Mod {\n    name: "pg",\n    version: "0.4.0",\n    kova: "0.4.5",\n    capabilities: [.ffi],\n    links_native: None,\n}\npub fn build(mut b: Build) -> void {\n    let target = b.standard_target()\n    let pg = b.add_lib(name: "pg", root: b.path("pg.kova"), target: target)\n    pg.add_c_source_files([b.path("native/batch_copy.c")], ["-std=c11", "-O3", "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden"])\n}\n',
+            encoding="utf-8",
+        )
+        (x_dir / "pg/keel.mod").unlink(missing_ok=True)
+        (x_dir / "pg/build.keel").unlink(missing_ok=True)
+
+    for kp in list(x_dir.rglob("*.keel")):
+        if kp.name == "build.keel":
+            continue
+        vp = kp.with_suffix(".kova")
+        if not vp.exists():
+            shutil.copy2(kp, vp)
+
+    def _blank_imports(data: bytes) -> bytes:
+        out = bytearray(data)
+        i, n = 0, len(out)
+        while i < n:
+            while i < n and out[i] in (32, 9):
+                i += 1
+            if i + 1 < n and out[i] == 47 and out[i + 1] == 47:
+                while i < n and out[i] != 10:
+                    i += 1
+                i += 1
+                continue
+            if out[i:i + 6] == b"import" and i + 6 < n and out[i + 6] in (32, 9):
+                d = 0
+                while i < n:
+                    if out[i] == 123: d += 1
+                    elif out[i] == 125 and d > 0: d -= 1
+                    elif out[i] == 10 and d == 0: break
+                    if out[i] not in (10, 13): out[i] = 32
+                    i += 1
+            while i < n and out[i] != 10:
+                i += 1
+            i += 1
+        return bytes(out)
+
+    def _scan_end(data: bytes, start: int) -> int:
+        i, n, d = start, len(data), 0
+        while i < n:
+            b = data[i]
+            if b in (34, 39):
+                q = b; i += 1
+                while i < n:
+                    if data[i] == 92: i += 2; continue
+                    if data[i] == q: i += 1; break
+                    i += 1
+                continue
+            if i + 1 < n and b == 47 and data[i + 1] == 47 and d == 0: break
+            if b in (40, 91, 123): d += 1
+            elif b in (41, 93, 125):
+                if d == 0: break
+                d -= 1
+            elif d == 0 and b in (10, 13, 59, 44): break
+            i += 1
+        while i > start and data[i - 1] in (32, 9): i -= 1
+        return i
+
+    import re, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        probe = Path(td) / "p.kova"
+        for vp in sorted(x_dir.rglob("*.kova")):
+            if vp.name == "mod.kova":
+                continue
+            data = vp.read_bytes()
+            for _ in range(5):
+                probe.write_bytes(_blank_imports(data))
+                r = subprocess.run([str(kova_bin), "check", "--syntax-only", "--format=json", str(probe)], cwd=td, capture_output=True, text=True)
+                if not r.stdout.strip().startswith("{"):
+                    break
+                diags = json.loads(r.stdout).get("diagnostics", [])
+                e920 = {d["offset"]: d for d in diags if d.get("code") == "E0920"}
+                e921 = [d for d in diags if d.get("code") == "E0921"]
+                if e920:
+                    buf = bytearray(data)
+                    for off in sorted(e920.keys(), reverse=True):
+                        msg = e920[off]["message"]
+                        if "`++`" in msg and buf[off:off + 2] == b"++":
+                            buf[off:off + 2] = b"+"
+                        elif "`::`" in msg and buf[off:off + 2] == b"::":
+                            buf[off:off + 2] = b"."
+                        elif "`orelse`" in msg and buf[off:off + 6] == b"orelse":
+                            j = off + 6
+                            while j < len(buf) and buf[j] in (32, 9): j += 1
+                            if re.match(rb"^(return|break|continue)\b", bytes(buf[j:j + 16])):
+                                end = _scan_end(bytes(buf), j)
+                                buf[off:end] = b"?? { " + bytes(buf[j:end]).strip() + b" }"
+                            else:
+                                buf[off:off + 6] = b"??"
+                        elif "`catch |error|`" in msg and buf[off:off + 5] == b"catch":
+                            j = off + 5
+                            while j < len(buf) and buf[j] in (32, 9, 10, 13): j += 1
+                            if j < len(buf) and buf[j] == 124:
+                                j += 1
+                                while j < len(buf) and buf[j] in (32, 9): j += 1
+                                s = j
+                                while j < len(buf) and (chr(buf[j]).isalnum() or buf[j] == 95): j += 1
+                                ident = bytes(buf[s:j]).decode()
+                                while j < len(buf) and buf[j] != 124: j += 1
+                                j += 1
+                                while j < len(buf) and buf[j] in (32, 9, 10, 13): j += 1
+                                if j < len(buf) and buf[j] == 123:
+                                    buf[off:j] = b"catch " if ident == "_" else f"catch {ident} ".encode()
+                                else:
+                                    end = _scan_end(bytes(buf), j)
+                                    ex = bytes(buf[j:end]).strip()
+                                    pre = b"catch { " if ident == "_" else f"catch {ident} {{ ".encode()
+                                    buf[off:end] = pre + ex + b" }"
+                    data = bytes(buf)
+                    continue
+                if e921:
+                    rf = subprocess.run([str(kova_bin), "fmt", "--stdin"], input=data, capture_output=True)
+                    if rf.returncode == 0 and rf.stdout != data:
+                        data = rf.stdout
+                        continue
+                break
+            if vp.name == "db_pool.kova" and b"_sql_query_cgu_anchor" not in data:
+                data += b'\nfn _sql_query_cgu_anchor() -> SqlQuery { return sql"SELECT 1" }\n'
+            vp.write_bytes(data)
+            shutil.copy2(vp, vp.with_suffix(".keel"))
+
+
 class Suite:
     def __init__(self, target, args):
         self.soak_requests = {}
@@ -495,17 +662,27 @@ class Suite:
                 locations = [f"{package} in {roots[package.partition('.')[0]]}" for package in missing]
                 raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
-                entry = self.target.stage_keel_runner(self.build_dir)
+                entry = self.target.stage_kova_runner(self.build_dir)
                 if entry.parent == self.build_dir / "src" and self.target.driver_packages.get("pg") == "std.pg":
-                    shutil.copy2(ROOT / "runners/keel/unbound/pg_production.keel", entry.parent / "pg_production.keel")
+                    shutil.copy2(ROOT / "runners/kova/unbound/pg_production.kova", entry.parent / "pg_production.kova")
+                    shutil.copy2(ROOT / "runners/kova/unbound/pg_production.kova", entry.parent / "pg_production.keel")
             except OSError as exc:
-                message = f"cannot stage Keel runner: {exc}"
+                message = f"cannot stage Kova runner: {exc}"
                 self.build_errors[runner] = message
                 raise InfraError(message) from exc
-            command = [str(self.target.keelc), "build", str(entry),
-                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'keel-cache'}"]
+            _normalize_staged_x_for_kova(self.target.kova, self.build_dir)
+            libc_flags = ["--libc=gnu"] if sys.platform.startswith("linux") else []
+            command = [str(self.target.kova), "build", *libc_flags, str(entry),
+                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'kova-cache'}"]
             cwd = self.build_dir
-            env = os.environ | {"KEEL_CACHE_DIR": str(self.build_dir / "keel-cache")}
+            cache_dir = str(self.build_dir / "kova-cache")
+            env = os.environ | {
+                "KOVA_CACHE_DIR": cache_dir,
+                "KEEL_CACHE_DIR": cache_dir,
+                "KEEL_LOCAL_CACHE_DIR": cache_dir,
+                "KEEL_GLOBAL_CACHE_DIR": cache_dir,
+                "KEEL_CGU_COUNT": "1",
+            }
         else:
             command = ["go", "build", "-mod=readonly", "-o", str(output), "./cmd/go-runner"]
             cwd = self.target.go_runner
@@ -842,8 +1019,8 @@ class Suite:
     def _repro(self, scenario):
         command = [str(ROOT / "bin/tck"), "run", "--scenario", scenario.id,
                    "--runner", self.args.runner, "--driver-target", self.target.name]
-        if self.args.keelc:
-            command += ["--keelc", str(self.target.keelc)]
+        if getattr(self.args, "kova", None) or getattr(self.args, "keelc", None):
+            command += ["--kova", str(self.target.kova)]
         if self.args.allow_not_implemented:
             command.append("--allow-not-implemented")
         if getattr(self.args, "strict_runtime_audit", False):
@@ -1206,9 +1383,9 @@ def environment(target):
     result = {
         "python": {"path": sys.executable, "version": sys.version.split()[0],
                    "available": sys.version_info >= (3, 14)},
-        "driver_target": target.name, "keel_root": str(target.keel_root),
+        "driver_target": target.name, "kova_root": str(target.kova_root),
         "package_roots": {namespace: str(path) for namespace, path in target.resolved_package_roots.items()},
-        "keel_runner": str(target.keel_runner), "go_runner": str(target.go_runner),
+        "kova_runner": str(target.kova_runner), "go_runner": str(target.go_runner),
     }
     try:
         import yaml
@@ -1216,7 +1393,7 @@ def environment(target):
     except ImportError:
         result["pyyaml"] = {"available": False}
     for name, command in {
-        "keelc": [str(target.keelc), "--version"],
+        "kova": [str(target.kova), "--version"],
         "go": ["go", "version"], "docker": ["docker", "info", "--format", "{{.ServerVersion}}"],
         "compose": ["docker", "compose", "version", "--short"],
     }.items():
@@ -1231,7 +1408,7 @@ def environment(target):
             except InfraError as exc:
                 result[name]["error"] = str(exc)
     missing = target.missing_packages()
-    result["keel_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
-    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "keelc", "go", "keel_drivers"))
+    result["kova_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
+    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "kova", "go", "kova_drivers"))
     result["l2_ready"] = result["ready"] and result["docker"]["available"] and result["compose"]["available"]
     return result

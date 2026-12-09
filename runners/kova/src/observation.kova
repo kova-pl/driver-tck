@@ -47,7 +47,7 @@ pub fn setup_failed(mut result: Observation, prefix: String) -> Observation {
         result.category = "transport_error"
         result.code = ""
     }
-    result.message = prefix ++ result.message
+    result.message = prefix + result.message
     result.preserve_category = true
     return result
 }

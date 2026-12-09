@@ -1,4 +1,4 @@
-module github.com/jihuayu/keel-driver-tck/runners/go
+module github.com/kova-pl/driver-tck/runners/go
 
 go 1.27
 

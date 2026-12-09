@@ -52,14 +52,14 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     let acquire = adapter.acquire
     let discard = adapter.discard
     let stats = adapter.stats
-    let held = acquire(pool) catch |error| {
+    let held = acquire(pool) catch error {
         return Err(setup_failed(adapter.failure(error), "pool contention setup failed to acquire initial lease: "))
     }
-    defer { discard(pool, held) catch |_| {} }
+    defer { discard(pool, held) catch {} }
 
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
-    let completed = Completion.try_create() orelse { return Err(failed("oom", "cannot allocate pool waiter completion")) }
+    let completed = Completion.try_create() ?? { return Err(failed("oom", "cannot allocate pool waiter completion")) }
     defer completed.destroy()
     let step_deadline = current_deadline()
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
@@ -72,7 +72,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         let finished_ns = monotonic_now_ns()
         let error: Option[PoolErr[E]] = match acquisition {
             Ok(lease) => {
-                discard(pool, lease) catch |_| {}
+                discard(pool, lease) catch {}
                 None
             },
             Err(error) => Some(error),
@@ -81,7 +81,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
             error: error, finished_ns: finished_ns, waited_ns: finished_ns - started_ns,
         }))
         completed.complete()
-    }) catch |error| {
+    }) catch error {
         if let SpawnErr.ShuttingDown = error {
             if step_deadline > 0 && monotonic_now_ns() >= step_deadline {
                 return Err(failed("timeout", "step deadline expired before spawning pool waiter"))
@@ -114,7 +114,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     if current.waiting != 0 || current.active != 1 || current.idle != 0 {
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
-    let waiter = result.get() orelse {
+    let waiter = result.get() ?? {
         if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
             return Err(failed("timeout", "step deadline expired before pool waiter ran"))
         }
@@ -122,7 +122,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     }
     // The child can time out at the inherited deadline before the scope cancels it.
     let step_expired = step_deadline > 0 && waiter.finished_ns >= step_deadline
-    let error = waiter.error orelse {
+    let error = waiter.error ?? {
         return Err(pool_unexpected("full pool granted an additional connection"))
     }
     let mut failure = adapter.failure(error)
@@ -155,14 +155,14 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
     let discard = adapter.discard
     let stats = adapter.stats
     let failure = adapter.failure
-    let first = acquire(pool) catch |error| { return Err(failure(error)) }
-    defer { discard(pool, first) catch |_| {} }
+    let first = acquire(pool) catch error { return Err(failure(error)) }
+    defer { discard(pool, first) catch {} }
     let initial_id = try identity(pool, first, true)
-    release(pool, first) catch |error| { return Err(failure(error)) }
+    release(pool, first) catch error { return Err(failure(error)) }
     if stats(pool).idle != 1 { return Err(pool_unexpected("returned connection did not become idle")) }
 
-    let second = acquire(pool) catch |error| { return Err(failure(error)) }
-    defer { discard(pool, second) catch |_| {} }
+    let second = acquire(pool) catch error { return Err(failure(error)) }
+    defer { discard(pool, second) catch {} }
     if !(match release(pool, first) { Err(PoolErr[E].InvalidLease) => true, _ => false }) ||
         !(match discard(pool, first) { Err(PoolErr[E].InvalidLease) => true, _ => false }) {
         return Err(pool_unexpected("stale lease affected the current borrower"))
@@ -170,13 +170,13 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
     if (try identity(pool, second, false)) != initial_id {
         return Err(pool_unexpected("release did not reuse the connection"))
     }
-    discard(pool, second) catch |error| { return Err(failure(error)) }
+    discard(pool, second) catch error { return Err(failure(error)) }
     if stats(pool).active != 0 || stats(pool).idle != 0 {
         return Err(pool_unexpected("discard did not evict the connection"))
     }
 
-    let third = acquire(pool) catch |error| { return Err(failure(error)) }
-    defer { discard(pool, third) catch |_| {} }
+    let third = acquire(pool) catch error { return Err(failure(error)) }
+    defer { discard(pool, third) catch {} }
     if (try identity(pool, third, false)) == initial_id {
         return Err(pool_unexpected("discard reused the evicted connection"))
     }
@@ -184,13 +184,13 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
 }
 
 pub fn pool_dirty_sql(step: String, execute: fn(String) -> Result[void, Observation]) -> Result[void, Observation] {
-    let commands = get_raw(step, "dirty_sql") orelse "[]"
-    let cursor = open_json_array(commands) catch |_| { return Err(pool_unexpected("invalid pool commands")) }
+    let commands = get_raw(step, "dirty_sql") ?? "[]"
+    let cursor = open_json_array(commands) catch { return Err(pool_unexpected("invalid pool commands")) }
     while true {
-        let raw = (next_json_array_elem(cursor, commands) catch |_| {
+        let raw = (next_json_array_elem(cursor, commands) catch {
             return Err(pool_unexpected("invalid pool commands"))
-        }) orelse { return Ok(void) }
-        let sql = JsonCursor.create(raw).read_string() catch |_| { return Err(pool_unexpected("invalid pool command")) }
+        }) ?? { return Ok(void) }
+        let sql = JsonCursor.create(raw).read_string() catch { return Err(pool_unexpected("invalid pool command")) }
         try execute(sql)
     }
 }
@@ -199,11 +199,11 @@ pub fn pool_recycle[P, L, E, R](adapter: TckPool[P, L, E],
                                   dirty: fn(P, L) -> Result[void, Observation],
                                   probe: fn(P, L) -> Result[R, Observation]) -> Result[R, Observation] {
     let pool = adapter.pool
-    let first = adapter.acquire(pool) catch |error| { return Err(adapter.failure(error)) }
-    defer { adapter.discard(pool, first) catch |_| {} }
+    let first = adapter.acquire(pool) catch error { return Err(adapter.failure(error)) }
+    defer { adapter.discard(pool, first) catch {} }
     try dirty(pool, first)
-    adapter.release(pool, first) catch |error| { return Err(adapter.failure(error)) }
-    let second = adapter.acquire(pool) catch |error| { return Err(adapter.failure(error)) }
-    defer { adapter.discard(pool, second) catch |_| {} }
+    adapter.release(pool, first) catch error { return Err(adapter.failure(error)) }
+    let second = adapter.acquire(pool) catch error { return Err(adapter.failure(error)) }
+    defer { adapter.discard(pool, second) catch {} }
     return probe(pool, second)
 }

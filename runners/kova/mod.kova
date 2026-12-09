@@ -1,0 +1,8 @@
+//! Kova driver Technology Compatibility Kit (TCK) runner package.
+
+pub const mod_info = Mod {
+    name: "kova_driver_tck_runner",
+    version: "0.1.0",
+    kova: "0.4.5",
+    capabilities: [.net, .fs, .env, .ffi, .unsafe],
+}

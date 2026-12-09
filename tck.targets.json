@@ -1,11 +1,11 @@
 {
   "schema_version": "1.0",
-  "default": "keel-x",
+  "default": "kova-x",
   "targets": {
-    "keel-stdlib-compat": {
-      "keel_root": "../keel",
-      "keelc": "${keel_root}/build/macos-arm64-release/keelc",
-      "keel_runner": "runners/keel/src/main.keel",
+    "kova-stdlib-compat": {
+      "kova_root": "../kova",
+      "kova": "${kova_root}/build/macos-arm64-release/kova",
+      "kova_runner": "runners/kova/src/main.kova",
       "go_runner": "runners/go",
       "driver_packages": {
         "http": "std.http",
@@ -13,10 +13,10 @@
         "redis": "std.redis"
       }
     },
-    "keel-x": {
-      "keel_root": "../keel",
-      "keelc": "${keel_root}/build/macos-arm64-release/keelc",
-      "keel_runner": "runners/keel/src/main.keel",
+    "kova-x": {
+      "kova_root": "../kova",
+      "kova": "${kova_root}/build/macos-arm64-release/kova",
+      "kova_runner": "runners/kova/src/main.kova",
       "go_runner": "runners/go",
       "driver_packages": {
         "http": "std.http",
@@ -27,11 +27,11 @@
         "sqlite": "x.sqlite"
       }
     },
-    "keel-data": {
-      "keel_root": "../keel",
-      "keel_data_root": "../keel-data",
-      "keelc": "${keel_root}/build/macos-arm64-release/keelc",
-      "keel_runner": "runners/keel/src/main.keel",
+    "kova-data": {
+      "kova_root": "../kova",
+      "kova_data_root": "../data",
+      "kova": "${kova_root}/build/macos-arm64-release/kova",
+      "kova_runner": "runners/kova/src/main.kova",
       "go_runner": "runners/go",
       "driver_packages": {
         "http": "std.http",

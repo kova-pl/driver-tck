@@ -27,7 +27,7 @@ pub struct RedisSession {
 pub fn open_redis(target: Target, resources: ResourceAudit) -> Result[RedisSession, RedisErr] {
     let version = target.protocol_version
     let database = if target.database == "" { 0 } else {
-        parse_i64(target.database) orelse { return Err(RedisErr.Protocol) }
+        parse_i64(target.database) ?? { return Err(RedisErr.Protocol) }
     }
     if (version != 2 && version != 3) || database < 0 { return Err(RedisErr.Protocol) }
     let client = if target.tls {
@@ -35,7 +35,7 @@ pub fn open_redis(target: Target, resources: ResourceAudit) -> Result[RedisSessi
     } else {
         try RedisClient.connect(target.host, target.port)
     }
-    configure_redis(client, target, database, resources) catch |error| {
+    configure_redis(client, target, database, resources) catch error {
         client.close()
         return Err(error)
     }
@@ -97,7 +97,7 @@ fn binary_value(data: ByteBuffer) -> String {
 }
 
 fn text_or_bytes(data: ByteBuffer) -> String {
-    let text = data.to_str() catch |_| { return binary_value(data) }
+    let text = data.to_str() catch { return binary_value(data) }
     return scalar("text", text)
 }
 
@@ -107,11 +107,11 @@ fn aggregate(items: Vec[RedisValue]) -> String {
     json.begin_array()
     let mut i = 0
     while i < items.len() {
-        json.elem_raw(redis_value(items.get(i) orelse RedisValue.Null))
+        json.elem_raw(redis_value(items.get(i) ?? RedisValue.Null))
         i += 1
     }
     json.end_array()
-    return "{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}"
+    return "{\"kind\":\"array\",\"items\":" + json.finish() + "}"
 }
 
 // This borrows a reply. Its owner destroys the reply after serialization.
@@ -127,7 +127,7 @@ fn redis_value(reply: RedisValue) -> String {
         RedisValue.BigNumber(text) => scalar("bignum", text),
         RedisValue.Verbatim(data) => text_or_bytes(data),
         RedisValue.ServerError(text) => scalar("error", text),
-        RedisValue.BlobError(data) => scalar("error", data.to_str() catch |_| {
+        RedisValue.BlobError(data) => scalar("error", data.to_str() catch {
             base64_encode_bytes(ByteString.from_bytes(data))
         }),
         RedisValue.Array(items) => aggregate(items),
@@ -139,14 +139,14 @@ fn redis_value(reply: RedisValue) -> String {
 }
 
 fn decode_bytes(text: String) -> Result[ByteBuffer, RedisErr] {
-    let decoded = base64_decode(text) catch |_| { return Err(RedisErr.Protocol) }
-    let bytes = decoded.to_bytes() catch |_| { return Err(RedisErr.OutOfMemory) }
+    let decoded = base64_decode(text) catch { return Err(RedisErr.Protocol) }
+    let bytes = decoded.to_bytes() catch { return Err(RedisErr.OutOfMemory) }
     return Ok(bytes)
 }
 
 fn clear_args(args: Vec[RedisArg], resources: ResourceAudit) -> void {
     while true {
-        let arg = args.pop() orelse { break }
+        let arg = args.pop() ?? { break }
         if let RedisArg.Binary(bytes) = arg { bytes.destroy(); resources.release() }
     }
     args.destroy()
@@ -154,11 +154,11 @@ fn clear_args(args: Vec[RedisArg], resources: ResourceAudit) -> void {
 }
 
 fn read_args(doc: String, args: Vec[RedisArg], resources: ResourceAudit) -> Result[void, RedisErr] {
-    let cursor = open_json_array(doc) catch |_| { return Err(RedisErr.Protocol) }
+    let cursor = open_json_array(doc) catch { return Err(RedisErr.Protocol) }
     while true {
-        let item = (next_json_array_elem(cursor, doc) catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
-        let kind = get_text(item, "kind") orelse ""
-        let value = get_text(item, "val") orelse { return Err(RedisErr.Protocol) }
+        let item = (next_json_array_elem(cursor, doc) catch { return Err(RedisErr.Protocol) }) ?? { break }
+        let kind = get_text(item, "kind") ?? ""
+        let value = get_text(item, "val") ?? { return Err(RedisErr.Protocol) }
         if kind == "text" {
             args.push(RedisArg.Text(value))
         } else if kind == "bytes_b64" {
@@ -208,9 +208,9 @@ fn pipeline_value(client: RedisClient, commands: String, resources: ResourceAudi
     let pipeline = RedisPipeline.create()
     resources.acquire()
     defer { pipeline.destroy(); resources.release() }
-    let cursor = open_json_array(commands) catch |_| { return Err(RedisErr.Protocol) }
+    let cursor = open_json_array(commands) catch { return Err(RedisErr.Protocol) }
     while true {
-        let command = (next_json_array_elem(cursor, commands) catch |_| { return Err(RedisErr.Protocol) }) orelse { break }
+        let command = (next_json_array_elem(cursor, commands) catch { return Err(RedisErr.Protocol) }) ?? { break }
         try queue_command(pipeline, command, resources)
     }
     let replies = try client.flush(pipeline)
@@ -221,15 +221,15 @@ fn pipeline_value(client: RedisClient, commands: String, resources: ResourceAudi
     json.begin_array()
     let mut i = 0
     while i < replies.len() {
-        json.elem_raw(pipeline_item(replies.get(i) orelse RedisValue.Null))
+        json.elem_raw(pipeline_item(replies.get(i) ?? RedisValue.Null))
         i += 1
     }
     json.end_array()
-    return Ok("{\"kind\":\"pipeline\",\"items\":" ++ json.finish() ++ "}")
+    return Ok("{\"kind\":\"pipeline\",\"items\":" + json.finish() + "}")
 }
 
 fn take_pushes(client: RedisClient, resources: ResourceAudit) -> String {
-    let replies = client.take_pushes() orelse { return "[]" }
+    let replies = client.take_pushes() ?? { return "[]" }
     resources.acquire()
     defer { replies.destroy(); resources.release() }
     let mut json = JsonBuilder.create()
@@ -237,7 +237,7 @@ fn take_pushes(client: RedisClient, resources: ResourceAudit) -> String {
     json.begin_array()
     let mut i = 0
     while i < replies.len() {
-        json.elem_raw(redis_value(replies.get(i) orelse RedisValue.Null))
+        json.elem_raw(redis_value(replies.get(i) ?? RedisValue.Null))
         i += 1
     }
     json.end_array()
@@ -245,9 +245,9 @@ fn take_pushes(client: RedisClient, resources: ResourceAudit) -> String {
 }
 
 fn append_keys(doc: String, args: Vec[RedisArg]) -> Result[void, RedisErr] {
-    let cursor = open_json_array(doc) catch |_| { return Err(RedisErr.Protocol) }
-    while cursor.next_array_elem() catch |_| { return Err(RedisErr.Protocol) } {
-        let key = cursor.read_string() catch |_| { return Err(RedisErr.Protocol) }
+    let cursor = open_json_array(doc) catch { return Err(RedisErr.Protocol) }
+    while cursor.next_array_elem() catch { return Err(RedisErr.Protocol) } {
+        let key = cursor.read_string() catch { return Err(RedisErr.Protocol) }
         args.push(RedisArg.Text(key))
     }
     return Ok(void)
@@ -265,17 +265,17 @@ fn redis_v2(client: RedisClient, op: String, step: String, resources: ResourceAu
         else { "EVAL" }
     args.push(RedisArg.Text(command))
     if op == "redis.eval" {
-        let script = get_text(step, "script") orelse { return Err(RedisErr.Protocol) }
+        let script = get_text(step, "script") ?? { return Err(RedisErr.Protocol) }
         args.push(RedisArg.Text(script))
         args.push(RedisArg.Text("0"))
-        try append_keys(get_raw(step, "keys") orelse "[]", args)
+        try append_keys(get_raw(step, "keys") ?? "[]", args)
         args.set(2, RedisArg.Text(fmt_i64(args.len() - 3)))
-        try read_args(get_raw(step, "args") orelse "[]", args, resources)
+        try read_args(get_raw(step, "args") ?? "[]", args, resources)
     } else if op == "redis.watch" || op == "redis.blpop" {
-        try append_keys(get_raw(step, "keys") orelse "[]", args)
+        try append_keys(get_raw(step, "keys") ?? "[]", args)
         if args.len() == 1 { return Err(RedisErr.Protocol) }
         if op == "redis.blpop" {
-            let timeout = get_int(step, "timeout_sec") orelse 0
+            let timeout = get_int(step, "timeout_sec") ?? 0
             if timeout < 0 { return Err(RedisErr.Protocol) }
             args.push(RedisArg.Text(fmt_i64(timeout)))
         }
@@ -286,20 +286,20 @@ fn redis_v2(client: RedisClient, op: String, step: String, resources: ResourceAu
 fn redis_ack_text(value: RedisValue) -> String {
     return match value.data() {
         RedisValue.Simple(text) => text,
-        RedisValue.Bulk(bytes) => bytes.to_str() catch |_| { "" },
+        RedisValue.Bulk(bytes) => bytes.to_str() catch { "" },
         _ => "",
     }
 }
 
 fn tck_redis_subscription_ack(items: Vec[RedisValue], channel: String) -> bool {
     if items.len() != 3 { return false }
-    let kind = items.get(0) orelse { return false }
-    let name = items.get(1) orelse { return false }
+    let kind = items.get(0) ?? { return false }
+    let name = items.get(1) ?? { return false }
     return redis_ack_text(kind) == "subscribe" && redis_ack_text(name) == channel
 }
 
 fn redis_subscribe(client: RedisClient, step: String, resources: ResourceAudit) -> Observation {
-    let channel = get_text(step, "channel") orelse ""
+    let channel = get_text(step, "channel") ?? ""
     if channel == "" {
         let mut obs = redis_failure(RedisErr.Protocol, false)
         obs.alive = true
@@ -330,12 +330,12 @@ fn redis_subscribe(client: RedisClient, step: String, resources: ResourceAudit) 
 }
 
 fn redis_operation(client: RedisClient, op: String, step: String, resources: ResourceAudit) -> Result[String, RedisErr] {
-    let key = get_text(step, "key") orelse ""
-    let field = get_text(step, "field") orelse ""
+    let key = get_text(step, "key") ?? ""
+    let field = get_text(step, "field") ?? ""
     if op == "redis.ping" { return Ok(scalar("text", try client.ping())) }
     if op == "redis.auth" {
-        let password = get_text(step, "password") orelse ""
-        let user = get_text(step, "user") orelse ""
+        let password = get_text(step, "password") ?? ""
+        let user = get_text(step, "user") ?? ""
         try authenticate(client, user, password)
     } else if op == "redis.set" {
         if let Some(encoded) = get_text(step, "value_b64") {
@@ -344,12 +344,12 @@ fn redis_operation(client: RedisClient, op: String, step: String, resources: Res
             defer { bytes.destroy(); resources.release() }
             try client.set_bytes(key, bytes)
         } else {
-            try client.set(key, get_text(step, "value") orelse "")
+            try client.set(key, get_text(step, "value") ?? "")
         }
     } else if op == "redis.get" {
         return Ok(optional_text(try client.get(key)))
     } else if op == "redis.get_bytes" {
-        let bytes = (try client.get_bytes(key)) orelse { return Ok("{\"kind\":\"null\"}") }
+        let bytes = (try client.get_bytes(key)) ?? { return Ok("{\"kind\":\"null\"}") }
         resources.acquire()
         defer { bytes.destroy(); resources.release() }
         return Ok(binary_value(bytes))
@@ -358,11 +358,11 @@ fn redis_operation(client: RedisClient, op: String, step: String, resources: Res
     } else if op == "redis.incr" {
         return Ok(int_value(try client.incr(key)))
     } else if op == "redis.hset" {
-        return Ok(int_value(try client.hset(key, field, get_text(step, "value") orelse "")))
+        return Ok(int_value(try client.hset(key, field, get_text(step, "value") ?? "")))
     } else if op == "redis.hget" {
         return Ok(optional_text(try client.hget(key, field)))
     } else if op == "redis.pipeline" {
-        return pipeline_value(client, get_raw(step, "commands") orelse "[]", resources)
+        return pipeline_value(client, get_raw(step, "commands") ?? "[]", resources)
     } else if op == "redis.multi" || op == "redis.exec" || op == "redis.discard" ||
         op == "redis.watch" || op == "redis.blpop" || op == "redis.eval" {
         return redis_v2(client, op, step, resources)
@@ -371,16 +371,16 @@ fn redis_operation(client: RedisClient, op: String, step: String, resources: Res
         resources.acquire()
         defer clear_args(args, resources)
         if op == "redis.hello" {
-            let version = get_int(step, "version") orelse 0
+            let version = get_int(step, "version") ?? 0
             if version != 2 && version != 3 { return Err(RedisErr.Protocol) }
             args.push(RedisArg.Text("HELLO"))
             args.push(RedisArg.Text(fmt_i64(version)))
         } else if op == "redis.sentinel" {
-            let token = get_text(step, "token") orelse "keel_sync_ok"
+            let token = get_text(step, "token") ?? "keel_sync_ok"
             args.push(RedisArg.Text("PING"))
             if token != "" { args.push(RedisArg.Text(token)) }
         } else {
-            try read_args(get_raw(step, "args") orelse "[]", args, resources)
+            try read_args(get_raw(step, "args") ?? "[]", args, resources)
         }
         return command_value(client, args, resources)
     } else if op != "redis.take_pushes" {
@@ -402,9 +402,9 @@ fn redis_queue_typed(client: RedisClient, op: String, step: String, resources: R
     resources.acquire()
     defer clear_args(args, resources)
     args.push(RedisArg.Text(command))
-    if command != "PING" { args.push(RedisArg.Text(get_text(step, "key") orelse "")) }
+    if command != "PING" { args.push(RedisArg.Text(get_text(step, "key") ?? "")) }
     if command == "HSET" || command == "HGET" {
-        args.push(RedisArg.Text(get_text(step, "field") orelse ""))
+        args.push(RedisArg.Text(get_text(step, "field") ?? ""))
     }
     if command == "SET" {
         if let Some(encoded) = get_text(step, "value_b64") {
@@ -412,10 +412,10 @@ fn redis_queue_typed(client: RedisClient, op: String, step: String, resources: R
             resources.acquire()
             args.push(RedisArg.Binary(bytes))
         } else {
-            args.push(RedisArg.Text(get_text(step, "value") orelse ""))
+            args.push(RedisArg.Text(get_text(step, "value") ?? ""))
         }
     }
-    if command == "HSET" { args.push(RedisArg.Text(get_text(step, "value") orelse "")) }
+    if command == "HSET" { args.push(RedisArg.Text(get_text(step, "value") ?? "")) }
     return Ok(Some(try command_value(client, args, resources)))
 }
 
@@ -444,7 +444,7 @@ pub fn redis_step(session: RedisSession, op: String, step: String, resources: Re
         return obs
     }
     let mut obs = observed(void_value())
-    obs.value = redis_session_value(session, op, step, resources) catch |error| {
+    obs.value = redis_session_value(session, op, step, resources) catch error {
         if op == "redis.exec" {
             mode.in_multi = false
             session.mode.set(mode)
@@ -453,7 +453,7 @@ pub fn redis_step(session: RedisSession, op: String, step: String, resources: Re
         failure.alive = client.is_open()
         return failure
     }
-    if op == "redis.hello" { mode.version = get_int(step, "version") orelse mode.version }
+    if op == "redis.hello" { mode.version = get_int(step, "version") ?? mode.version }
     if op == "redis.multi" { mode.in_multi = true }
     if op == "redis.exec" || op == "redis.discard" { mode.in_multi = false }
     session.mode.set(mode)
