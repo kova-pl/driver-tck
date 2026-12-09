@@ -1,6 +1,6 @@
 name: Driver TCK
 
-'on':
+on:
   push:
   pull_request:
   workflow_dispatch:
@@ -8,65 +8,11 @@ name: Driver TCK
 permissions:
   contents: read
 
-env:
-  KEEL_REVISION: ${{ vars.TCK_KEEL_REVISION || '8e110c2dfdc300aa359359d81a523652601972bf' }}
-
 jobs:
-  compiler:
-    name: Keel compiler
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/cache@v4
-        id: compiler-cache
-        with:
-          path: keel-sdk.tar.gz
-          key: keel-sdk-ubuntu-24.04-llvm23-${{ env.KEEL_REVISION }}-v1
-      - uses: actions/checkout@v6
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
-        with:
-          repository: jihuayu/keel
-          ref: ${{ env.KEEL_REVISION }}
-          path: keel-source
-          persist-credentials: false
-      - name: Install LLVM 23
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
-        run: |
-          curl --fail --silent --show-error --location --retry 3 \
-            https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
-          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
-            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-12 \
-            clang-23 lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
-      - name: Build relocatable compiler
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
-        working-directory: keel-source
-        env:
-          CC: clang-23
-          CXX: clang++-23
-          CXXFLAGS: -include cstdint
-          CMAKE_BUILD_PARALLEL_LEVEL: '2'
-        run: |
-          cmake --preset linux-x64-release \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
-          cmake --build --preset linux-x64-release --target keelc
-          cmake --install build/linux-x64-release --prefix "$RUNNER_TEMP/keel-sdk"
-          tar -C "$RUNNER_TEMP" -czf "$GITHUB_WORKSPACE/keel-sdk.tar.gz" keel-sdk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: keel-sdk
-          path: keel-sdk.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
   tck:
     name: ${{ matrix.name }}
-    needs: compiler
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -80,41 +26,63 @@ jobs:
     env:
       TCK_TIER: ${{ matrix.tier }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+
+      - uses: actions/checkout@v4
+        with:
+          repository: kova-pl/data
+          path: .deps/kova-data
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - uses: actions/setup-go@v6
+
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.24.x'
           cache-dependency-path: runners/go/go.sum
-      - uses: actions/download-artifact@v4
+
+      - name: Install native driver build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang libsqlite3-dev zlib1g-dev libzstd-dev liblz4-dev
+
+      - name: Install Kova nightly toolchain
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
         with:
-          name: keel-sdk
-          path: ${{ runner.temp }}
-      - name: Set up toolchain
+          channel: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Python dependencies and TCK Kova environment
         run: |
           python3 -m pip install PyYAML==6.0.3
-          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/keel-sdk.tar.gz"
-          echo "TCK_KEEL_ROOT=$RUNNER_TEMP/keel-sdk" >> "$GITHUB_ENV"
-          echo "TCK_KEELC=$RUNNER_TEMP/keel-sdk/bin/keelc" >> "$GITHUB_ENV"
+          echo "TCK_DRIVER_TARGET=kova-data" >> "$GITHUB_ENV"
+          echo "TCK_KOVA_ROOT=${{ steps.setup-kova.outputs.sdk-dir }}" >> "$GITHUB_ENV"
+          echo "TCK_KOVA_BIN=${{ steps.setup-kova.outputs.kova-path }}" >> "$GITHUB_ENV"
+          echo "TCK_KOVA_DATA_ROOT=$GITHUB_WORKSPACE/.deps/kova-data" >> "$GITHUB_ENV"
+
       - name: Validate catalog and test the Python harness
         if: matrix.tier == 'l1'
         run: |
           ./bin/tck validate --format json
           python3 -m unittest discover -s tests -v
           python3 -m unittest discover -s wire_twins -v
+
       - name: Test the Go oracle
         if: matrix.tier == 'l1'
         working-directory: runners/go
         env:
           CGO_ENABLED: '0'
         run: go test ./...
+
       - name: Start Docker fixtures
         if: matrix.tier == 'l2' || matrix.tier == 'soak'
         run: ./bin/tck up --profiles all
+
       - name: Run TCK
         run: |
           mkdir -p ci-artifacts
@@ -132,7 +100,7 @@ jobs:
               run_report l1-crosstalk --tier l1,crosstalk --protocol http,pg,redis --strict-runtime-audit
               run_report l1-go --tier l1 --protocol mysql,kafka --runner go
               run_report sqlite-go --protocol sqlite --runner go
-              run_report sqlite-keel --protocol sqlite --runner keel --allow-not-implemented
+              run_report sqlite-kova --protocol sqlite --runner keel --allow-not-implemented
               ;;
             l2)
               run_report l2 --tier l2 --protocol http,pg,redis
@@ -150,6 +118,7 @@ jobs:
               ;;
           esac
           exit "$code"
+
       - name: Summarize results
         if: always()
         run: |
@@ -177,6 +146,7 @@ jobs:
                   if item["status"] == "failed":
                       print(f"- `{item['scenario_id']}` — {item['failure_kind']}")
           PY
+
       - name: Upload JSON, JUnit, and runner evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -184,12 +154,13 @@ jobs:
           name: tck-${{ matrix.tier }}
           path: |
             ci-artifacts/
-            !ci-artifacts/**/build/.keel-cache/**
-            !ci-artifacts/**/build/keel-cache/**
+            !ci-artifacts/**/build/.kova-cache/**
+            !ci-artifacts/**/build/kova-cache/**
             !ci-artifacts/**/build/std/**
             !ci-artifacts/**/build/x/**
             !ci-artifacts/**/build/*-runner
           if-no-files-found: warn
+
       - name: Stop Docker fixtures
         if: always() && (matrix.tier == 'l2' || matrix.tier == 'soak')
         run: ./bin/tck down

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 )
 
 func readSSE(resp *http.Response, limit int) (contract.Value, []contract.Value, error) {

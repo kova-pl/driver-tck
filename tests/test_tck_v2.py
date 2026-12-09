@@ -307,7 +307,7 @@ class SuiteV2Tests(unittest.TestCase):
         self.temporary = TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.path = Path(self.temporary.name).resolve()
-        self.args = SimpleNamespace(artifacts_dir=self.path, junit=None, runner="keel", keelc=None,
+        self.args = SimpleNamespace(artifacts_dir=self.path, junit=None, runner="keel", kova=None,
                                     allow_not_implemented=False, strict_runtime_audit=False)
         self.suite = Suite(SimpleNamespace(name="test"), self.args)
         self.suite.binaries = {"keel": Path("keel-runner"), "go": Path("go-runner")}

@@ -495,17 +495,18 @@ class Suite:
                 locations = [f"{package} in {roots[package.partition('.')[0]]}" for package in missing]
                 raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
-                entry = self.target.stage_keel_runner(self.build_dir)
+                entry = self.target.stage_kova_runner(self.build_dir)
                 if entry.parent == self.build_dir / "src" and self.target.driver_packages.get("pg") == "std.pg":
-                    shutil.copy2(ROOT / "runners/keel/unbound/pg_production.keel", entry.parent / "pg_production.keel")
+                    shutil.copy2(ROOT / "runners/kova/unbound/pg_production.kova", entry.parent / "pg_production.kova")
+                    shutil.copy2(ROOT / "runners/kova/unbound/pg_production.kova", entry.parent / "pg_production.keel")
             except OSError as exc:
-                message = f"cannot stage Keel runner: {exc}"
+                message = f"cannot stage Kova runner: {exc}"
                 self.build_errors[runner] = message
                 raise InfraError(message) from exc
-            command = [str(self.target.keelc), "build", str(entry),
-                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'keel-cache'}"]
+            command = [str(self.target.kova), "build", str(entry),
+                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'kova-cache'}"]
             cwd = self.build_dir
-            env = os.environ | {"KEEL_CACHE_DIR": str(self.build_dir / "keel-cache")}
+            env = os.environ | {"KOVA_CACHE_DIR": str(self.build_dir / "kova-cache")}
         else:
             command = ["go", "build", "-mod=readonly", "-o", str(output), "./cmd/go-runner"]
             cwd = self.target.go_runner
@@ -842,8 +843,8 @@ class Suite:
     def _repro(self, scenario):
         command = [str(ROOT / "bin/tck"), "run", "--scenario", scenario.id,
                    "--runner", self.args.runner, "--driver-target", self.target.name]
-        if self.args.keelc:
-            command += ["--keelc", str(self.target.keelc)]
+        if getattr(self.args, "kova", None) or getattr(self.args, "keelc", None):
+            command += ["--kova", str(self.target.kova)]
         if self.args.allow_not_implemented:
             command.append("--allow-not-implemented")
         if getattr(self.args, "strict_runtime_audit", False):
@@ -1206,9 +1207,9 @@ def environment(target):
     result = {
         "python": {"path": sys.executable, "version": sys.version.split()[0],
                    "available": sys.version_info >= (3, 14)},
-        "driver_target": target.name, "keel_root": str(target.keel_root),
+        "driver_target": target.name, "kova_root": str(target.kova_root),
         "package_roots": {namespace: str(path) for namespace, path in target.resolved_package_roots.items()},
-        "keel_runner": str(target.keel_runner), "go_runner": str(target.go_runner),
+        "kova_runner": str(target.kova_runner), "go_runner": str(target.go_runner),
     }
     try:
         import yaml
@@ -1216,7 +1217,7 @@ def environment(target):
     except ImportError:
         result["pyyaml"] = {"available": False}
     for name, command in {
-        "keelc": [str(target.keelc), "--version"],
+        "kova": [str(target.kova), "--version"],
         "go": ["go", "version"], "docker": ["docker", "info", "--format", "{{.ServerVersion}}"],
         "compose": ["docker", "compose", "version", "--short"],
     }.items():
@@ -1231,7 +1232,7 @@ def environment(target):
             except InfraError as exc:
                 result[name]["error"] = str(exc)
     missing = target.missing_packages()
-    result["keel_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
-    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "keelc", "go", "keel_drivers"))
+    result["kova_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
+    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "kova", "go", "kova_drivers"))
     result["l2_ready"] = result["ready"] and result["docker"]["available"] and result["compose"]["available"]
     return result

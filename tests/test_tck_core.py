@@ -23,7 +23,7 @@ from tck.validator import SchemaError, validate
 
 
 def cli(*args):
-    return subprocess.run([str(ROOT / "bin/tck"), *args], cwd=ROOT,
+    return subprocess.run(["sh", str(ROOT / "bin/tck"), *args], cwd=ROOT,
                           capture_output=True, text=True, timeout=20)
 
 
@@ -77,45 +77,45 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual({tuple(item["runners"]) for item in scenarios}, {("go",), ("keel",)})
 
     def test_env_json(self):
-        result = cli("env", "--keelc", sys.executable, "--format", "json")
+        result = cli("env", "--kova", sys.executable, "--format", "json")
         payload = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
         self.assertEqual(payload["driver_target"], resolve_target().name)
         self.assertTrue(payload["pyyaml"]["available"])
-        self.assertTrue(payload["keelc"]["available"])
+        self.assertTrue(payload["kova"]["available"])
         for key in ("python", "go", "docker", "compose"):
             self.assertIs(type(payload[key]["available"]), bool)
 
     def test_target_overrides(self):
-        with patch.dict(os.environ, {"TCK_DRIVER_TARGET": "keel-x", "TCK_KEELC": sys.executable}):
+        with patch.dict(os.environ, {"TCK_DRIVER_TARGET": "kova-x", "TCK_KOVA_BIN": sys.executable}):
             selected = resolve_target()
-            self.assertEqual(selected.name, "keel-x")
-            self.assertEqual(selected.keelc.resolve(), Path(sys.executable).resolve())
+            self.assertEqual(selected.name, "kova-x")
+            self.assertEqual(selected.kova.resolve(), Path(sys.executable).resolve())
             self.assertEqual(selected.driver_packages, {
                 "http": "std.http", "pg": "x.pg", "redis": "x.redis", "mysql": "x.mysql", "kafka": "x.kafka",
                 "sqlite": "x.sqlite",
             })
-            compat = resolve_target("keel-stdlib-compat", "./missing-keelc")
-            self.assertEqual(compat.keelc, ROOT / "missing-keelc")
-            self.assertEqual(compat.keel_runner, ROOT / "runners/keel/src/main.keel")
+            compat = resolve_target("kova-stdlib-compat", "./missing-kova")
+            self.assertEqual(compat.kova, ROOT / "missing-kova")
+            self.assertEqual(compat.kova_runner, ROOT / "runners/kova/src/main.kova")
             self.assertEqual(compat.driver_packages, {"http": "std.http", "pg": "std.pg", "redis": "std.redis"})
 
     def test_default_and_legacy_targets_stage_driver_bindings(self):
         with patch.dict(os.environ, clear=True):
             default = resolve_target()
-            legacy = resolve_target("keel-stdlib-compat")
-        self.assertEqual(default.name, "keel-x")
+            legacy = resolve_target("kova-stdlib-compat")
+        self.assertEqual(default.name, "kova-x")
         for target, namespace in ((default, "x"), (legacy, "std")):
             with self.subTest(target=target.name), TemporaryDirectory() as directory:
-                sources = target.stage_keel_runner(Path(directory)).parent
+                sources = target.stage_kova_runner(Path(directory)).parent
                 for protocol in ("pg", "redis"):
-                    self.assertIn(f"import {namespace}.{protocol}.", (sources / f"{protocol}_runner.keel").read_text())
-                    self.assertFalse((sources / f"{protocol}_state.keel").exists())
-                self.assertIn("import std.http.", (sources / "http_runner.keel").read_text())
+                    self.assertIn(f"import {namespace}.{protocol}.", (sources / f"{protocol}_runner.kova").read_text())
+                    self.assertFalse((sources / f"{protocol}_state.kova").exists())
+                self.assertIn("import std.http.", (sources / "http_runner.kova").read_text())
                 for protocol in ("mysql", "kafka", "sqlite"):
-                    adapter = (sources / f"{protocol}_runner.keel").read_text()
+                    adapter = (sources / f"{protocol}_runner.kova").read_text()
                     self.assertEqual(f"import x.{protocol}." in adapter, target == default)
-                    self.assertEqual((sources / f"{protocol}_state.keel").exists(), target == default)
+                    self.assertEqual((sources / f"{protocol}_state.kova").exists(), target == default)
 
     def test_bad_scenario_is_schema_error(self):
         with TemporaryDirectory() as directory:
@@ -208,8 +208,8 @@ class PackageRootTests(unittest.TestCase):
         self.keel_data_root = self.directory / "keel-data"
         config = ROOT / "tck.targets.json"
         self.enterContext(patch.dict(os.environ, {
-            "TCK_KEEL_ROOT": str(self.keel_root),
-            "TCK_KEEL_DATA_ROOT": str(self.keel_data_root),
+            "TCK_KOVA_ROOT": str(self.keel_root),
+            "TCK_KOVA_DATA_ROOT": str(self.keel_data_root),
             "TCK_TARGETS_FILE": str(config),
         }))
         self.document = json.loads(config.read_text(encoding="utf-8"))
@@ -226,19 +226,19 @@ class PackageRootTests(unittest.TestCase):
 
     def use_binding(self, **options):
         config = self.directory / "tck.targets.json"
-        self.document["targets"]["keel-data"].update(options)
+        self.document["targets"]["kova-data"].update(options)
         config.write_text(json.dumps(self.document), encoding="utf-8")
         os.environ["TCK_TARGETS_FILE"] = str(config)
 
     def test_keel_data_defaults_and_override(self):
         with patch.dict(os.environ, clear=True):
-            default = resolve_target("keel-data")
-            legacy = resolve_target("keel-x")
-        self.assertEqual(default.keel_root, (ROOT.parent / "keel").resolve())
-        self.assertEqual(default.keel_data_root, (ROOT.parent / "keel-data").resolve())
+            default = resolve_target("kova-data")
+            legacy = resolve_target("kova-x")
+        self.assertEqual(default.keel_root, (ROOT.parent / "kova").resolve())
+        self.assertEqual(default.keel_data_root, (ROOT.parent / "data").resolve())
         self.assertEqual(default.driver_packages, legacy.driver_packages)
         self.assertEqual(legacy.resolved_package_roots["x"], legacy.keel_root / "x")
-        overridden = resolve_target("keel-data")
+        overridden = resolve_target("kova-data")
         self.assertEqual(overridden.keel_data_root, self.keel_data_root)
         self.assertEqual(overridden.resolved_package_roots, {
             "std": self.keel_root / "std", "x": self.keel_data_root / "x",
@@ -246,11 +246,11 @@ class PackageRootTests(unittest.TestCase):
 
     def test_stage_and_check_split_runner_packages(self):
         self.populate_packages()
-        target = resolve_target("keel-data")
+        target = resolve_target("kova-data")
         self.assertEqual(target.missing_packages(), [])
         stage = self.directory / "stage"
         stage.mkdir()
-        self.assertEqual(target.stage_keel_runner(stage), stage / "src/main.keel")
+        self.assertEqual(target.stage_keel_runner(stage), stage / "src/main.kova")
         self.assertEqual((stage / "std").readlink(), self.keel_root / "std")
         self.assertEqual((stage / "x/pg").readlink(), self.keel_data_root / "x/pg")
         self.assertIn("import tck_stream_metadata", (stage / "x/mysql/mysql.keel").read_text())
@@ -263,7 +263,7 @@ class PackageRootTests(unittest.TestCase):
         self.add_package(self.keel_root, "x", "pg")
         self.add_package(self.keel_root, "x", "sql")
         (self.keel_data_root / "x/pg/pg.keel").unlink()
-        target = resolve_target("keel-data")
+        target = resolve_target("kova-data")
         self.assertEqual(target.missing_packages(), ["x.pg"])
         (self.keel_data_root / "x/sql/sql.keel").unlink()
         self.assertEqual(target.missing_packages(), ["x.pg", "x.sql"])
@@ -271,27 +271,27 @@ class PackageRootTests(unittest.TestCase):
     def test_redis_only_split_target_requires_sql_dependency(self):
         self.add_package(self.keel_data_root, "x", "redis")
         self.use_binding(driver_packages={"redis": "x.redis"})
-        target = resolve_target("keel-data")
+        target = resolve_target("kova-data")
         self.assertEqual(target.missing_packages(), ["x.sql"])
         self.add_package(self.keel_data_root, "x", "sql")
         self.assertEqual(target.missing_packages(), [])
 
     def test_explicit_package_roots_take_precedence(self):
-        self.use_binding(package_roots={"std": "${keel_root}/stdlib", "x": "custom/x"})
-        self.assertEqual(resolve_target("keel-data").resolved_package_roots, {
+        self.use_binding(package_roots={"std": "${kova_root}/stdlib", "x": "custom/x"})
+        self.assertEqual(resolve_target("kova-data").resolved_package_roots, {
             "std": self.keel_root / "stdlib", "x": self.directory / "custom/x",
         })
-        self.use_binding(package_roots={"x": "${keel_data_root}/x"})
+        self.use_binding(package_roots={"x": "${kova_data_root}/x"})
         self.populate_packages()
         (self.keel_data_root / "x/sql/sql.keel").unlink()
-        self.assertEqual(resolve_target("keel-data").missing_packages(), ["x.sql"])
+        self.assertEqual(resolve_target("kova-data").missing_packages(), ["x.sql"])
 
     def test_explicit_x_root_requires_sql_dependency(self):
         custom_checkout = self.directory / "custom"
         self.add_package(custom_checkout, "x", "pg")
         self.add_package(self.keel_data_root, "x", "sql")
         self.use_binding(driver_packages={"pg": "x.pg"}, package_roots={"x": "custom/x"})
-        target = resolve_target("keel-data")
+        target = resolve_target("kova-data")
         self.assertEqual(target.missing_packages(), ["x.sql"])
         self.add_package(custom_checkout, "x", "sql")
         self.assertEqual(target.missing_packages(), [])
@@ -299,7 +299,7 @@ class PackageRootTests(unittest.TestCase):
     def test_invalid_package_root_bindings_raise_schema_error(self):
         original = deepcopy(self.document)
         for key, value in (
-            ("keel_data_root", None), ("keel_data_root", " "), ("keel_data_root", []),
+            ("kova_data_root", None), ("kova_data_root", " "), ("kova_data_root", []),
             ("package_roots", None), ("package_roots", {"other": "/tmp"}),
             ("package_roots", {"std": 42}), ("package_roots", {"x": ""}),
         ):
@@ -307,40 +307,40 @@ class PackageRootTests(unittest.TestCase):
                 self.document = deepcopy(original)
                 self.use_binding(**{key: value})
                 with self.assertRaisesRegex(SchemaError, key):
-                    resolve_target("keel-data")
+                    resolve_target("kova-data")
 
     def test_env_reports_split_package_roots(self):
         self.populate_packages()
-        args = ("env", "--driver-target", "keel-data", "--keelc", sys.executable)
+        args = ("env", "--driver-target", "kova-data", "--kova", sys.executable)
         result = cli(*args, "--format", "json")
         payload = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
-        self.assertEqual(payload["driver_target"], "keel-data")
-        self.assertEqual(payload["keel_root"], str(self.keel_root))
+        self.assertEqual(payload["driver_target"], "kova-data")
+        self.assertEqual(payload["kova_root"], str(self.keel_root))
         self.assertEqual(payload["package_roots"], {
             "std": str(self.keel_root / "std"), "x": str(self.keel_data_root / "x"),
         })
-        self.assertTrue(payload["keel_drivers"]["available"])
-        self.assertEqual(payload["keel_drivers"]["missing"], [])
-        self.assertEqual(payload["keel_drivers"]["packages"], resolve_target("keel-data").driver_packages)
+        self.assertTrue(payload["kova_drivers"]["available"])
+        self.assertEqual(payload["kova_drivers"]["missing"], [])
+        self.assertEqual(payload["kova_drivers"]["packages"], resolve_target("kova-data").driver_packages)
 
         result = cli(*args)
         self.assertEqual(result.returncode, 0 if payload["ready"] else 2)
-        self.assertIn("keel_drivers: available", result.stdout)
+        self.assertIn("kova_drivers: available", result.stdout)
 
         (self.keel_data_root / "x/sql/sql.keel").unlink()
         result = cli(*args, "--format", "json")
         payload = json.loads(result.stdout)
         self.assertEqual(result.returncode, 2)
         self.assertFalse(payload["ready"])
-        self.assertFalse(payload["keel_drivers"]["available"])
-        self.assertEqual(payload["keel_drivers"]["missing"], ["x.sql"])
+        self.assertFalse(payload["kova_drivers"]["available"])
+        self.assertEqual(payload["kova_drivers"]["missing"], ["x.sql"])
 
     def test_missing_package_build_error_uses_split_roots(self):
         self.populate_packages()
         (self.keel_root / "std/http/http.keel").unlink()
         (self.keel_data_root / "x/sqlite/sqlite.keel").unlink()
-        code, report = invoke("run", "--driver-target", "keel-data", "--runner", "keel",
+        code, report = invoke("run", "--driver-target", "kova-data", "--runner", "keel",
                               "--scenario", "sqlite.memory_crud_and_sentinel.01",
                               "--artifacts-dir", str(self.directory / "artifacts"))
         self.assertEqual(code, 2, report)

@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 )
 
 type Ready struct {

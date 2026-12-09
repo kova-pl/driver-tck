@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 )
 
 type outgoingMessage struct {

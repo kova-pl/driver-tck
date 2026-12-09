@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 )
 
 // net/http groups response headers into a map. Capture the final header block

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 	"modernc.org/libc"
 	"modernc.org/libc/sys/types"
 	"modernc.org/sqlite"

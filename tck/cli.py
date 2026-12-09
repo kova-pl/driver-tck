@@ -42,7 +42,7 @@ def _format(parser):
 
 def _target(parser):
     parser.add_argument("--driver-target")
-    parser.add_argument("--keelc")
+    parser.add_argument("--kova", "--keelc", dest="kova")
 
 
 def _parser():
@@ -97,7 +97,7 @@ def _dispatch(args):
         compose_action(args.command, getattr(args, "profiles", "core"))
         return 0
     if args.command == "env":
-        result = environment(resolve_target(args.driver_target, args.keelc))
+        result = environment(resolve_target(args.driver_target, args.kova))
         lines = [f"{name}: {item.get('version', 'available') if item['available'] else 'unavailable'}"
                  for name, item in result.items() if isinstance(item, dict) and "available" in item]
         _emit(result, args.format, [f"Driver target {result['driver_target']}", *lines])
@@ -134,7 +134,7 @@ def _dispatch(args):
             selections.append((scenario, runners))
     if not selections:
         raise SchemaError("no scenarios match the requested filters and runner")
-    target = resolve_target(args.driver_target, args.keelc)
+    target = resolve_target(args.driver_target, args.kova)
     report = Suite(target, args).run(selections)
     summary = " ".join(f"{count} {key}" for key, count in report["summary"].items())
     lines = [f"{item['status']} {item['scenario_id']}" +

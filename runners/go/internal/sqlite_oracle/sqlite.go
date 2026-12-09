@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/driver-tck/runners/go/internal/contract"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
