@@ -39,7 +39,7 @@ fn raw_field(doc: String, name: String) -> Result[Option[String], JsonDecodeErr]
     let cursor = JsonCursor.create(doc)
     try cursor.expect_object_start()
     while true {
-        let key = (try cursor.next_object_field()) orelse { return Ok(None) }
+        let key = (try cursor.next_object_field()) ?? { return Ok(None) }
         if key == name { return Ok(Some(try tck_json_raw(cursor, doc))) }
         try cursor.skip_value()
     }
@@ -47,24 +47,24 @@ fn raw_field(doc: String, name: String) -> Result[Option[String], JsonDecodeErr]
 }
 
 pub fn get_raw(doc: String, name: String) -> Option[String] {
-    return raw_field(doc, name) catch |_| { None }
+    return raw_field(doc, name) catch { None }
 }
 
 pub fn get_text(doc: String, name: String) -> Option[String] {
-    let raw = get_raw(doc, name) orelse { return None }
-    let text = JsonCursor.create(raw).read_string() catch |_| { return None }
+    let raw = get_raw(doc, name) ?? { return None }
+    let text = JsonCursor.create(raw).read_string() catch { return None }
     return Some(text)
 }
 
 pub fn get_int(doc: String, name: String) -> Option[i64] {
-    let raw = get_raw(doc, name) orelse { return None }
-    let value = JsonCursor.create(raw).read_i64() catch |_| { return None }
+    let raw = get_raw(doc, name) ?? { return None }
+    let value = JsonCursor.create(raw).read_i64() catch { return None }
     return Some(value)
 }
 
 pub fn get_bool(doc: String, name: String) -> Option[bool] {
-    let raw = get_raw(doc, name) orelse { return None }
-    let value = JsonCursor.create(raw).read_bool() catch |_| { return None }
+    let raw = get_raw(doc, name) ?? { return None }
+    let value = JsonCursor.create(raw).read_bool() catch { return None }
     return Some(value)
 }
 
@@ -83,23 +83,23 @@ pub fn validate_request(doc: String) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(doc)
     try cursor.skip_value()
     try cursor.expect_eof()
-    let version = get_text(doc, "schema_version") orelse ""
-    let scenario = get_text(doc, "scenario_id") orelse ""
-    let protocol = get_text(doc, "protocol") orelse ""
+    let version = get_text(doc, "schema_version") ?? ""
+    let scenario = get_text(doc, "scenario_id") ?? ""
+    let protocol = get_text(doc, "protocol") ?? ""
     if version != "1.0" || scenario == "" || protocol == "" {
         return Err(JsonDecodeErr.TypeMismatch)
     }
-    let target = get_raw(doc, "target") orelse { return Err(JsonDecodeErr.MissingField) }
+    let target = get_raw(doc, "target") ?? { return Err(JsonDecodeErr.MissingField) }
     try JsonCursor.create(target).expect_object_start()
-    let steps = get_raw(doc, "steps") orelse { return Err(JsonDecodeErr.MissingField) }
+    let steps = get_raw(doc, "steps") ?? { return Err(JsonDecodeErr.MissingField) }
     let step_cursor = try open_json_array(steps)
     while true {
-        let step = (try next_json_array_elem(step_cursor, steps)) orelse { break }
-        let id = get_text(step, "id") orelse ""
-        let op = get_text(step, "op") orelse ""
+        let step = (try next_json_array_elem(step_cursor, steps)) ?? { break }
+        let id = get_text(step, "id") ?? ""
+        let op = get_text(step, "op") ?? ""
         if id == "" || op == "" { return Err(JsonDecodeErr.TypeMismatch) }
         if get_raw(step, "cancel_after_ms") != None {
-            let ms = get_int(step, "cancel_after_ms") orelse 0
+            let ms = get_int(step, "cancel_after_ms") ?? 0
             if ms <= 0 || ms > 9223372036854 { return Err(JsonDecodeErr.TypeMismatch) }
         }
     }
@@ -120,18 +120,18 @@ pub struct Target {
 }
 
 pub fn read_target(doc: String) -> Target {
-    let host = get_text(doc, "host") orelse "127.0.0.1"
-    let timeout = get_int(doc, "timeout_ms") orelse 5000
+    let host = get_text(doc, "host") ?? "127.0.0.1"
+    let timeout = get_int(doc, "timeout_ms") ?? 5000
     return Target {
-        host: host, port: get_int(doc, "port") orelse 0,
-        tls: get_bool(doc, "tls") orelse false,
-        hostname: get_text(doc, "hostname") orelse host,
-        ca_file: get_text(doc, "ca_file") orelse "",
+        host: host, port: get_int(doc, "port") ?? 0,
+        tls: get_bool(doc, "tls") ?? false,
+        hostname: get_text(doc, "hostname") ?? host,
+        ca_file: get_text(doc, "ca_file") ?? "",
         timeout_ns: if timeout > 0 && timeout <= 2147483647 { timeout * 1000000 } else { 5000000000 },
-        user: get_text(doc, "user") orelse "",
-        password: get_text(doc, "password") orelse "",
-        database: get_text(doc, "database") orelse "",
-        protocol_version: get_int(doc, "protocol_version") orelse 2,
+        user: get_text(doc, "user") ?? "",
+        password: get_text(doc, "password") ?? "",
+        database: get_text(doc, "database") ?? "",
+        protocol_version: get_int(doc, "protocol_version") ?? 2,
     }
 }
 

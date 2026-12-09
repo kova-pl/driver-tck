@@ -18,7 +18,7 @@ pub fn tck_kafka_topic_metadata(client: KafkaClient, topic: String) -> Result[Ka
         }
     }
     try session.guard(session.refresh_topic(topic))
-    let metadata = session.state.get().metadata orelse { return Err(closed()) }
+    let metadata = session.state.get().metadata ?? { return Err(closed()) }
     return session.guard(copy_metadata(metadata))
 }
 

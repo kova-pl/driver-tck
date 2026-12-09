@@ -19,10 +19,10 @@ pub fn tck_mysql_stream_columns(cursor: MysqlStream) -> Result[Vec[TckMysqlStrea
         Some(columns) => columns.len(),
         None => 0,
     }
-    let metadata = Vec[TckMysqlStreamColumn].try_owned_with_capacity(count) orelse { return Err(mysql_memory()) }
+    let metadata = Vec[TckMysqlStreamColumn].try_owned_with_capacity(count) ?? { return Err(mysql_memory()) }
     if let Some(columns) = state.columns {
         for index in 0..count {
-            let column = columns.get(index) orelse {
+            let column = columns.get(index) ?? {
                 metadata.destroy()
                 return Err(mysql_protocol("missing MySQL stream column"))
             }

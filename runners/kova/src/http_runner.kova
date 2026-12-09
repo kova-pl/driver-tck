@@ -29,8 +29,8 @@ fn response_headers(raw: String, wanted: Vec[String]) -> String {
     let size = byte_len(raw)
     let mut start = 0
     while start < size {
-        let end = find_byte_offset(raw, "\r\n", start) orelse size
-        let colon = find_byte_offset(raw, ":", start) orelse { break }
+        let end = find_byte_offset(raw, "\r\n", start) ?? size
+        let colon = find_byte_offset(raw, ":", start) ?? { break }
         let name = to_lower(byte_slice(raw, start, colon))
         let mut i = 0
         while i < wanted.len() {
@@ -50,9 +50,9 @@ fn response_headers(raw: String, wanted: Vec[String]) -> String {
 }
 
 fn wanted_headers(raw: String, wanted: Vec[String]) -> Result[void, HttpErr] {
-    let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
-    while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
-        let name = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+    let cursor = open_json_array(raw) catch { return Err(HttpErr.Malformed) }
+    while cursor.next_array_elem() catch { return Err(HttpErr.Malformed) } {
+        let name = cursor.read_string() catch { return Err(HttpErr.Malformed) }
         wanted.push(to_lower(name))
     }
     return Ok(void)
@@ -67,7 +67,7 @@ fn http_response_value(reply: HttpResponseWithHeaders, headers: Option[String]) 
     json.field_str("kind", "http_response")
     json.field_i64("status", response.status)
     json.field_str("content_type", response.content_type)
-    json.field_str("body", body.as_text() orelse "")
+    json.field_str("body", body.as_text() ?? "")
     json.field_str("body_b64", base64_encode_bytes(body))
     if let Some(fields) = headers { json.field_raw("headers", fields) }
     json.end_object()
@@ -90,82 +90,82 @@ pub fn http_failure(error: HttpErr) -> Observation {
 }
 
 fn nonempty_chunks(step: String) -> String {
-    let raw = get_raw(step, "chunks") orelse { return "" }
+    let raw = get_raw(step, "chunks") ?? { return "" }
     let cursor = JsonCursor.create(raw)
-    cursor.expect_array_start() catch |_| { return raw }
-    return if cursor.next_array_elem() catch |_| { true } { raw } else { "" }
+    cursor.expect_array_start() catch { return raw }
+    return if cursor.next_array_elem() catch { true } { raw } else { "" }
 }
 
 fn step_headers(step: String, keep: bool) -> Result[String, HttpErr] {
-    let headers = get_raw(step, "headers") orelse "[]"
-    let cursor = open_json_array(headers) catch |_| { return Err(HttpErr.Malformed) }
+    let headers = get_raw(step, "headers") ?? "[]"
+    let cursor = open_json_array(headers) catch { return Err(HttpErr.Malformed) }
     let mut writer = StringWriter.create()
     defer writer.close()
     while true {
-        let field = (next_json_array_elem(cursor, headers) catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
-        let name = get_text(field, "name") orelse { return Err(HttpErr.Malformed) }
+        let field = (next_json_array_elem(cursor, headers) catch { return Err(HttpErr.Malformed) }) ?? { break }
+        let name = get_text(field, "name") ?? { return Err(HttpErr.Malformed) }
         let lower = to_lower(name)
-        let value = get_text(field, "value") orelse { return Err(HttpErr.Malformed) }
+        let value = get_text(field, "value") ?? { return Err(HttpErr.Malformed) }
         if name == "" || find_byte_offset(name, ":", 0) != None ||
             find_byte_offset(name, "\r", 0) != None || find_byte_offset(name, "\n", 0) != None ||
             find_byte_offset(value, "\r", 0) != None || find_byte_offset(value, "\n", 0) != None {
             return Err(HttpErr.Malformed)
         }
         if keep || lower != "connection" {
-            writer.write_str(name ++ ": " ++ value ++ "\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+            writer.write_str(name + ": " + value + "\r\n") catch { return Err(HttpErr.MessageTooLarge) }
         }
     }
-    if !keep { writer.write_str("Connection: close\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) } }
+    if !keep { writer.write_str("Connection: close\r\n") catch { return Err(HttpErr.MessageTooLarge) } }
     let headers = writer.finish()
     return Ok(if headers == "" { "" } else { headers[..headers.len - 2] })
 }
 
 fn http_input(op: String, step: String) -> Result[HttpInput, HttpErr] {
     let sentinel = op == "http.sentinel"
-    let keep = sentinel || (get_bool(step, "keep_alive") orelse true)
-    let path = get_text(step, "path") orelse ""
+    let keep = sentinel || (get_bool(step, "keep_alive") ?? true)
+    let path = get_text(step, "path") ?? ""
     let target = if sentinel && path == "" { "/healthz" } else { path }
     if !starts_with(target, "/") || find_byte_offset(target, "#", 0) != None {
         return Err(HttpErr.Malformed)
     }
     let headers = if sentinel { "" } else { try step_headers(step, keep) }
     let body = if sentinel { "" } else {
-        let raw = get_raw(step, "body") orelse "\"\""
-        JsonCursor.create(raw).read_string() catch |_| { return Err(HttpErr.Malformed) }
+        let raw = get_raw(step, "body") ?? "\"\""
+        JsonCursor.create(raw).read_string() catch { return Err(HttpErr.Malformed) }
     }
     return Ok(HttpInput {
-        method: if sentinel { "GET" } else { get_text(step, "method") orelse "GET" },
+        method: if sentinel { "GET" } else { get_text(step, "method") ?? "GET" },
         path: target, headers: headers, keep: keep,
-        content_type: if sentinel { "" } else { get_text(step, "content_type") orelse "" },
+        content_type: if sentinel { "" } else { get_text(step, "content_type") ?? "" },
         body: body,
         chunks: if sentinel { "" } else { nonempty_chunks(step) },
     })
 }
 
 fn http_sse_step(client: HttpClientConn, step: String) -> Observation {
-    let path = get_text(step, "path") orelse "/sse"
-    let limit = get_int(step, "max_events") orelse 0
+    let path = get_text(step, "path") ?? "/sse"
+    let limit = get_int(step, "max_events") ?? 0
     let events = Vec[SseEvent].create()
     defer events.destroy()
     let mut obs = observed(void_value())
-    tck_http_sse(client, path, limit, events) catch |error| { obs = http_failure(error) }
+    tck_http_sse(client, path, limit, events) catch error { obs = http_failure(error) }
     if obs.category == "none" {
         let mut json = JsonBuilder.create()
         defer json.close()
         json.begin_array()
         let mut i = 0
         while i < events.len() {
-            let event = events.get(i) orelse { break }
+            let event = events.get(i) ?? { break }
             json.begin_object()
             json.field_str("event", event.event)
             json.field_str("id", event.id)
             json.field_str("data", event.data)
-            json.field_i64("retry", event.retry_ms orelse -1)
+            json.field_i64("retry", event.retry_ms ?? -1)
             json.end_object()
             i += 1
         }
         json.end_array()
-        obs.value = "{\"kind\":\"sse_events\",\"events\":" ++ json.finish() ++ "}"
+        obs.value = "{\"kind\":\"sse_events\",\"events\":" + json.finish() + "}"
     }
     obs.alive = tck_http_alive(client)
     return obs
@@ -173,32 +173,32 @@ fn http_sse_step(client: HttpClientConn, step: String) -> Observation {
 
 fn ws_payload(opcode: WsOpcode, value: String) -> Result[ByteBuffer, HttpErr] {
     if opcode == WsOpcode.Text {
-        return Ok(Bytes.from_str(value) catch |_| { return Err(HttpErr.MessageTooLarge) })
+        return Ok(Bytes.from_str(value) catch { return Err(HttpErr.MessageTooLarge) })
     }
-    let decoded = base64_decode(value) catch |_| { return Err(HttpErr.Malformed) }
-    return Ok(decoded.to_bytes() catch |_| { return Err(HttpErr.MessageTooLarge) })
+    let decoded = base64_decode(value) catch { return Err(HttpErr.Malformed) }
+    return Ok(decoded.to_bytes() catch { return Err(HttpErr.MessageTooLarge) })
 }
 
 fn ws_input_parts(input: String, opcode: WsOpcode, parts: Vec[ByteBuffer]) -> Result[void, HttpErr] {
     if let Some(raw) = get_raw(input, "fragments") {
-        let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
-        while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
-            let value = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+        let cursor = open_json_array(raw) catch { return Err(HttpErr.Malformed) }
+        while cursor.next_array_elem() catch { return Err(HttpErr.Malformed) } {
+            let value = cursor.read_string() catch { return Err(HttpErr.Malformed) }
             parts.push(try ws_payload(opcode, value))
         }
     }
     if parts.len() == 0 {
-        let value = get_text(input, "val") orelse { return Err(HttpErr.Malformed) }
+        let value = get_text(input, "val") ?? { return Err(HttpErr.Malformed) }
         parts.push(try ws_payload(opcode, value))
     }
     return Ok(void)
 }
 
 fn ws_input(raw: String, messages: Vec[TckWsInput]) -> Result[void, HttpErr] {
-    let cursor = open_json_array(raw) catch |_| { return Err(HttpErr.Malformed) }
+    let cursor = open_json_array(raw) catch { return Err(HttpErr.Malformed) }
     while true {
-        let input = (next_json_array_elem(cursor, raw) catch |_| { return Err(HttpErr.Malformed) }) orelse { break }
-        let kind = get_text(input, "kind") orelse ""
+        let input = (next_json_array_elem(cursor, raw) catch { return Err(HttpErr.Malformed) }) ?? { break }
+        let kind = get_text(input, "kind") ?? ""
         let opcode = if kind == "text" { WsOpcode.Text } else if kind == "binary" { WsOpcode.Binary }
             else { return Err(HttpErr.Malformed) }
         let parts = Vec[ByteBuffer].create()
@@ -214,7 +214,7 @@ fn ws_result(replies: Vec[TckWsReply], result: TckWsResult) -> String {
     messages.begin_array()
     let mut i = 0
     while i < replies.len() {
-        let reply = replies.get(i) orelse { break }
+        let reply = replies.get(i) ?? { break }
         messages.elem_raw(scalar(reply.kind, reply.value))
         i += 1
     }
@@ -234,24 +234,24 @@ fn http_ws_step(client: TckHttpClient, step: String) -> Result[Observation, Http
     let messages = Vec[TckWsInput].create()
     defer {
         while true {
-            let message = messages.pop() orelse { break }
+            let message = messages.pop() ?? { break }
             while true {
-                let bytes = message.parts.pop() orelse { break }
+                let bytes = message.parts.pop() ?? { break }
                 bytes.destroy()
             }
             message.parts.destroy()
         }
         messages.destroy()
     }
-    try ws_input(get_raw(step, "messages") orelse "[]", messages)
+    try ws_input(get_raw(step, "messages") ?? "[]", messages)
     let replies = Vec[TckWsReply].create()
     defer replies.destroy()
-    let path = get_text(step, "path") orelse "/ws"
-    let close_code = get_int(step, "close_code") orelse 1000
+    let path = get_text(step, "path") ?? "/ws"
+    let close_code = get_int(step, "close_code") ?? 1000
     let result = try tck_http_ws(client, path, try step_headers(step, true), messages,
         if close_code == 0 { 1000 } else { close_code }, replies)
     let mut obs = observed(ws_result(replies, result))
-    if (get_bool(step, "expect_ping") orelse false) && result.pongs == 0 {
+    if (get_bool(step, "expect_ping") ?? false) && result.pongs == 0 {
         obs.category = "protocol_violation"
         obs.message = "WebSocket peer did not send a Ping"
     }
@@ -261,7 +261,7 @@ fn http_ws_step(client: TckHttpClient, step: String) -> Result[Observation, Http
 pub fn http_step(connection: TckHttpClient, op: String, step: String) -> Observation {
     let client = connection.http
     if op == "http.ws_exchange" {
-        return http_ws_step(connection, step) catch |error| {
+        return http_ws_step(connection, step) catch error {
             let mut obs = http_failure(error)
             obs.alive = tck_http_alive(client)
             obs
@@ -273,7 +273,7 @@ pub fn http_step(connection: TckHttpClient, op: String, step: String) -> Observa
         obs.alive = true
         return obs
     }
-    let input = http_input(op, step) catch |error| {
+    let input = http_input(op, step) catch error {
         let mut obs = http_failure(error)
         obs.alive = true
         return obs
@@ -282,13 +282,13 @@ pub fn http_step(connection: TckHttpClient, op: String, step: String) -> Observa
     let wanted = Vec[String].create()
     defer wanted.destroy()
     if let Some(raw) = requested {
-        wanted_headers(raw, wanted) catch |error| {
+        wanted_headers(raw, wanted) catch error {
             let mut obs = http_failure(error)
             obs.alive = true
             return obs
         }
     }
-    let response = tck_http_request(client, input, requested != None) catch |error| {
+    let response = tck_http_request(client, input, requested != None) catch error {
         let mut obs = http_failure(error)
         obs.alive = tck_http_alive(client)
         return obs

@@ -10,10 +10,10 @@ import std.json.{JsonBuilder, JsonCursor}
 import x.sqlite.{SqliteConfig, SqliteDb}
 
 pub fn sqlite_decode_blob(encoded: String, invalid: Observation) -> Result[ByteBuffer, Observation] {
-    let bytes = base64_decode(encoded) catch |_| { return Err(invalid) }
-    let blob = Bytes.owned_with_capacity(bytes.len()) catch |_| { return Err(sqlite_oom()) }
+    let bytes = base64_decode(encoded) catch { return Err(invalid) }
+    let blob = Bytes.owned_with_capacity(bytes.len()) catch { return Err(sqlite_oom()) }
     for i in 0..bytes.len() {
-        blob.push_byte(bytes.at(i) orelse 0) catch |_| {
+        blob.push_byte(bytes.at(i) ?? 0) catch {
             blob.destroy()
             return Err(sqlite_oom())
         }
@@ -22,40 +22,40 @@ pub fn sqlite_decode_blob(encoded: String, invalid: Observation) -> Result[ByteB
 }
 
 fn sqlite_backup_run(source: SqliteDb, path: String, step: String, resources: ResourceAudit) -> Result[String, Observation] {
-    source.backup_to(path) catch |error| { return Err(sqlite_failure(error)) }
-    let checks = get_raw(step, "checks") orelse "[]"
+    source.backup_to(path) catch error { return Err(sqlite_failure(error)) }
+    let checks = get_raw(step, "checks") ?? "[]"
     let invalid = failed("protocol_violation", "invalid SQLite backup checks")
-    let cursor = open_json_array(checks) catch |_| { return Err(invalid) }
+    let cursor = open_json_array(checks) catch { return Err(invalid) }
     let mut config = SqliteConfig.create(path)
     config.read_only = true
     config.create = false
-    let db = SqliteDb.open_with_config(config) catch |error| { return Err(sqlite_failure(error)) }
+    let db = SqliteDb.open_with_config(config) catch error { return Err(sqlite_failure(error)) }
     resources.acquire()
     let mut closed = false
     defer {
-        if !closed { db.close() catch |_| {} }
+        if !closed { db.close() catch {} }
         resources.release()
     }
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
     while true {
-        let raw = (next_json_array_elem(cursor, checks) catch |_| { return Err(invalid) }) orelse { break }
-        let sql = JsonCursor.create(raw).read_string() catch |_| { return Err(invalid) }
-        let rows = db.query(sql) catch |error| { return Err(sqlite_failure(error)) }
+        let raw = (next_json_array_elem(cursor, checks) catch { return Err(invalid) }) ?? { break }
+        let sql = JsonCursor.create(raw).read_string() catch { return Err(invalid) }
+        let rows = db.query(sql) catch error { return Err(sqlite_failure(error)) }
         defer rows.destroy()
         json.elem_raw(try sqlite_rows_value(rows))
     }
     json.end_array()
     closed = true
-    db.close() catch |error| { return Err(sqlite_failure(error)) }
-    return Ok("{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}")
+    db.close() catch error { return Err(sqlite_failure(error)) }
+    return Ok("{\"kind\":\"array\",\"items\":" + json.finish() + "}")
 }
 
 fn sqlite_backup_marker_matches(fs: OsFs, path: String, marker: String) -> bool {
     if !fs.is_file(path) { return false }
     let expected = ByteString.from_str(marker)
-    let actual = fs.read_bytes(path, expected.len()) catch |_| { return false }
+    let actual = fs.read_bytes(path, expected.len()) catch { return false }
     defer actual.destroy()
     if actual.len() != expected.len() { return false }
     for i in 0..actual.len() {
@@ -69,13 +69,13 @@ fn sqlite_backup_guard(db: SqliteDb, fs: OsFs, file: String, path: String,
     if sidecar != "wal" && sidecar != "journal" {
         return Err(failed("protocol_violation", "invalid SQLite backup sidecar"))
     }
-    let recovery = file ++ "-" ++ sidecar
+    let recovery = file + "-" + sidecar
     let destination_marker = "existing destination"
     let sidecar_marker = "existing recovery sidecar"
     let io_error = failed("transport_error", "cannot prepare SQLite backup destination")
-    fs.write_atomic(file, destination_marker) catch |_| { return Err(io_error) }
-    fs.write_atomic(recovery, sidecar_marker) catch |_| { return Err(io_error) }
-    db.backup_to(path) catch |error| {
+    fs.write_atomic(file, destination_marker) catch { return Err(io_error) }
+    fs.write_atomic(recovery, sidecar_marker) catch { return Err(io_error) }
+    db.backup_to(path) catch error {
         if !sqlite_backup_marker_matches(fs, file, destination_marker) ||
             !sqlite_backup_marker_matches(fs, recovery, sidecar_marker) {
             return Err(failed("protocol_violation", "SQLite backup changed protected destination files"))
@@ -94,13 +94,13 @@ pub fn sqlite_backup_value(db: SqliteDb, source: String, step: String,
     if source == ":memory:" { return Err(failed("protocol_violation", "SQLite backup requires a file fixture")) }
     let parent = path_dirname(source)
     let io_error = failed("transport_error", "cannot create SQLite backup directory")
-    let fs = OsFs.open(parent) catch |_| { return Err(io_error) }
+    let fs = OsFs.open(parent) catch { return Err(io_error) }
     defer fs.destroy()
-    let scratch = fs.temp_dir() catch |_| { return Err(io_error) }
-    let file = scratch ++ "/backup.db"
-    let path = parent ++ "/" ++ file
+    let scratch = fs.temp_dir() catch { return Err(io_error) }
+    let file = scratch + "/backup.db"
+    let path = parent + "/" + file
     let result = if get_text(step, "op") == Some("sqlite.backup_sidecar_guard") {
-        sqlite_backup_guard(db, fs, file, path, get_text(step, "sidecar") orelse "")
+        sqlite_backup_guard(db, fs, file, path, get_text(step, "sidecar") ?? "")
     } else {
         sqlite_backup_run(db, path, step, resources)
     }
@@ -108,10 +108,10 @@ pub fn sqlite_backup_value(db: SqliteDb, source: String, step: String,
         Ok(value) => observed(value),
         Err(error) => error,
     }
-    let paths: []String = [file ++ "-wal", file ++ "-shm", file ++ "-journal", file, scratch]
+    let paths: []String = [file + "-wal", file + "-shm", file + "-journal", file, scratch]
     let mut cleaned = true
     for i in 0..paths.len {
-        fs.remove(paths[i]) catch |error| {
+        fs.remove(paths[i]) catch error {
             if error != FsErr.NotFound { cleaned = false }
         }
     }
@@ -124,57 +124,57 @@ pub fn sqlite_backup_value(db: SqliteDb, source: String, step: String,
 
 pub fn sqlite_blob_value(db: SqliteDb, step: String, resources: ResourceAudit) -> Result[String, Observation] {
     let invalid = failed("protocol_violation", "invalid SQLite BLOB coordinates")
-    let table = get_text(step, "table") orelse { return Err(invalid) }
-    let column = get_text(step, "column") orelse { return Err(invalid) }
-    let rowid = get_int(step, "rowid") orelse { return Err(invalid) }
-    let writes = get_raw(step, "writes") orelse "[]"
-    let reads = get_raw(step, "reads") orelse "[]"
-    let write_cursor = open_json_array(writes) catch |_| { return Err(invalid) }
-    let read_cursor = open_json_array(reads) catch |_| { return Err(invalid) }
+    let table = get_text(step, "table") ?? { return Err(invalid) }
+    let column = get_text(step, "column") ?? { return Err(invalid) }
+    let rowid = get_int(step, "rowid") ?? { return Err(invalid) }
+    let writes = get_raw(step, "writes") ?? "[]"
+    let reads = get_raw(step, "reads") ?? "[]"
+    let write_cursor = open_json_array(writes) catch { return Err(invalid) }
+    let read_cursor = open_json_array(reads) catch { return Err(invalid) }
 
-    db.exec("SAVEPOINT tck_blob_io") catch |error| { return Err(sqlite_failure(error)) }
+    db.exec("SAVEPOINT tck_blob_io") catch error { return Err(sqlite_failure(error)) }
     let mut committed = false
     defer {
         if !committed && db.is_open() {
             if let Err(_) = db.exec("ROLLBACK TO tck_blob_io; RELEASE tck_blob_io") {
-                db.close() catch |_| {}
+                db.close() catch {}
             }
         }
     }
-    let blob = db.open_blob("main", table, column, rowid, true) catch |error| { return Err(sqlite_failure(error)) }
+    let blob = db.open_blob("main", table, column, rowid, true) catch error { return Err(sqlite_failure(error)) }
     resources.acquire()
     let mut closed = false
     defer {
-        if !closed { blob.close() catch |_| {} }
+        if !closed { blob.close() catch {} }
         resources.release()
     }
-    let len = blob.len() catch |error| { return Err(sqlite_failure(error)) }
+    let len = blob.len() catch error { return Err(sqlite_failure(error)) }
     while true {
-        let write = (next_json_array_elem(write_cursor, writes) catch |_| { return Err(invalid) }) orelse { break }
-        let offset = get_int(write, "offset") orelse { return Err(invalid) }
-        let encoded = get_text(write, "value_b64") orelse { return Err(invalid) }
+        let write = (next_json_array_elem(write_cursor, writes) catch { return Err(invalid) }) ?? { break }
+        let offset = get_int(write, "offset") ?? { return Err(invalid) }
+        let encoded = get_text(write, "value_b64") ?? { return Err(invalid) }
         let bytes = try sqlite_decode_blob(encoded, invalid)
         defer bytes.destroy()
-        blob.write(offset, bytes) catch |error| { return Err(sqlite_failure(error)) }
+        blob.write(offset, bytes) catch error { return Err(sqlite_failure(error)) }
     }
-    let buffer = Bytes.owned_with_capacity(0) catch |_| { return Err(sqlite_oom()) }
+    let buffer = Bytes.owned_with_capacity(0) catch { return Err(sqlite_oom()) }
     defer buffer.destroy()
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
     json.elem_raw(int_value(len))
     while true {
-        let read = (next_json_array_elem(read_cursor, reads) catch |_| { return Err(invalid) }) orelse { break }
-        let offset = get_int(read, "offset") orelse { return Err(invalid) }
-        let size = get_int(read, "length") orelse { return Err(invalid) }
-        blob.read_into(offset, size, buffer) catch |error| { return Err(sqlite_failure(error)) }
+        let read = (next_json_array_elem(read_cursor, reads) catch { return Err(invalid) }) ?? { break }
+        let offset = get_int(read, "offset") ?? { return Err(invalid) }
+        let size = get_int(read, "length") ?? { return Err(invalid) }
+        blob.read_into(offset, size, buffer) catch error { return Err(sqlite_failure(error)) }
         json.elem_raw(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(buffer))))
     }
     json.end_array()
 
     closed = true
-    blob.close() catch |error| { return Err(sqlite_failure(error)) }
-    db.exec("RELEASE tck_blob_io") catch |error| { return Err(sqlite_failure(error)) }
+    blob.close() catch error { return Err(sqlite_failure(error)) }
+    db.exec("RELEASE tck_blob_io") catch error { return Err(sqlite_failure(error)) }
     committed = true
-    return Ok("{\"kind\":\"array\",\"items\":" ++ json.finish() ++ "}")
+    return Ok("{\"kind\":\"array\",\"items\":" + json.finish() + "}")
 }

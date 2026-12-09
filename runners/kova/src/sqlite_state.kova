@@ -13,14 +13,14 @@ pub fn tck_sqlite_run_stmt(stmt: SqliteStmt, params: Vec[SqliteValue], query: bo
     // sqlite3_reset repeats the previous step's error. Preserve the original
     // error and leave the statement ready for the next call.
     defer {
-        stmt.reset() catch |_| {}
-        stmt.clear_bindings() catch |_| {}
+        stmt.reset() catch {}
+        stmt.clear_bindings() catch {}
     }
     let cursor = SqliteCursor { db: stmt.db, stmt: handle }
     let count = unsafe { keel_sqlite_bind_parameter_count(handle) } as i64
     let mut index = 0
     while index < count {
-        let value = params.get(index) orelse {
+        let value = params.get(index) ?? {
             // modernc reports a missing positional argument as a Go error
             // without a SQLite protocol code. Extra arguments are ignored.
             return Err(sqlite_error(SqliteErrorKind.Io, 0, "missing SQLite argument"))

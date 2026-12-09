@@ -17,8 +17,8 @@ impl ConnManager for SqliteSinglePoolManager {
     pub fn connect(self) -> Result[SqliteDb, SqliteError] {
         let db = try SqliteDb.open_with_config(self.config)
         if self.read_only_memory {
-            db.exec("PRAGMA query_only = ON") catch |error| {
-                db.close() catch |_| {}
+            db.exec("PRAGMA query_only = ON") catch error {
+                db.close() catch {}
                 return Err(error)
             }
         }
@@ -28,17 +28,17 @@ impl ConnManager for SqliteSinglePoolManager {
     pub fn is_broken(self, db: SqliteDb) -> bool { return !db.is_open() }
 
     pub fn recycle(self, db: SqliteDb) -> RecycleAction {
-        db.reset_session() catch |_| { return RecycleAction.Discard }
-        if !(db.autocommit() catch |_| { return RecycleAction.Discard }) { return RecycleAction.Discard }
-        db.set_busy_timeout(self.config.busy_timeout_ms) catch |_| { return RecycleAction.Discard }
+        db.reset_session() catch { return RecycleAction.Discard }
+        if !(db.autocommit() catch { return RecycleAction.Discard }) { return RecycleAction.Discard }
+        db.set_busy_timeout(self.config.busy_timeout_ms) catch { return RecycleAction.Discard }
         db.exec(if self.config.foreign_keys { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" })
-            catch |_| { return RecycleAction.Discard }
+            catch { return RecycleAction.Discard }
         db.exec(if self.read_only_memory { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" })
-            catch |_| { return RecycleAction.Discard }
+            catch { return RecycleAction.Discard }
         return RecycleAction.Keep
     }
 
-    pub fn close(self, db: SqliteDb) -> void { db.close() catch |_| {} }
+    pub fn close(self, db: SqliteDb) -> void { db.close() catch {} }
 }
 
 enum SqliteRunnerPool {

@@ -2,6 +2,7 @@
 package std.http
 
 import std.collections.{Vec}
+import std.internal.rt.{string_base}
 import std.text.{byte_len, find_byte_offset, starts_with, to_lower}
 
 struct TckSseBody {
@@ -14,13 +15,15 @@ impl TckSseBody {
     fn fill(mut self) -> Result[void, HttpErr] {
         if self.eof { return Ok(void) }
         let handle = self.socket.handle.raw()
-        let piece = unsafe { keel_http_wire_recv_tail(handle, tcp_chunk_bytes()) }
-        if unsafe { keel_http_wire_empty(piece) } != 0 {
-            let status = unsafe { keel_http_wire_error(handle) } as i64
-            if status < 0 { return Err(http_wire_error(status)) }
+        let count = unsafe { keel_http_wire_read_to_close(handle, tcp_chunk_bytes()) }
+        if count < 0 { return Err(http_wire_error(count)) }
+        if count == 0 {
             self.eof = true
         } else {
-            self.pending = self.pending ++ piece
+            let address = unsafe { keel_http_wire_scan_data(handle) }
+            if scan_find(address, 0, count, 0) >= 0 { return Err(HttpErr.Malformed) }
+            let piece = try http_wire_take(handle, count)
+            self.pending = self.pending + piece
         }
         return Ok(void)
     }
@@ -58,16 +61,19 @@ struct TckSseParser {
 
 impl TckSseParser {
     fn feed(mut self, piece: String, limit: i64) -> void {
-        self.pending = self.pending ++ piece
+        self.pending = self.pending + piece
         let size = byte_len(self.pending)
         let mut pos = 0
         while pos < size && (limit == 0 || self.events.len() < limit) {
             if self.skip_lf && http_byte(self.pending, pos) == 10 { pos += 1 }
             self.skip_lf = false
-            let line = sse_line_at(self.pending, pos) orelse { break }
+            let line = sse_line_at(self.pending, pos) ?? { break }
             let terminator = pos + byte_len(line.text)
             if terminator == size { break }
-            self.skip_lf = http_byte(self.pending, terminator) == 13 && line.next == size && terminator + 1 == size
+            self.skip_lf = http_byte(
+                self.pending,
+                terminator,
+            ) == 13 && line.next == size && terminator + 1 == size
             pos = line.next
             let mut text = line.text
             if self.first_line {
@@ -75,7 +81,7 @@ impl TckSseParser {
                 if starts_with(text, "﻿") { text = http_slice(text, 3, byte_len(text)) }
             }
             if text == "" {
-                let parsed = sse_parse(self.block ++ "\n")
+                let parsed = sse_parse(self.block + "\n")
                 defer parsed.destroy()
                 if let Some(event) = parsed.get(0) {
                     if self.has_data {
@@ -88,25 +94,39 @@ impl TckSseParser {
                 self.block = ""
                 self.has_data = false
             } else {
-                let colon = find_byte_offset(text, ":", 0) orelse byte_len(text)
+                let colon = find_byte_offset(text, ":", 0) ?? byte_len(text)
                 let field = http_slice(text, 0, colon)
                 if field == "data" { self.has_data = true }
                 if field == "id" {
                     let start = if colon < byte_len(text) { colon + 1 } else { colon }
                     let value = http_slice(text, start, byte_len(text))
-                    self.last_id = if starts_with(value, " ") { http_slice(value, 1, byte_len(value)) } else { value }
+                    self.last_id = if starts_with(
+                        value,
+                        " ",
+                    ) { http_slice(value, 1, byte_len(value)) } else { value }
                 }
-                self.block = self.block ++ text ++ "\n"
+                self.block = self.block + text + "\n"
             }
         }
         self.pending = http_slice(self.pending, pos, size)
     }
 }
 
-fn tck_sse_read(client: HttpClientConn, head: WireHead, limit: i64, events: Vec[SseEvent]) -> Result[bool, HttpErr] {
+fn tck_sse_read(
+    client: HttpClientConn,
+    head: WireHead,
+    limit: i64,
+    events: Vec[SseEvent],
+) -> Result[bool, HttpErr] {
     let mut body = TckSseBody { socket: client.socket, pending: "", eof: false }
     let mut parser = TckSseParser {
-        events: events, pending: "", block: "", last_id: "", has_data: false, first_line: true, skip_lf: false,
+        events: events,
+        pending: "",
+        block: "",
+        last_id: "",
+        has_data: false,
+        first_line: true,
+        skip_lf: false,
     }
     let chunked = head.fields.chunked
     let mut remaining = head.fields.content_length
@@ -122,20 +142,28 @@ fn tck_sse_read(client: HttpClientConn, head: WireHead, limit: i64, events: Vec[
         }
         if limit > 0 && events.len() >= limit {
             // A buffered final chunk can be consumed without waiting for the peer.
-            if !chunked || remaining != 0 || !starts_with(body.pending, "0\r\n\r\n") { return Ok(false) }
+            if !chunked || remaining != 0 || !starts_with(
+                body.pending,
+                "0\r\n\r\n",
+            ) { return Ok(false) }
         }
         if chunked && remaining <= 0 {
             let line = try body.line()
-            remaining = try read_chunk_size(line, 0, byte_len(line), max_body_bytes() - total)
+            remaining = try read_chunk_size(
+                string_base(line),
+                0,
+                byte_len(line),
+                max_body_bytes() - total,
+            )
             if remaining == 0 {
                 let mut trailers = ""
                 while true {
                     let field = try body.line()
-                    trailers = trailers ++ field ++ "\r\n"
+                    trailers = trailers + field + "\r\n"
                     if byte_len(trailers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
                     if field == "" { break }
                 }
-                try http_check_trailers(trailers, 0, byte_len(trailers))
+                try http_check_trailers(string_base(trailers), 0, byte_len(trailers))
                 return Ok(true)
             }
         }
@@ -154,11 +182,16 @@ fn tck_sse_read(client: HttpClientConn, head: WireHead, limit: i64, events: Vec[
     return Ok(false)
 }
 
-pub fn tck_http_sse(client: HttpClientConn, path: String, limit: i64, events: Vec[SseEvent]) -> Result[void, HttpErr] {
+pub fn tck_http_sse(
+    client: HttpClientConn,
+    path: String,
+    limit: i64,
+    events: Vec[SseEvent],
+) -> Result[void, HttpErr] {
     let parts = split_target(path)
     if !valid_target("GET", parts.path, parts.query) { return Err(HttpErr.Malformed) }
     let headers = try client.request_head("")
-    try client.socket.send("GET " ++ path ++ " HTTP/1.1\r\n" ++ headers ++ "\r\nAccept: text/event-stream\r\n\r\n")
+    try client.socket.send("GET " + path + " HTTP/1.1\r\n" + headers + "\r\nAccept: text/event-stream\r\n\r\n")
     let mut keep = false
     defer { if !keep { client.socket.disconnect() } }
     while true {
@@ -166,8 +199,12 @@ pub fn tck_http_sse(client: HttpClientConn, path: String, limit: i64, events: Ve
         let status = try status_from_line(head.line)
         if status < 200 && status != 101 { continue }
         let content_type = head.fields.content_type
-        let end = find_byte_offset(content_type, ";", 0) orelse byte_len(content_type)
-        if status != 200 || to_lower(trim_ows(http_slice(content_type, 0, end))) != "text/event-stream" {
+        let end = find_byte_offset(content_type, ";", 0) ?? byte_len(content_type)
+        if status != 200 || to_lower(trim_ows(http_slice(
+            content_type,
+            0,
+            end,
+        ))) != "text/event-stream" {
             return Err(HttpErr.Malformed)
         }
         let complete = try tck_sse_read(client, head, limit, events)
