@@ -1,0 +1,12 @@
+name: Governance Gate
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  governance-gate:
+    uses: kova-pl/.github/.github/workflows/governance-gate.yml@ba1199a1bf9903cc2eb968c9cae241de64299446 # main
