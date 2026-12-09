@@ -6,17 +6,9 @@
 
 `kova-pl/driver-tck` is the standalone Driver Technology Compatibility Kit (TCK) for validating protocol drivers across HTTP, PostgreSQL, Redis, MySQL, Kafka, and SQLite. It combines deterministic wire twins, local SQLite and Docker-backed fault injection, cross-talk servers, and differential oracle checks to verify wire conformance, same-connection error recovery, and resource-leak invariants.
 
-## License
+## Governance & Licensing
 
-Unless explicitly stated otherwise, original code in this repository is dual-licensed under either of:
-
-- [Apache License, Version 2.0](./LICENSE-APACHE)
-- [MIT License](./LICENSE-MIT)
-
-at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE) for details.
+Original Kova code and documentation are available under [Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT) at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE).
+See the [governance](https://github.com/kova-pl/.github/blob/main/GOVERNANCE.md), [contribution guide](https://github.com/kova-pl/.github/blob/main/CONTRIBUTING.md), [AI policy](https://github.com/kova-pl/.github/blob/main/AI_POLICY.md), and [trademark and brand artwork policy](https://github.com/kova-pl/.github/blob/main/TRADEMARK.md).
 
 Third-party components and build-time test dependencies retain their original licenses; see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
-
-### Brand & Artwork Copyright
-
-The **Kova** name and logo are separately copyrighted (`All rights reserved`) and are **not** licensed under Apache-2.0 or MIT. See [TRADEMARK.md](https://github.com/kova-pl/kova/blob/main/TRADEMARK.md).
