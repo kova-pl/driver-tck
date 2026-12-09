@@ -1,0 +1,7 @@
+# Temporary syntax highlighting on GitHub until native Kova support in Linguist.
+# linguist-detectable=false ensures .kova/.keel files are NOT miscounted as Rust.
+*.kova linguist-language=Rust linguist-detectable=false
+*.keel linguist-language=Rust linguist-detectable=false
+
+# Exclude helper scripts from language statistics.
+scripts/** linguist-detectable=false
